@@ -418,6 +418,31 @@ impl Dock {
         }
     }
 
+    /// 返回当前可见 Dock 在屏幕坐标下需要接收左键交互的区域（胶囊本体及向上突出的放大图标槽位）。
+    pub fn interactive_screen_rects(&self) -> Vec<RECT> {
+        if !self.window_visible || self.show_t <= 0.05 {
+            return Vec::new();
+        }
+        let cap = self.capsule_rect();
+        let cap_screen = self.capsule_screen_rect();
+        let mut rects = Vec::with_capacity(1 + self.layout.slots.len());
+        rects.push(cap_screen);
+        for (idx, s) in self.layout.slots.iter().enumerate() {
+            let top = self.win_rect.top + cap.top + (s.center_y - s.size * 0.5).floor() as i32;
+            if top < cap_screen.top {
+                let cx = self.win_rect.left + self.slot_x(idx).round() as i32;
+                let half = (s.size * 0.5).ceil() as i32 + 2;
+                rects.push(RECT {
+                    left: cx - half,
+                    top,
+                    right: cx + half,
+                    bottom: cap_screen.top,
+                });
+            }
+        }
+        rects
+    }
+
     // ---------- 尺寸工具 ----------
 
     pub fn dpi_scale(&self) -> f32 {
@@ -1547,9 +1572,21 @@ mod tests {
         assert!(dock.in_drop_zone(trash_cx, cy));
         assert!(dock.in_right_drop_zone(trash_cx, cy));
 
-        // 隐藏态 Dock 不接收外部文件拖放
+        // 隐藏态 Dock 不接收外部文件拖放，且无交互热区
         dock.show_t = 0.0;
+        dock.window_visible = false;
         assert!(!dock.in_drop_zone(app_cx, cy));
+        assert!(dock.interactive_screen_rects().is_empty());
+
+        // 可见态包含胶囊矩形，并在图标向上放大突出时额外包含突出的槽位矩形
+        dock.show_t = 1.0;
+        dock.window_visible = true;
+        let rects = dock.interactive_screen_rects();
+        assert_eq!(rects[0], cap);
+        dock.scales[0] = 1.45;
+        let _ = dock.tick(16.0, &cfg, &app_cfg, 150);
+        let mag_rects = dock.interactive_screen_rects();
+        assert!(!mag_rects.is_empty());
 
         dock.destroy();
     }

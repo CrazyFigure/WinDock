@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{Config, DockItem, DockItems, Store};
 use crate::dock::icons::{IconCache, IconResult, IconWorker, DOCK_ICON_SRC_SIZE};
 use crate::dock::items::{self, FuncKind};
-use crate::dock::preview::{PreviewClick, WindowPreview};
+use crate::dock::preview::{PreviewClick, PreviewRequest, WindowPreview};
 use crate::dock::render::{render, RenderCtx};
 use crate::dock::Dock;
 use crate::guard::Heartbeat;
@@ -107,8 +107,6 @@ const M_TRASH_EMPTY: usize = 112;
 const M_FUNC_OPEN: usize = 113;
 const M_FUNC_LOCATION: usize = 114;
 const M_FUNC_UNPIN: usize = 115;
-const M_WINDOW_BASE: usize = 200;
-const M_WINDOW_LAST: usize = M_WINDOW_BASE + 63;
 const M_FG_MIN: usize = 300;
 const M_FG_MAX: usize = 301;
 const M_FG_CENTER: usize = 302;
@@ -272,7 +270,7 @@ fn is_desktop_class(class: &str) -> bool {
 pub enum MenuCtx {
     #[default]
     None,
-    DockEntry(usize),
+    DockEntry(usize, usize),
     DockFunc(usize),
     Foreground(isize),
     ShelfKey(String),
@@ -352,7 +350,10 @@ fn entries_same_structure(a: &crate::dock::items::EntryList, b: &crate::dock::it
 
 fn entries_equal(a: &crate::dock::items::EntryList, b: &crate::dock::items::EntryList) -> bool {
     entries_same_structure(a, b)
-        && a.apps.iter().zip(b.apps.iter()).all(|(x, y)| x.label == y.label)
+        && a.apps
+            .iter()
+            .zip(b.apps.iter())
+            .all(|(x, y)| x.label == y.label && x.windows == y.windows)
 }
 
 struct TrayClick {
@@ -465,13 +466,14 @@ fn foreground_has_menu() -> bool {
     found && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
 }
 
-/// 非激活顶部栏浮层（菜单/收纳格/状态面板）的底层输入钩子共享快照。
+/// 非激活浮层（顶部栏菜单/收纳格/状态面板，以及左键单击展开的 Dock 窗口预览）的底层输入钩子共享快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OverlayHookState {
     main_hwnd: isize,
     generation: usize,
     overlay_rects: Vec<RECT>,
     topbar_toggle_rects: Vec<RECT>,
+    dock_rects: Vec<RECT>,
     popover_rect: Option<RECT>,
     context_menu_open: bool,
     context_menu_has_hover: bool,
@@ -570,9 +572,73 @@ fn eval_mouse_ll(state: &OverlayHookState, msg: u32, pt: POINT, wheel_delta: i16
         if state.topbar_toggle_rects.iter().any(|&r| crate::win32::rect_contains(r, pt.x, pt.y)) {
             return MouseHookDecision::PassThrough;
         }
+        // 单击展开的窗口预览期间，左键点击 Dock 本体交给 Dock 自己处理（同图标切换关闭或切换其他图标）
+        if msg == WM_LBUTTONDOWN
+            && state.dock_rects.iter().any(|&r| crate::win32::rect_contains(r, pt.x, pt.y))
+        {
+            return MouseHookDecision::PassThrough;
+        }
         return MouseHookDecision::DismissOverlay;
     }
     MouseHookDecision::PassThrough
+}
+
+/// 窗口预览浮窗的定时评估输入与决策（纯逻辑，覆盖悬停触发与左键单击固定展开两类状态）。
+#[derive(Clone, Copy, Debug)]
+struct PreviewEvalInput {
+    overlay_blocking: bool,
+    show_hover_preview: bool,
+    preview_visible: bool,
+    preview_target: Option<(usize, usize)>,
+    pinned_by_click: bool,
+    hover_target: Option<(usize, usize)>,
+    in_preview_rect: bool,
+    leave_elapsed_ms: Option<u128>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewEvalAction {
+    Keep,
+    Close,
+    ShowHover(usize, usize),
+    StartLeaveTimer,
+    ClearLeaveTimer,
+}
+
+fn plan_window_preview_eval(input: PreviewEvalInput) -> PreviewEvalAction {
+    if input.overlay_blocking {
+        return if input.preview_visible {
+            PreviewEvalAction::Close
+        } else {
+            PreviewEvalAction::Keep
+        };
+    }
+    if !input.show_hover_preview {
+        // 关闭悬停预览开关时，仅关闭悬停触发的预览，保留左键单击主动展开的预览浮窗
+        return if input.preview_visible && !input.pinned_by_click {
+            PreviewEvalAction::Close
+        } else {
+            PreviewEvalAction::Keep
+        };
+    }
+    if let Some((di, hi)) = input.hover_target {
+        if input.preview_visible && input.preview_target == Some((di, hi)) {
+            return PreviewEvalAction::ClearLeaveTimer;
+        }
+        return PreviewEvalAction::ShowHover(di, hi);
+    }
+    if !input.preview_visible || input.pinned_by_click {
+        return PreviewEvalAction::ClearLeaveTimer;
+    }
+    if input.in_preview_rect {
+        PreviewEvalAction::ClearLeaveTimer
+    } else if input.leave_elapsed_ms.is_some_and(|ms| ms >= 220) {
+        PreviewEvalAction::Close
+    } else if input.leave_elapsed_ms.is_none() {
+        PreviewEvalAction::StartLeaveTimer
+    } else {
+        PreviewEvalAction::Keep
+    }
 }
 
 /// 评估底层键盘事件在非激活浮层开启时的路由决策（Esc 关闭、菜单方向/回车导航、Win 键自动收起）。
@@ -730,6 +796,8 @@ pub struct App {
     pub overlay_fg: Option<isize>,
     pub window_preview: WindowPreview,
     pub preview_leave_at: Option<Instant>,
+    /// 再次单击图标收起预览后暂存 `(dock_idx, entry_idx)`，鼠标移开前不再由悬停自动重开
+    pub preview_suppressed_hover: Option<(usize, usize)>,
     pub snap: MonitorState,
     pub dock_visible: bool,
     pub topbar_visible: bool,
@@ -877,6 +945,7 @@ pub fn run(open_settings: bool) -> i32 {
         overlay_fg: None,
         window_preview: WindowPreview::default(),
         preview_leave_at: None,
+        preview_suppressed_hover: None,
         snap: monitor::snapshot(),
         dock_visible: true,
         topbar_visible: true,
@@ -1198,7 +1267,7 @@ impl App {
         self.tray_tip.clear(self.hwnd);
         self.close_context_menu_immediate();
         self.close_panel_immediate();
-        self.window_preview.close();
+        self.close_window_preview();
         for bar in &mut self.topbars {
             if let Some(p) = bar.popover.as_mut() {
                 Self::silence(p.hwnd);
@@ -1307,6 +1376,9 @@ impl App {
             changed = true;
         }
         if changed {
+            if self.window_preview.visible {
+                self.sync_open_window_preview();
+            }
             self.ensure_frame();
         }
     }
@@ -1371,6 +1443,7 @@ impl App {
             self.close_popover_immediate();
             self.close_context_menu_immediate();
             self.close_panel_immediate();
+            self.close_window_preview();
         }
         let cfg = &self.config.topbar;
         for bar in &mut self.topbars {
@@ -2053,7 +2126,7 @@ impl App {
         self.dock_revealed = false;
         self.edge_since = None;
         self.mouse_in_dock = false;
-        self.window_preview.close();
+        self.close_window_preview();
         self.sync_edge_timer();
         self.ensure_frame();
     }
@@ -2104,7 +2177,7 @@ impl App {
         let pt = cursor_pos();
         let edge_px = self.config.dock.trigger_edge_px.max(4);
         let mut on_edge = false;
-        let mut in_dock_zone = self.context_menu.visible || self.status_panel.visible || self.window_preview.mouse_in;
+        let mut in_dock_zone = self.context_menu.visible || self.status_panel.visible || self.window_preview.visible;
 
         for (i, dock) in self.docks.iter().enumerate() {
             let mon = dock.monitor;
@@ -2152,23 +2225,133 @@ impl App {
         self.eval_window_preview(pt);
     }
 
-    fn eval_window_preview(&mut self, pt: POINT) {
-        if !self.config.dock.show_window_preview || self.context_menu.visible || self.status_panel.visible {
-            if self.window_preview.visible {
-                self.window_preview.close();
+    /// 在指定 Dock 槽位上方展开窗口缩略图浮窗；`pinned_by_click` 为 true 时不因鼠标移出而自动关闭。
+    fn open_window_preview_for_entry(&mut self, di: usize, hi: usize, pinned_by_click: bool) {
+        let Some((exe, windows, anchor_cx, anchor_top, mon, dock_dark)) = self.docks.get(di).and_then(|dock| {
+            let entry = dock.entries.apps.get(hi)?;
+            let slot = dock.layout.slots.get(hi).copied()?;
+            if entry.windows.is_empty() {
+                return None;
             }
+            let cap = dock.capsule_rect();
+            let cx = dock.win_rect.left + dock.slot_x(hi).round() as i32;
+            let top = dock.win_rect.top + cap.top + (slot.center_y - slot.size * 0.5).round() as i32;
+            Some((
+                entry.icon_key.clone(),
+                entry.windows.clone(),
+                cx,
+                top,
+                dock.monitor,
+                dock.color_dark,
+            ))
+        }) else {
+            self.close_window_preview();
+            return;
+        };
+
+        self.cancel_background_tray_refresh();
+        self.preview_leave_at = None;
+        self.preview_suppressed_hover = None;
+
+        if pinned_by_click {
+            // 单击固定展开前先立即收起顶部栏非激活浮层，维持全局单一浮层上下文
+            self.tray_tip.clear(self.hwnd);
+            self.tray_gate.clear_suppressed();
+            self.clear_tray_context();
+            self.close_popover_immediate();
+            self.close_context_menu_immediate();
+            self.close_panel_immediate();
+        }
+
+        let same_target = self.window_preview.matches_target(di, hi);
+        let same_windows = self.window_preview.matches_windows(&windows);
+        if same_target && same_windows && pinned_by_click && !self.window_preview.pinned_by_click {
+            self.window_preview.promote_to_click();
+        } else if !same_target || !same_windows || self.window_preview.pinned_by_click != pinned_by_click {
+            let ptr = app_ptr();
+            let appearance = &self.config.appearance;
+            self.window_preview.show_for(PreviewRequest {
+                app_ptr: ptr,
+                dock_idx: di,
+                entry_idx: hi,
+                exe_key: &exe,
+                windows: &windows,
+                anchor_cx,
+                anchor_top,
+                monitor: mon,
+                appearance,
+                dock_dark,
+                pinned_by_click,
+            });
+        }
+
+        if pinned_by_click {
+            self.mark_overlay_opened();
+        } else {
+            self.sync_overlay_hooks();
+        }
+        if di < self.docks.len() {
+            self.docks[di].dirty = true;
+            self.render_dock(di);
+        }
+        self.sync_edge_timer();
+        self.ensure_frame();
+    }
+
+    /// 关闭窗口缩略图浮窗并同步刷新输入钩子、边缘定时器与 Dock Tooltip 状态。
+    fn close_window_preview(&mut self) {
+        self.preview_leave_at = None;
+        if !self.window_preview.visible && !self.window_preview.pinned_by_click {
             return;
         }
+        self.window_preview.close();
+        for d in &mut self.docks {
+            d.dirty = true;
+        }
+        self.sync_overlay_hooks();
+        self.sync_edge_timer();
+        self.ensure_frame();
+    }
+
+    /// 在运行窗口列表刷新后同步已打开的窗口预览浮窗（窗口关闭清空时自动收起）。
+    fn sync_open_window_preview(&mut self) {
+        if !self.window_preview.visible {
+            return;
+        }
+        let Some(hi) = self.window_preview.entry_idx else {
+            self.close_window_preview();
+            return;
+        };
+        let di = self.window_preview.dock_idx.unwrap_or(0);
+        let pinned = self.window_preview.pinned_by_click;
+        let Some(entry) = self.docks.get(di).and_then(|d| d.entries.apps.get(hi)) else {
+            self.close_window_preview();
+            return;
+        };
+        if entry.windows.is_empty() {
+            self.close_window_preview();
+        } else if !self.window_preview.matches_windows(&entry.windows) {
+            self.open_window_preview_for_entry(di, hi, pinned);
+        }
+    }
+
+    fn eval_window_preview(&mut self, pt: POINT) {
+        let overlay_blocking = self.context_menu.visible || self.status_panel.visible;
         // 查找当前鼠标悬停且有打开窗口的 Dock 槽位
         let mut target_dock: Option<(usize, usize)> = None;
-        for (di, dock) in self.docks.iter().enumerate() {
-            if !dock.mouse_in || dock.drag.is_some() {
-                continue;
-            }
-            if let Some(hi) = dock.hover {
-                if let Some(entry) = dock.entries.apps.get(hi) {
-                    if !entry.windows.is_empty() {
-                        if dock.hover_since.is_some_and(|t| t.elapsed().as_millis() >= 220) {
+        if !overlay_blocking && self.config.dock.show_window_preview {
+            for (di, dock) in self.docks.iter().enumerate() {
+                if !dock.mouse_in || dock.drag.is_some() || dock.press.is_some() {
+                    continue;
+                }
+                if let Some(hi) = dock.hover {
+                    if self.preview_suppressed_hover == Some((di, hi)) {
+                        continue;
+                    }
+                    if let Some(entry) = dock.entries.apps.get(hi) {
+                        if !entry.windows.is_empty()
+                            && dock.hover_since.is_some_and(|t| t.elapsed().as_millis() >= 220)
+                        {
                             target_dock = Some((di, hi));
                         }
                     }
@@ -2176,54 +2359,33 @@ impl App {
             }
         }
 
-        if let Some((di, hi)) = target_dock {
-            self.cancel_background_tray_refresh();
-            self.preview_leave_at = None;
-            if !self.window_preview.visible || self.window_preview.entry_idx != Some(hi) {
-                let (exe, windows, anchor_cx, anchor_top, mon) = {
-                    let dock = &self.docks[di];
-                    let entry = &dock.entries.apps[hi];
-                    let cap = dock.capsule_rect();
-                    let slot = dock.layout.slots[hi];
-                    let cx = dock.win_rect.left + cap.left + slot.center_x.round() as i32;
-                    let top = dock.win_rect.top + cap.top + (slot.center_y - slot.size * 0.5).round() as i32;
-                    (entry.icon_key.clone(), entry.windows.clone(), cx, top, dock.monitor)
-                };
-                let ptr = app_ptr();
-                let appearance = &self.config.appearance;
-                let dock_dark = self.docks[di].color_dark;
-                self.window_preview.show_for(ptr, hi, &exe, &windows, anchor_cx, anchor_top, mon, appearance, dock_dark);
-                self.docks[di].dirty = true;
-                self.ensure_frame();
-                self.sync_edge_timer();
-            }
-            return;
-        }
-
-        if self.window_preview.visible {
-            let mut wr = RECT::default();
-            let in_preview = unsafe { GetWindowRect(self.window_preview.hwnd, &mut wr).is_ok() }
-                && pt.x >= wr.left
-                && pt.x < wr.right
-                && pt.y >= wr.top
-                && pt.y < wr.bottom;
-            if in_preview {
-                self.preview_leave_at = None;
-            } else {
-                match self.preview_leave_at {
-                    None => self.preview_leave_at = Some(Instant::now()),
-                    Some(t) if t.elapsed().as_millis() >= 220 => {
-                        self.preview_leave_at = None;
-                        self.window_preview.close();
-                        for d in &mut self.docks {
-                            d.dirty = true;
-                        }
-                        self.ensure_frame();
-                        self.sync_edge_timer();
-                    }
-                    _ => {}
-                }
-            }
+        let mut wr = RECT::default();
+        let in_preview = self.window_preview.visible
+            && unsafe { GetWindowRect(self.window_preview.hwnd, &mut wr).is_ok() }
+            && pt.x >= wr.left
+            && pt.x < wr.right
+            && pt.y >= wr.top
+            && pt.y < wr.bottom;
+        let leave_elapsed_ms = self.preview_leave_at.map(|t| t.elapsed().as_millis());
+        let preview_target = self
+            .window_preview
+            .dock_idx
+            .zip(self.window_preview.entry_idx);
+        match plan_window_preview_eval(PreviewEvalInput {
+            overlay_blocking,
+            show_hover_preview: self.config.dock.show_window_preview,
+            preview_visible: self.window_preview.visible,
+            preview_target,
+            pinned_by_click: self.window_preview.pinned_by_click,
+            hover_target: target_dock,
+            in_preview_rect: in_preview,
+            leave_elapsed_ms,
+        }) {
+            PreviewEvalAction::Keep => {}
+            PreviewEvalAction::Close => self.close_window_preview(),
+            PreviewEvalAction::ShowHover(di, hi) => self.open_window_preview_for_entry(di, hi, false),
+            PreviewEvalAction::StartLeaveTimer => self.preview_leave_at = Some(Instant::now()),
+            PreviewEvalAction::ClearLeaveTimer => self.preview_leave_at = None,
         }
     }
 
@@ -2885,7 +3047,7 @@ impl App {
         self.close_panel_immediate();
         self.topbar_menu = None;
         self.sync_topbar_active();
-        self.window_preview.close();
+        self.close_window_preview();
         self.menu_ctx = ctx;
         let ptr = app_ptr();
         let appearance = self.config.appearance.clone();
@@ -2910,7 +3072,7 @@ impl App {
         self.clear_tray_context();
         self.close_popover_immediate();
         self.close_panel_immediate();
-        self.window_preview.close();
+        self.close_window_preview();
         self.menu_ctx = ctx;
         self.topbar_menu = Some((bi, hit));
         self.sync_topbar_active();
@@ -3201,14 +3363,6 @@ impl App {
             }
             M_FUNC_OPEN..=M_FUNC_UNPIN => self.dock_func_menu_action(id, ctx),
             M_APP_OPEN..=M_APP_QUIT => self.dock_menu_action(id, ctx),
-            M_WINDOW_BASE..=M_WINDOW_LAST => {
-                if let MenuCtx::DockEntry(i) = ctx {
-                    let hwnd = self.docks.first().and_then(|d| d.entries.apps.get(i)).and_then(|e| e.windows.get(id - M_WINDOW_BASE)).map(|w| w.0);
-                    if let Some(h) = hwnd {
-                        items::activate_window(HWND(h as *mut _));
-                    }
-                }
-            }
             M_FG_MIN..=M_FG_RIGHT_HALF => {
                 if let MenuCtx::Foreground(h) = ctx {
                     self.foreground_action(HWND(h as *mut _), id);
@@ -3291,8 +3445,16 @@ impl App {
     }
 
     fn dock_menu_action(&mut self, id: usize, ctx: MenuCtx) {
-        let MenuCtx::DockEntry(i) = ctx else { return };
-        let Some(e) = self.docks.first().and_then(|d| d.entries.apps.get(i)).cloned() else { return };
+        let MenuCtx::DockEntry(di, i) = ctx else { return };
+        let Some(e) = self
+            .docks
+            .get(di)
+            .or_else(|| self.docks.first())
+            .and_then(|d| d.entries.apps.get(i))
+            .cloned()
+        else {
+            return;
+        };
         if e.id == "special:launchpad" {
             if id == M_APP_OPEN {
                 items::toggle_launchpad(&self.config.general.winlaunchpad_path);
@@ -3306,7 +3468,7 @@ impl App {
                 if let [(hwnd, _)] = e.windows.as_slice() {
                     items::activate_window(HWND(*hwnd as *mut _));
                 } else {
-                    self.activate_entry(i);
+                    self.activate_entry_on_dock(di, i);
                 }
             }
             M_APP_OPEN | M_APP_NEW => {
@@ -3384,6 +3546,8 @@ impl App {
         self.hide_at = None;
         self.edge_since = None;
         let mut render_now = false;
+        let mut started_drag = false;
+        let mut next_hover: Option<Option<usize>> = None;
         {
             let dock = &mut self.docks[i];
             dock.mouse = (x, y);
@@ -3395,6 +3559,7 @@ impl App {
                     let is_pinned = dock.entries.apps.get(pi).and_then(|e| e.pinned).is_some();
                     if is_pinned && dist >= 5.0 * dock.dpi_scale() {
                         dock.begin_drag(pi, px, py, x, y);
+                        started_drag = true;
                     }
                 }
             }
@@ -3414,7 +3579,16 @@ impl App {
                         dock.tooltip_visible = false;
                     }
                     dock.dirty = true;
+                    next_hover = Some(hit);
                 }
+            }
+        }
+        if started_drag {
+            self.preview_suppressed_hover = None;
+            self.close_window_preview();
+        } else if let Some(hit) = next_hover {
+            if self.preview_suppressed_hover.is_some_and(|(di, hi)| di == i && hit != Some(hi)) {
+                self.preview_suppressed_hover = None;
             }
         }
         if render_now {
@@ -3426,6 +3600,9 @@ impl App {
     pub fn dock_mouse_leave(&mut self, hwnd: HWND) {
         let Some(i) = self.dock_index(hwnd) else { return };
         self.cancel_background_tray_refresh();
+        if self.preview_suppressed_hover.is_some_and(|(di, _)| di == i) {
+            self.preview_suppressed_hover = None;
+        }
         {
             let dock = &mut self.docks[i];
             dock.mouse_in = false;
@@ -3437,7 +3614,7 @@ impl App {
                 dock.press = None;
             }
         }
-        if !self.window_preview.mouse_in && !self.context_menu.visible {
+        if !self.window_preview.visible && !self.context_menu.visible {
             self.mouse_in_dock = false;
             if self.dock_revealed {
                 self.hide_at = Some(Instant::now());
@@ -3449,10 +3626,22 @@ impl App {
     pub fn dock_lbutton_down(&mut self, hwnd: HWND, x: f32, y: f32) {
         let Some(i) = self.dock_index(hwnd) else { return };
         self.cancel_background_tray_refresh();
-        self.window_preview.close();
+        let hit = self.docks[i].hit(x, y);
+        // 若正在展示该多窗口应用的预览浮窗，按下时先保留它（悬停态可无闪烁升级，单击态可在抬起时切换收起）
+        let keep_preview = hit.is_some_and(|hi| {
+            self.window_preview.matches_target(i, hi)
+                && self.docks[i]
+                    .entries
+                    .apps
+                    .get(hi)
+                    .is_some_and(|e| e.windows.len() > 1)
+        });
+        if !keep_preview {
+            self.close_window_preview();
+        }
         {
             let dock = &mut self.docks[i];
-            dock.press = dock.hit(x, y).map(|h| (h, x, y));
+            dock.press = hit.map(|h| (h, x, y));
             dock.dirty = true;
         }
         self.ensure_frame();
@@ -3501,7 +3690,7 @@ impl App {
             self.render_dock(i);
         } else if let Some((pi, _, _)) = press {
             if hit == Some(pi) {
-                self.activate_entry(pi);
+                self.activate_entry_on_dock(i, pi);
             }
         }
         self.ensure_frame();
@@ -3516,7 +3705,7 @@ impl App {
             Some(h) => {
                 let n = self.docks[i].entries.apps.len();
                 if h < n {
-                    self.dock_app_menu(h);
+                    self.dock_app_menu(i, h);
                 } else {
                     match self.docks[i].func_kind(h) {
                         Some(FuncKind::Trash) => self.popup(
@@ -3568,10 +3757,18 @@ impl App {
         }
     }
 
-    fn dock_app_menu(&mut self, i: usize) {
-        let Some(e) = self.docks.first().and_then(|d| d.entries.apps.get(i)).cloned() else { return };
+    fn dock_app_menu(&mut self, dock_idx: usize, i: usize) {
+        let Some(e) = self
+            .docks
+            .get(dock_idx)
+            .or_else(|| self.docks.first())
+            .and_then(|d| d.entries.apps.get(i))
+            .cloned()
+        else {
+            return;
+        };
         if e.id == "special:launchpad" {
-            self.popup(vec![MenuItem::normal(M_APP_OPEN, "打开启动台")], MenuCtx::DockEntry(i));
+            self.popup(vec![MenuItem::normal(M_APP_OPEN, "打开启动台")], MenuCtx::DockEntry(dock_idx, i));
             return;
         }
         let mut v = vec![MenuItem::normal(M_APP_OPEN, "打开")];
@@ -3590,7 +3787,7 @@ impl App {
             v.push(MenuItem::sep());
             v.push(MenuItem::danger(M_APP_QUIT, format!("退出「{}」", e.label)));
         }
-        self.popup(v, MenuCtx::DockEntry(i));
+        self.popup(v, MenuCtx::DockEntry(dock_idx, i));
     }
 
     pub fn dock_capture_lost(&mut self, hwnd: HWND) {
@@ -3770,8 +3967,9 @@ impl App {
         effect
     }
 
-    fn activate_entry(&mut self, i: usize) {
-        let Some(dock) = self.docks.first() else { return };
+    fn activate_entry_on_dock(&mut self, dock_idx: usize, i: usize) {
+        let di = if dock_idx < self.docks.len() { dock_idx } else { 0 };
+        let Some(dock) = self.docks.get(di) else { return };
         let n = dock.entries.apps.len();
         if i >= n {
             self.run_func(i - n);
@@ -3805,15 +4003,13 @@ impl App {
                 }
             }
             _ => {
-                let mut v: Vec<MenuItem> = e
-                    .windows
-                    .iter()
-                    .enumerate()
-                    .map(|(k, w)| MenuItem::normal(M_WINDOW_BASE + k, w.1.chars().take(64).collect::<String>()))
-                    .collect();
-                v.push(MenuItem::sep());
-                v.push(MenuItem::danger(M_APP_QUIT, format!("退出「{}」", e.label)));
-                self.popup(v, MenuCtx::DockEntry(i));
+                // 多窗口应用左键单击直接展示与悬停一致的实时预览浮窗；若已由单击固定展开则再次点击收起
+                if self.window_preview.matches_target(di, i) && self.window_preview.pinned_by_click {
+                    self.close_window_preview();
+                    self.preview_suppressed_hover = Some((di, i));
+                } else {
+                    self.open_window_preview_for_entry(di, i, true);
+                }
             }
         }
     }
@@ -4613,6 +4809,7 @@ impl App {
     fn has_open_overlay(&self) -> bool {
         self.context_menu.is_open()
             || self.status_panel.is_open()
+            || self.window_preview.is_click_open()
             || self.topbars.iter().any(|b| b.popover.as_ref().is_some_and(|p| p.is_open()))
     }
 
@@ -4663,6 +4860,15 @@ impl App {
                 }
             }
         }
+        let mut dock_rects = Vec::new();
+        if self.window_preview.is_click_open() {
+            if let Some(r) = self.window_preview.screen_rect() {
+                overlay_rects.push(r);
+            }
+            for d in &self.docks {
+                dock_rects.extend(d.interactive_screen_rects());
+            }
+        }
         let mut topbar_toggle_rects = Vec::new();
         for bar in &self.topbars {
             if !bar.visible || bar.hidden_by_fullscreen {
@@ -4685,6 +4891,7 @@ impl App {
             generation: self.overlay_generation,
             overlay_rects,
             topbar_toggle_rects,
+            dock_rects,
             popover_rect,
             context_menu_open: self.context_menu.is_open(),
             context_menu_has_hover: self.context_menu.has_hover(),
@@ -4725,6 +4932,7 @@ impl App {
             self.close_popover();
             self.close_context_menu();
             self.close_panel();
+            self.close_window_preview();
         }
     }
 
@@ -4735,6 +4943,7 @@ impl App {
         self.close_popover();
         self.close_context_menu();
         self.close_panel();
+        self.close_window_preview();
     }
 
     fn on_overlay_wheel(&mut self, generation: usize, delta: i16) {
@@ -4758,6 +4967,7 @@ impl App {
             self.close_popover();
             self.close_context_menu();
             self.close_panel();
+            self.close_window_preview();
             return;
         }
         if self.context_menu.is_open() {
@@ -4807,7 +5017,7 @@ impl App {
         self.clear_tray_context();
         self.close_popover_immediate();
         self.close_context_menu_immediate();
-        self.window_preview.close();
+        self.close_window_preview();
         let (anchor, dpi) = {
             let bar = &self.topbars[bi];
             let mut wr = RECT::default();
@@ -5020,17 +5230,19 @@ impl App {
         self.window_preview.on_mouse_leave();
     }
 
+    pub fn preview_lbutton_down(&mut self, x: i32, y: i32) {
+        self.window_preview.on_lbutton_down(x, y);
+    }
+
     pub fn preview_lbutton_up(&mut self, x: i32, y: i32) {
         match self.window_preview.on_lbutton_up(x, y) {
             PreviewClick::Activate(h) => {
-                self.window_preview.close();
+                self.close_window_preview();
                 items::activate_window(HWND(h as *mut _));
-                self.sync_edge_timer();
             }
             PreviewClick::Close(h) => {
-                self.window_preview.close();
+                self.close_window_preview();
                 items::close_window(HWND(h as *mut _));
-                self.sync_edge_timer();
             }
             PreviewClick::None => {}
         }
@@ -5047,7 +5259,7 @@ impl App {
         self.clear_tray_context();
         self.close_context_menu_immediate();
         self.close_panel_immediate();
-        self.window_preview.close();
+        self.close_window_preview();
         self.sync_shelf_items();
         let (anchor, items, pinned) = {
             let bar = &self.topbars[bi];
@@ -5740,11 +5952,13 @@ mod tests {
     fn non_activating_overlay_mouse_hook_routes_clicks_wheel_and_slider_drag() {
         let card = RECT { left: 1600, top: 34, right: 1880, bottom: 260 };
         let toggle = RECT { left: 1700, top: 0, right: 1740, bottom: 30 };
+        let dock_cap = RECT { left: 500, top: 1000, right: 1400, bottom: 1070 };
         let mut st = OverlayHookState {
             main_hwnd: 100,
             generation: 7,
             overlay_rects: vec![card],
             topbar_toggle_rects: vec![toggle],
+            dock_rects: vec![dock_cap],
             popover_rect: Some(card),
             context_menu_open: false,
             context_menu_has_hover: false,
@@ -5753,9 +5967,11 @@ mod tests {
             tray_menu_active: false,
         };
 
-        // 点击浮层卡片内部与顶部栏切换按钮本身不提前关闭浮层，点透明间隙或外部应用则关闭
+        // 点击浮层卡片内部、顶部栏切换按钮及单击预览期间的 Dock 左键不提前关闭，点空白或外部应用则关闭
         assert_eq!(eval_mouse_ll(&st, WM_LBUTTONDOWN, POINT { x: 1700, y: 100 }, 0), MouseHookDecision::PassThrough);
         assert_eq!(eval_mouse_ll(&st, WM_LBUTTONDOWN, POINT { x: 1720, y: 15 }, 0), MouseHookDecision::PassThrough);
+        assert_eq!(eval_mouse_ll(&st, WM_LBUTTONDOWN, POINT { x: 700, y: 1030 }, 0), MouseHookDecision::PassThrough);
+        assert_eq!(eval_mouse_ll(&st, WM_RBUTTONDOWN, POINT { x: 700, y: 1030 }, 0), MouseHookDecision::DismissOverlay);
         assert_eq!(eval_mouse_ll(&st, WM_LBUTTONDOWN, POINT { x: 1700, y: 31 }, 0), MouseHookDecision::DismissOverlay);
         assert_eq!(eval_mouse_ll(&st, WM_RBUTTONDOWN, POINT { x: 400, y: 500 }, 0), MouseHookDecision::DismissOverlay);
 
@@ -5783,6 +5999,7 @@ mod tests {
             generation: 3,
             overlay_rects: vec![RECT { left: 10, top: 34, right: 200, bottom: 200 }],
             topbar_toggle_rects: Vec::new(),
+            dock_rects: Vec::new(),
             popover_rect: Some(RECT { left: 10, top: 34, right: 200, bottom: 200 }),
             context_menu_open: false,
             context_menu_has_hover: false,
@@ -5928,5 +6145,317 @@ mod tests {
         attempted.extend(first);
         let second = App::collect_uncaptured_pinned_overflow_keys(&pinned, &items, &attempted, |k| live_set.contains(k));
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn entries_equal_detects_window_count_and_title_changes() {
+        use crate::dock::items::{Entry, EntryList};
+        let mk_list = |wins: Vec<(isize, &str)>| EntryList {
+            apps: vec![Entry {
+                id: "explorer".into(),
+                pinned: Some(0),
+                running_exe: Some(r"c:\windows\explorer.exe".into()),
+                label: "文件管理器".into(),
+                icon_key: r"C:\Windows\explorer.exe".into(),
+                windows: wins.into_iter().map(|(h, t)| (h, t.to_string())).collect(),
+            }],
+            right: Vec::new(),
+        };
+
+        let one = mk_list(vec![(101, "mysql - 文件资源管理器")]);
+        let three = mk_list(vec![
+            (101, "mysql - 文件资源管理器"),
+            (102, "mysql - 文件资源管理器"),
+            (103, "WinLaunchpad - 文件资源管理器"),
+        ]);
+        let renamed = mk_list(vec![
+            (101, "mysql - 文件资源管理器"),
+            (102, "WinDock - 文件资源管理器"),
+            (103, "WinLaunchpad - 文件资源管理器"),
+        ]);
+
+        // 窗口数量从 1 变成 3 或标题变更时：结构未变（无需重排胶囊），但条目数据必须判为变化以刷新预览与点击行为
+        assert!(entries_same_structure(&one, &three));
+        assert!(!entries_equal(&one, &three));
+        assert!(entries_same_structure(&three, &renamed));
+        assert!(!entries_equal(&three, &renamed));
+        assert!(entries_equal(&three, &three));
+    }
+
+    #[test]
+    fn window_preview_eval_plan_respects_click_pin_and_hover_timeout() {
+        let mk = |pinned_by_click: bool| PreviewEvalInput {
+            overlay_blocking: false,
+            show_hover_preview: true,
+            preview_visible: true,
+            preview_target: Some((0, 1)),
+            pinned_by_click,
+            hover_target: None,
+            in_preview_rect: false,
+            leave_elapsed_ms: None,
+        };
+
+        // 悬停预览：220ms 后未回到预览区内则关闭；回到区内则清除计时
+        assert_eq!(plan_window_preview_eval(mk(false)), PreviewEvalAction::StartLeaveTimer);
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput { leave_elapsed_ms: Some(220), ..mk(false) }),
+            PreviewEvalAction::Close
+        );
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput {
+                in_preview_rect: true,
+                leave_elapsed_ms: Some(300),
+                ..mk(false)
+            }),
+            PreviewEvalAction::ClearLeaveTimer
+        );
+
+        // 单击固定展开态：即使鼠标移出 Dock/预览区，或设置中关闭了悬停预览，也绝不自动关闭
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput { leave_elapsed_ms: Some(500), ..mk(true) }),
+            PreviewEvalAction::ClearLeaveTimer
+        );
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput {
+                show_hover_preview: false,
+                leave_elapsed_ms: Some(500),
+                ..mk(true)
+            }),
+            PreviewEvalAction::Keep
+        );
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput { show_hover_preview: false, ..mk(false) }),
+            PreviewEvalAction::Close
+        );
+
+        // 悬停同槽位保持当前状态，悬停到另一运行应用槽位则切换预览，菜单遮挡时立即关闭
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput { hover_target: Some((0, 1)), ..mk(true) }),
+            PreviewEvalAction::ClearLeaveTimer
+        );
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput { hover_target: Some((0, 2)), ..mk(true) }),
+            PreviewEvalAction::ShowHover(0, 2)
+        );
+        assert_eq!(
+            plan_window_preview_eval(PreviewEvalInput {
+                overlay_blocking: true,
+                in_preview_rect: true,
+                ..mk(true)
+            }),
+            PreviewEvalAction::Close
+        );
+    }
+
+    #[test]
+    fn clicking_multi_window_dock_entry_opens_preview_instead_of_context_menu() {
+        use crate::dock::items::{Entry, EntryList};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let taskbar = TaskbarController::new(Store::new(dir.path().to_path_buf()));
+        let dummy_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("Static"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                crate::win32::hinstance(),
+                None,
+            )
+            .expect("dummy app hwnd")
+        };
+        let mon = crate::win32::primary_monitor().unwrap_or(MonitorInfo {
+            hmonitor: windows::Win32::Graphics::Gdi::HMONITOR::default(),
+            rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 0, top: 30, right: 1920, bottom: 1080 },
+            dpi: 96,
+            primary: true,
+        });
+        let cfg = Config::default();
+        let mut dock = Dock::new(std::ptr::null_mut(), mon, &cfg.dock, &cfg.appearance)
+            .expect("Dock test window should create");
+        let explorer_entry = Entry {
+            id: "explorer".into(),
+            pinned: Some(0),
+            running_exe: Some(r"c:\windows\explorer.exe".into()),
+            label: "文件管理器".into(),
+            icon_key: "special:settings".into(),
+            windows: vec![
+                (9001, "mysql - 文件资源管理器".into()),
+                (9002, "mysql - 文件资源管理器".into()),
+                (9003, "WinLaunchpad - 文件资源管理器".into()),
+            ],
+        };
+        dock.set_entries(EntryList {
+            apps: vec![
+                Entry {
+                    id: "idle".into(),
+                    pinned: Some(1),
+                    running_exe: None,
+                    label: "空闲应用".into(),
+                    icon_key: "special:settings".into(),
+                    windows: Vec::new(),
+                },
+                explorer_entry,
+            ],
+            right: Vec::new(),
+        });
+        dock.relayout(&cfg.dock, &cfg.appearance);
+
+        let icon_worker = IconWorker::start(HWND::default(), dir.path().join("icons"));
+        let app = App {
+            hwnd: dummy_hwnd,
+            mutex: HANDLE::default(),
+            store,
+            config: cfg,
+            dock_items: DockItems::default(),
+            icons: Arc::new(IconCache::default()),
+            icon_worker,
+            tray_icons: Arc::new(TrayIconCache::default()),
+            text_scratch: DibTarget::default(),
+            tray: Tray::new(dummy_hwnd, crate::win32::hinstance()),
+            taskbar,
+            heartbeat: None,
+            guard_handle: None,
+            docks: vec![dock],
+            topbars: Vec::new(),
+            settings: None,
+            context_menu: ContextMenu::default(),
+            status_panel: StatusPanel::default(),
+            topbar_menu: None,
+            status_panel_bar: None,
+            overlay_generation: 0,
+            overlay_fg: None,
+            window_preview: WindowPreview::default(),
+            preview_leave_at: None,
+            preview_suppressed_hover: None,
+            snap: MonitorState::default(),
+            dock_visible: true,
+            topbar_visible: true,
+            dock_revealed: false,
+            mouse_in_dock: false,
+            edge_since: None,
+            hide_at: None,
+            trash_full: false,
+            last_frame: Instant::now(),
+            frame_on: false,
+            edge_timer_on: false,
+            slow_ticks: 0,
+            last_clock: String::new(),
+            last_ime: String::new(),
+            tray_raw_items: Vec::new(),
+            tray_snapshot_generation: 0,
+            last_tray_refresh: None,
+            last_tray_details: None,
+            tray_details_pending: false,
+            overflow_live_attempted: HashSet::new(),
+            pinned_overflow_window_state: HashMap::new(),
+            tray_work: None,
+            tray_seed: TraySeed::Ready,
+            tray_gate: TrayTipGate::default(),
+            tray_tip: TrayTooltip::default(),
+            topbar_leave_sync: None,
+            temp_show_until: None,
+            display_dirty_at: None,
+            cursor_monitor: 0,
+            color_sampling: None,
+            color_token: 0,
+            color_busy: false,
+            dock_color_token: 0,
+            dock_color_busy: false,
+            last_beat: Instant::now(),
+            menu_ctx: MenuCtx::None,
+            update_checked: false,
+            exiting: false,
+        };
+
+        struct Cleanup(App);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = KillTimer(self.0.hwnd, TIMER_FRAME);
+                    let _ = KillTimer(self.0.hwnd, TIMER_EDGE);
+                }
+                uninstall_overlay_hooks();
+                self.0.window_preview.destroy();
+                self.0.context_menu.destroy();
+                for d in &mut self.0.docks {
+                    d.destroy();
+                }
+                unsafe {
+                    let _ = DestroyWindow(self.0.hwnd);
+                }
+            }
+        }
+        let mut guard = Cleanup(app);
+        let app = &mut guard.0;
+
+        let cap = app.docks[0].capsule_rect();
+        let slot1 = app.docks[0].layout.slots[1];
+        let sx = cap.left as f32 + slot1.center_x;
+        let sy = cap.top as f32 + slot1.center_y;
+        let dock_hwnd = app.docks[0].hwnd_overlay;
+
+        // 1. 左键单击多窗口应用：应打开缩略图预览浮窗，绝不弹出图1式文字列表菜单
+        app.dock_lbutton_down(dock_hwnd, sx, sy);
+        app.dock_lbutton_up(dock_hwnd, sx, sy);
+        assert!(!app.context_menu.is_open(), "多窗口应用单击不得打开文字菜单");
+        assert!(app.window_preview.visible, "多窗口应用单击应打开缩略图预览窗");
+        assert!(app.window_preview.is_click_open());
+        assert!(app.window_preview.matches_target(0, 1));
+        assert!(app.has_open_overlay());
+
+        // 2. 光标移到屏幕外且关闭悬停预览开关时，单击展开的预览依然保持可见
+        app.preview_leave_at = Some(Instant::now() - Duration::from_secs(1));
+        app.eval_window_preview(POINT { x: -9999, y: -9999 });
+        assert!(app.window_preview.visible);
+        app.config.dock.show_window_preview = false;
+        app.eval_window_preview(POINT { x: -9999, y: -9999 });
+        assert!(app.window_preview.visible);
+        app.config.dock.show_window_preview = true;
+
+        // 3. 再次单击同一 Dock 图标：切换收起预览并抑制原位悬停立即重开
+        app.dock_lbutton_down(dock_hwnd, sx, sy);
+        app.dock_lbutton_up(dock_hwnd, sx, sy);
+        assert!(!app.window_preview.visible);
+        assert_eq!(app.preview_suppressed_hover, Some((0, 1)));
+        app.docks[0].mouse_in = true;
+        app.docks[0].hover = Some(1);
+        app.docks[0].hover_since = Some(Instant::now() - Duration::from_secs(1));
+        app.eval_window_preview(POINT { x: 0, y: 0 });
+        assert!(!app.window_preview.visible);
+
+        // 4. 先悬停打开预览，再单击同一图标：平滑升级为单击固定态且不关闭
+        app.preview_suppressed_hover = None;
+        app.open_window_preview_for_entry(0, 1, false);
+        assert!(app.window_preview.visible);
+        assert!(!app.window_preview.is_click_open());
+        app.dock_lbutton_down(dock_hwnd, sx, sy);
+        app.dock_lbutton_up(dock_hwnd, sx, sy);
+        assert!(app.window_preview.visible);
+        assert!(app.window_preview.is_click_open());
+
+        // 5. 按 Esc 可收起单击展开的预览浮窗
+        let gen = app.overlay_generation;
+        app.on_overlay_key(gen, VK_ESCAPE.0 as u32);
+        assert!(!app.window_preview.visible);
+
+        // 6. 右键菜单点击「打开」同样打开缩略图预览而非文字列表菜单
+        app.dock_menu_action(M_APP_OPEN, MenuCtx::DockEntry(0, 1));
+        assert!(!app.context_menu.is_open());
+        assert!(app.window_preview.visible);
+        assert!(app.window_preview.is_click_open());
+
+        // 7. 若运行窗口全部关闭，同步方法应自动收起预览浮窗
+        app.docks[0].entries.apps[1].windows.clear();
+        app.sync_open_window_preview();
+        assert!(!app.window_preview.visible);
     }
 }
