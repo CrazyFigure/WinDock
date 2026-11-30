@@ -610,16 +610,74 @@ pub fn capture_screen_rect(x: i32, y: i32, w: i32, h: i32) -> Option<IconPixels>
     }
 }
 
-/// 将不透明的原生托盘截图转为带透明背景的图标像素。
+/// 从 1px 外圈边缘计算稳健背景色与波动幅度（按通道取中位数以抗单边亮线/亚克力噪点）。
+fn sample_perimeter_background(px: &[u8], w: usize, h: usize) -> Option<(u8, u8, u8, u16)> {
+    if w == 0 || h == 0 || px.len() < w * h * 4 {
+        return None;
+    }
+    let mut bs = Vec::with_capacity(w * 2 + h * 2);
+    let mut gs = Vec::with_capacity(w * 2 + h * 2);
+    let mut rs = Vec::with_capacity(w * 2 + h * 2);
+    for y in 0..h {
+        for x in 0..w {
+            if y == 0 || y + 1 == h || x == 0 || x + 1 == w {
+                let i = (y * w + x) * 4;
+                bs.push(px[i]);
+                gs.push(px[i + 1]);
+                rs.push(px[i + 2]);
+            }
+        }
+    }
+    if bs.is_empty() {
+        return None;
+    }
+    bs.sort_unstable();
+    gs.sort_unstable();
+    rs.sort_unstable();
+    let mid = bs.len() / 2;
+    let (kb, kg, kr) = (bs[mid], gs[mid], rs[mid]);
+
+    // 取外圈色差的 75% 分位衡量背景平滑度，忽略顶部细线等局部离群边缘像素
+    let mut dists = Vec::with_capacity(bs.len());
+    for y in 0..h {
+        for x in 0..w {
+            if y == 0 || y + 1 == h || x == 0 || x + 1 == w {
+                let i = (y * w + x) * 4;
+                let d = px[i].abs_diff(kb) as u16
+                    + px[i + 1].abs_diff(kg) as u16
+                    + px[i + 2].abs_diff(kr) as u16;
+                dists.push(d);
+            }
+        }
+    }
+    dists.sort_unstable();
+    let spread = dists[(dists.len() * 3) / 4];
+    Some((kb, kg, kr, spread))
+}
+
+/// 将不透明的原生托盘截图转为带透明背景的预乘图标像素（支持中位数色键、羽化抗锯齿与背景去杂边）。
 pub fn key_out_icon_background(mut px: Vec<u8>, w: i32, h: i32) -> Option<IconPixels> {
-    let background = px.get(..3)?;
-    let (kb, kg, kr) = (background[0], background[1], background[2]);
-    for pixel in px.chunks_exact_mut(4) {
+    let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    let (kb, kg, kr, spread) = sample_perimeter_background(&px, wu, hu)?;
+    let low = (spread + 12).clamp(14, 34);
+    let high = (low + 26).min(68);
+    let span = (high - low) as f32;
+    let total = wu.checked_mul(hu)?;
+    for pixel in px.chunks_exact_mut(4).take(total) {
         let distance = pixel[0].abs_diff(kb) as u16 + pixel[1].abs_diff(kg) as u16 + pixel[2].abs_diff(kr) as u16;
-        if distance < 24 {
+        if distance <= low {
             pixel.fill(0);
-        } else {
+        } else if distance >= high {
             pixel[3] = 255;
+        } else {
+            // 过渡带按比例剥离背景色并做预乘钳位，消除浅色/深色任务栏抓图边缘灰圈
+            let t = (distance - low) as f32 / span;
+            let a = (t * 255.0).round().clamp(1.0, 255.0);
+            let inv = 1.0 - t;
+            pixel[0] = (pixel[0] as f32 - inv * kb as f32).round().clamp(0.0, a) as u8;
+            pixel[1] = (pixel[1] as f32 - inv * kg as f32).round().clamp(0.0, a) as u8;
+            pixel[2] = (pixel[2] as f32 - inv * kr as f32).round().clamp(0.0, a) as u8;
+            pixel[3] = a as u8;
         }
     }
     Some(IconPixels { w: w as u32, h: h as u32, px: Arc::new(px) })
@@ -1194,5 +1252,49 @@ mod tests {
         .expect("应成功提取回收站高清图标");
         assert_eq!((stock.w, stock.h), (DOCK_ICON_SRC_SIZE, DOCK_ICON_SRC_SIZE));
         assert!(stock.px.chunks_exact(4).any(|p| p[3] > 200));
+    }
+
+    #[test]
+    fn key_out_icon_background_uses_perimeter_median_and_preserves_dark_foreground() {
+        // 模拟深色 Win11 托盘背景 (32, 32, 36)，首行带有一条灰白顶部边线噪点，中心为彩色+纯黑前景图标
+        let (w, h) = (18, 18);
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                if y == 0 {
+                    // 顶部边线离群像素不应干扰背景色键
+                    raw[i..i + 4].copy_from_slice(&[220, 220, 220, 255]);
+                } else {
+                    raw[i..i + 4].copy_from_slice(&[36, 32, 32, 255]);
+                }
+            }
+        }
+        // 中心绘制纯黑机身与彩色围巾像素，以及外圈抗锯齿过渡像素
+        for y in 4..14 {
+            for x in 4..14 {
+                let i = ((y * w + x) * 4) as usize;
+                if y >= 9 && y <= 11 {
+                    raw[i..i + 4].copy_from_slice(&[40, 40, 220, 255]); // 红色
+                } else {
+                    raw[i..i + 4].copy_from_slice(&[4, 4, 4, 255]); // 纯黑机身
+                }
+            }
+        }
+        // 右侧抗锯齿过渡像素（略偏离背景但未完全不透明）
+        let edge = ((8 * w + 14) * 4) as usize;
+        raw[edge..edge + 4].copy_from_slice(&[24, 22, 22, 255]);
+
+        let keyed = key_out_icon_background(raw, w, h).expect("应成功抠出托盘图标背景");
+        let px = keyed.px.as_slice();
+        // 背景底角应全透明
+        assert_eq!(px[((17 * w + 17) * 4 + 3) as usize], 0);
+        // 纯黑与红色图标主体保持完全不透明
+        assert_eq!(px[((6 * w + 8) * 4 + 3) as usize], 255);
+        assert_eq!(px[((10 * w + 8) * 4 + 3) as usize], 255);
+        // 所有像素严格满足预乘 Alpha 不变量
+        for p in px.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
     }
 }

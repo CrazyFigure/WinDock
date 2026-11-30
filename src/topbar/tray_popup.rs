@@ -11,7 +11,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, GetDC, MonitorFromRect, ReleaseDC, CAPTUREBLT, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BitBlt, GetDC, GdiFlush, MonitorFromRect, ReleaseDC, CAPTUREBLT, MONITOR_DEFAULTTONEAREST,
+    SRCCOPY,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -186,26 +187,28 @@ fn rects_intersect(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
-/// 临时对与遮罩区域相交的 Dock / 预览窗开启 `WDA_EXCLUDEFROMCAPTURE`，
+/// 临时对与目标矩形相交的自有窗口开启 `WDA_EXCLUDEFROMCAPTURE`，
 /// 让 `BitBlt` 直接捕获纯净底层画面且物理屏幕零闪烁；离开作用域时自动恢复 `WDA_NONE`。
-struct CaptureExclusionGuard {
+pub(crate) struct CaptureExclusionGuard {
     excluded: Vec<HWND>,
 }
 
 impl CaptureExclusionGuard {
-    fn exclude_intersecting(hwnds: &[isize], bounds: RECT) -> Self {
+    fn exclude_hwnds_intersecting(hwnds: &[HWND], bounds: RECT) -> Self {
         let mut excluded = Vec::new();
         unsafe {
-            for &raw in hwnds {
-                if raw == 0 {
-                    continue;
-                }
-                let hwnd = HWND(raw as *mut _);
-                if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            for &hwnd in hwnds {
+                if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                     continue;
                 }
                 let mut rc = RECT::default();
                 if GetWindowRect(hwnd, &mut rc).is_err() || !rects_intersect(rc, bounds) {
+                    continue;
+                }
+                let mut cur_affinity = 0u32;
+                if GetWindowDisplayAffinity(hwnd, &mut cur_affinity).is_ok()
+                    && cur_affinity != WDA_NONE.0
+                {
                     continue;
                 }
                 if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
@@ -219,6 +222,43 @@ impl CaptureExclusionGuard {
         }
         Self { excluded }
     }
+
+    fn exclude_intersecting(hwnds: &[isize], bounds: RECT) -> Self {
+        let list: Vec<HWND> = hwnds
+            .iter()
+            .filter(|&&raw| raw != 0)
+            .map(|&raw| HWND(raw as *mut _))
+            .collect();
+        Self::exclude_hwnds_intersecting(&list, bounds)
+    }
+
+    /// 枚举当前进程所有与目标区域相交的可见顶层窗口并临时排除出屏幕捕获，用于透穿遮罩采集原生溢出托盘像素。
+    pub(crate) fn exclude_own_intersecting(bounds: RECT) -> Self {
+        struct Search {
+            pid: u32,
+            bounds: RECT,
+            hwnds: Vec<HWND>,
+        }
+        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+            let search = &mut *(data.0 as *mut Search);
+            if window_pid(hwnd) == search.pid && IsWindowVisible(hwnd).as_bool() {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() && rects_intersect(rc, search.bounds) {
+                    search.hwnds.push(hwnd);
+                }
+            }
+            true.into()
+        }
+        let mut search = Search {
+            pid: std::process::id(),
+            bounds,
+            hwnds: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM(&mut search as *mut _ as isize));
+        }
+        Self::exclude_hwnds_intersecting(&search.hwnds, bounds)
+    }
 }
 
 impl Drop for CaptureExclusionGuard {
@@ -231,6 +271,83 @@ impl Drop for CaptureExclusionGuard {
             }
         }
     }
+}
+
+/// 判断目标窗口上方是否存在外部进程的可见非遮罩窗口遮挡指定屏幕区域（排除 WinDock 自有窗口与目标附属浮层）。
+pub(crate) fn is_occluded_by_external_window(target: HWND, rect: RECT) -> bool {
+    if target.0.is_null() {
+        return true;
+    }
+    let self_pid = std::process::id();
+    unsafe {
+        let target_pid = window_pid(target);
+        let mut cur = GetWindow(target, GW_HWNDPREV).unwrap_or_default();
+        while !cur.0.is_null() {
+            if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                let mut cloaked = 0u32;
+                let is_cloaked = DwmGetWindowAttribute(
+                    cur,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut _,
+                    4,
+                )
+                .is_ok()
+                    && cloaked != 0;
+                if !is_cloaked {
+                    let pid = window_pid(cur);
+                    // 跳过 WinDock 自有窗口（捕获前已排除）以及 Explorer 同属浮层子窗
+                    let is_own = pid == self_pid;
+                    let is_target_owned = pid == target_pid
+                        && (GetWindow(cur, GW_OWNER) == Ok(target)
+                            || GetAncestor(cur, GA_ROOTOWNER) == target);
+                    if !is_own && !is_target_owned {
+                        let mut wr = RECT::default();
+                        if GetWindowRect(cur, &mut wr).is_ok() && rects_intersect(wr, rect) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+        }
+    }
+    false
+}
+
+/// 在临时排除 WinDock 自有窗口（含托盘遮罩、Dock、浮层等）后截取屏幕指定矩形到 DIB，物理屏幕零闪烁。
+pub(crate) fn capture_screen_excluding_own(bounds: RECT) -> Option<DibTarget> {
+    let w = bounds.right - bounds.left;
+    let h = bounds.bottom - bounds.top;
+    let mut image = DibTarget::default();
+    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 2_097_152 || !image.ensure(w, h) {
+        return None;
+    }
+    let memory = image.mem_dc?;
+    unsafe {
+        let copied = {
+            let _exclude = CaptureExclusionGuard::exclude_own_intersecting(bounds);
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return None;
+            }
+            let res = BitBlt(
+                memory,
+                0,
+                0,
+                w,
+                h,
+                screen,
+                bounds.left,
+                bounds.top,
+                SRCCOPY | CAPTUREBLT,
+            );
+            let _ = GdiFlush();
+            ReleaseDC(None, screen);
+            res
+        };
+        copied.ok()?;
+    }
+    Some(image)
 }
 
 struct CoverWindowState {
@@ -1755,6 +1872,63 @@ mod tests {
 
             let _ = DestroyWindow(intersecting);
             let _ = DestroyWindow(disjoint);
+        }
+    }
+
+    #[test]
+    fn own_exclusion_and_external_occlusion_checks_work_together() {
+        unsafe {
+            let bounds = RECT {
+                left: 1600,
+                top: 860,
+                right: 1860,
+                bottom: 1020,
+            };
+            let target = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("Static"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                1620,
+                880,
+                200,
+                120,
+                None,
+                None,
+                crate::win32::hinstance(),
+                None,
+            )
+            .unwrap();
+            let cover = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("Static"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                1610,
+                870,
+                220,
+                140,
+                None,
+                None,
+                crate::win32::hinstance(),
+                None,
+            )
+            .unwrap();
+            let _ = SetWindowPos(cover, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+            let mut aff_cover = 0u32;
+            {
+                let _guard = CaptureExclusionGuard::exclude_own_intersecting(bounds);
+                GetWindowDisplayAffinity(cover, &mut aff_cover).unwrap();
+                assert_eq!(aff_cover, WDA_EXCLUDEFROMCAPTURE.0);
+                // 自身进程创建的遮罩不应被判定为“外部窗口遮挡”
+                assert!(!is_occluded_by_external_window(target, RECT { left: 1640, top: 900, right: 1680, bottom: 940 }));
+            }
+            GetWindowDisplayAffinity(cover, &mut aff_cover).unwrap();
+            assert_eq!(aff_cover, WDA_NONE.0);
+
+            let _ = DestroyWindow(cover);
+            let _ = DestroyWindow(target);
         }
     }
 

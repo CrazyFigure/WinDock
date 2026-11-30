@@ -4,6 +4,7 @@
 //! 退出顺序：撤销 AppBar → 恢复任务栏 → 通知守护进程 → 清除恢复标记。
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::os::windows::io::IntoRawHandle;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -748,6 +749,10 @@ pub struct App {
     pub last_tray_refresh: Option<Instant>,
     last_tray_details: Option<Instant>,
     tray_details_pending: bool,
+    /// 本会话内已主动触发过一次原生溢出区实时抓图的固定项键集合，避免反复借用溢出面板
+    overflow_live_attempted: HashSet<String>,
+    /// 记录固定溢出项上一次是否有可见应用窗口，用于感知应用登录/切窗后重抓一次实时图标
+    pinned_overflow_window_state: HashMap<String, bool>,
     tray_work: Option<TrayWork>,
     tray_seed: TraySeed,
     tray_gate: TrayTipGate,
@@ -891,6 +896,8 @@ pub fn run(open_settings: bool) -> i32 {
         last_tray_refresh: None,
         last_tray_details: None,
         tray_details_pending: false,
+        overflow_live_attempted: HashSet::new(),
+        pinned_overflow_window_state: HashMap::new(),
         tray_work: None,
         tray_seed: TraySeed::Ready,
         tray_gate: TrayTipGate::default(),
@@ -1781,6 +1788,27 @@ impl App {
         }
     }
 
+    /// 筛选出已固定在顶部栏、位于原生溢出区且尚停留在静态注册快照的托盘键，用于首轮一次性补采实时图标。
+    fn collect_uncaptured_pinned_overflow_keys(
+        pinned_keys: &[String],
+        items: &[TrayItem],
+        attempted: &HashSet<String>,
+        is_live: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        pinned_keys
+            .iter()
+            .filter(|key| {
+                !attempted.contains(*key)
+                    && items.iter().any(|item| {
+                        item.key == **key
+                            && item.overflow
+                            && item.uia_key.as_deref().is_some_and(|uk| !is_live(uk))
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// 判断当前是否处于 Dock 活跃交互或屏幕底部任务栏热区，避免此时触发后台托盘遮罩采样。
     fn dock_busy_for_tray_reveal(&self) -> bool {
         if self.mouse_in_dock || self.edge_since.is_some() || self.window_preview.visible {
@@ -1810,6 +1838,26 @@ impl App {
             }
         }
         false
+    }
+
+    /// 主动发起一次包含原生溢出区实时抓图的托盘刷新，用于收纳格开启、手动刷新或首次同步固定溢出项。
+    pub fn refresh_tray_with_overflow(&mut self) {
+        self.tray_details_pending = true;
+        self.cancel_background_tray_refresh();
+        self.refresh_tray();
+    }
+
+    /// 收集顶部栏中已固定但尚未采到实时溢出区图像的条目键。
+    fn uncaptured_pinned_overflow_keys(&self) -> Vec<String> {
+        let Some(bar) = self.topbars.first() else {
+            return Vec::new();
+        };
+        Self::collect_uncaptured_pinned_overflow_keys(
+            &self.config.topbar.pinned_tray_keys,
+            &bar.tray_items,
+            &self.overflow_live_attempted,
+            |uk| self.tray_icons.is_live(uk),
+        )
     }
 
     pub fn refresh_tray(&mut self) {
@@ -1921,6 +1969,18 @@ impl App {
             self.config.topbar.pinned_tray_keys = pins.clone();
             let _ = self.store.save_config(&self.config);
         }
+        // 当固定溢出项的应用窗口显隐发生变化（如 QQ 登录后关闭登录窗或打开主窗）时，允许重新同步一次真实托盘图标
+        for item in items.iter().filter(|item| item.overflow && pins.contains(&item.key)) {
+            let has_windows = !item.app_hwnds.is_empty();
+            if self
+                .pinned_overflow_window_state
+                .insert(item.key.clone(), has_windows)
+                .is_some_and(|prev| prev != has_windows)
+            {
+                self.overflow_live_attempted.remove(&item.key);
+            }
+        }
+        self.pinned_overflow_window_state.retain(|k, _| pins.contains(k));
         for bar in &mut self.topbars {
             bar.tray_items = items.clone();
             bar.pinned.clone_from(&pins);
@@ -2504,6 +2564,17 @@ impl App {
             if (tracks_visible_icons || taskbar_open) && due && !foreground_has_menu()
                 && (taskbar_open || !self.dock_busy_for_tray_reveal())
             {
+                // 对固定在顶部栏且尚无实时屏幕图像的溢出区图标，仅补抓一次真实溢出图标（避免周期性打扰前台）
+                if !taskbar_open
+                    && !self.tray_details_pending
+                    && self.last_tray_details.is_none_or(|last| last.elapsed() >= Duration::from_secs(5))
+                {
+                    let pending = self.uncaptured_pinned_overflow_keys();
+                    if !pending.is_empty() {
+                        self.overflow_live_attempted.extend(pending);
+                        self.tray_details_pending = true;
+                    }
+                }
                 self.refresh_tray();
             }
         }
@@ -5034,7 +5105,14 @@ impl App {
         if need_anim {
             self.ensure_frame();
         }
-        self.refresh_tray();
+        // 打开收纳格时顺带刷新溢出区真实图标与实时提示（3 秒防抖），避免停留在注册表陈旧快照
+        if !self.tray_gate.has_active_menu()
+            && self.last_tray_details.is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
+        {
+            self.refresh_tray_with_overflow();
+        } else {
+            self.refresh_tray();
+        }
     }
 
     fn clear_popover_tracking(&mut self) {
@@ -5284,6 +5362,7 @@ impl App {
         if let Some(pos) = keys.iter().position(|k| k == key) {
             keys.remove(pos);
         } else {
+            self.overflow_live_attempted.remove(key);
             keys.push(key.to_string());
         }
         self.apply_pinned_tray_keys(keys);
@@ -5813,5 +5892,41 @@ mod tests {
         assert_eq!(plan_dock_drop(true, false, false, None, false, &folder), DockDropAction::PinAppsOrFolders);
         assert_eq!(classify_drop_path("C:\\Demo\\RecipeRopSetpointDO.java"), DropPathKind::PlainFile);
         assert_eq!(classify_drop_path("C:\\Demo\\idea64.exe"), DropPathKind::App);
+    }
+
+    #[test]
+    fn collects_only_uncaptured_pinned_overflow_items_once() {
+        let mk_item = |key: &str, uia: &str, overflow: bool| TrayItem {
+            key: key.into(),
+            name: key.into(),
+            native_tip: None,
+            uia_key: Some(uia.into()),
+            registration: Some(1),
+            legacy_keys: Vec::new(),
+            overflow,
+            app_exe: None,
+            app_hwnds: Vec::new(),
+        };
+        let items = vec![
+            mk_item("tray:qq", "tray:qq", true),
+            mk_item("tray:pixpin", "tray:pixpin", true),
+            mk_item("tray:weixin", "tray:weixin", false),
+            mk_item("tray:unpinned", "tray:unpinned", true),
+        ];
+        let pinned = vec![
+            "tray:qq".to_string(),
+            "tray:pixpin".to_string(),
+            "tray:weixin".to_string(),
+        ];
+        let mut attempted = HashSet::new();
+        let live_set: HashSet<&str> = ["tray:pixpin"].into_iter().collect();
+
+        // 仅有未采集实时图像的固定溢出项（tray:qq）会被纳入补采计划
+        let first = App::collect_uncaptured_pinned_overflow_keys(&pinned, &items, &attempted, |k| live_set.contains(k));
+        assert_eq!(first, vec!["tray:qq".to_string()]);
+
+        attempted.extend(first);
+        let second = App::collect_uncaptured_pinned_overflow_keys(&pinned, &items, &attempted, |k| live_set.contains(k));
+        assert!(second.is_empty());
     }
 }

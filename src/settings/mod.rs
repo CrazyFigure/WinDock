@@ -1893,7 +1893,7 @@ impl Dlg {
                 self.dock_sel = i.min(app.dock_items.items.len().saturating_sub(1));
             }
             Hit::TrayRefresh => {
-                app.refresh_tray();
+                app.refresh_tray_with_overflow();
                 self.tray_scroll = self.tray_scroll.min(tray_items(app).len().saturating_sub(TRAY_VISIBLE));
             }
             Hit::TrayRow(i) => {

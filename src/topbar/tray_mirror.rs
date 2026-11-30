@@ -379,11 +379,24 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                 return TraySnapshot::default();
             }
             let covered = reveal.is_some();
-            let mut snapshot = collect_snapshot(main.as_deref(), overflow.as_deref(), &cache, generation, covered, registered.as_deref());
+            let overflow_win = overflow.as_ref().and_then(|_| overflow_window(tray, true));
+            let mut snapshot = collect_snapshot(
+                uia,
+                main.as_deref(),
+                overflow.as_deref_mut(),
+                overflow_win,
+                &cache,
+                generation,
+                covered,
+                registered.as_deref(),
+            );
             if read_overflow && overflow.is_none() && !stop() {
-                // 后台借用原生溢出区只读取 UIA 状态，图像沿用注册缓存。
-                snapshot.overflow = read_hidden_overflow(uia, tray, registered.as_deref(), &cache, cover_ctx.clone(), &cancel)
-                    .map(|buttons| buttons.into_iter().map(|button| button.item).collect());
+                if let Some((buttons, live_changed)) =
+                    read_hidden_overflow(uia, tray, registered.as_deref(), &cache, generation, cover_ctx.clone(), &cancel)
+                {
+                    snapshot.icons_changed |= live_changed;
+                    snapshot.overflow = Some(buttons.into_iter().map(|button| button.item).collect());
+                }
             }
             if !read_overflow && !stop() {
                 sample_flashing(main.as_deref().unwrap_or_default(), &pinned, &cache, &cancel);
@@ -614,6 +627,8 @@ fn read_registrations(tray: HWND, cache: &TrayIconCache, generation: u64, cancel
         |id, snap_hash| cache.snapshot_unchanged(id, snap_hash),
         canceled,
     )?;
+    let active_ids: HashSet<u64> = registered.iter().map(|entry| entry.id).collect();
+    cache.sync_active_ids(&active_ids);
     for entry in &mut registered {
         let key = entry.key();
         if let Some(pixels) = entry.pixels.take() {
@@ -665,9 +680,10 @@ fn read_hidden_overflow(
     tray: HWND,
     registered: Option<&[Registration]>,
     cache: &TrayIconCache,
+    generation: u64,
     cover_ctx: CoverContext,
     cancel: &Arc<CancelSignal>,
-) -> Option<Vec<NativeButton>> {
+) -> Option<(Vec<NativeButton>, bool)> {
     let popup = HiddenOverflow::open(uia, tray, cover_ctx, Some(cancel.clone()))?;
     let expected = registered.map_or(1, |entries| entries.iter().filter(|entry| entry.overflow).count().max(1));
     let mut overflow = wait_for_buttons(
@@ -678,10 +694,13 @@ fn read_hidden_overflow(
         |_, overflow| cancel.is_canceled() || overflow.is_some_and(|buttons| buttons.len() >= expected),
     )
     .1;
+    if cancel.is_canceled() {
+        drop(popup);
+        return None;
+    }
     let live_rects = registered
         .map(|entries| collect_overflow_live_rects(Some(popup.window), entries))
         .unwrap_or_default();
-    drop(popup);
     if let Some(registered) = registered {
         let tips = cache.learned_tips_snapshot();
         associate_buttons(None, overflow.as_deref_mut(), registered, &live_rects, &tips);
@@ -689,7 +708,14 @@ fn read_hidden_overflow(
             cache.record_learned_tips(buttons);
         }
     }
-    overflow
+    // 趁原生溢出面板已在遮罩后展开，先等 XAML 淡入稳定再穿透遮罩采集真实图标像素，替换注册表陈旧快照
+    let live_changed = if let Some(buttons) = overflow.as_deref_mut() {
+        capture_overflow_buttons(uia, popup.window, buttons, cache, generation, true, Some(cancel))
+    } else {
+        false
+    };
+    drop(popup);
+    overflow.map(|buttons| (buttons, live_changed))
 }
 
 /// 悬停读取隐藏区时用遮罩挡住系统面板，并在 Explorer 接管焦点后归还给原窗口。
@@ -1003,35 +1029,199 @@ fn icon_from_surface(bounds: &RECT, dib: &DibTarget, rect: RECT) -> Option<IconP
     crate::dock::icons::key_out_icon_background(pixels, rect.right - rect.left, rect.bottom - rect.top)
 }
 
+/// 刷新原生按钮内 `Image` 控件的最新屏幕矩形，兼容 XAML 溢出浮层滑入动画导致的短暂坐标漂移。
+fn refresh_button_image_rects(uia: &IUIAutomation, buttons: &mut [NativeButton]) {
+    let Ok(image_cond) = (unsafe {
+        uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ImageControlTypeId.0))
+    }) else {
+        return;
+    };
+    for button in buttons {
+        let updated = unsafe {
+            button
+                .element
+                .FindFirst(TreeScope_Descendants, &image_cond)
+                .and_then(|image| image.CurrentBoundingRectangle())
+                .or_else(|_| button.element.CurrentBoundingRectangle())
+        };
+        if let Ok(rect) = updated {
+            if rect.right > rect.left && rect.bottom > rect.top {
+                button.image_rect = rect;
+            }
+        }
+    }
+}
+
+/// 采样所有按钮图像区域的像素哈希，用于判定 XAML 溢出浮层淡入动画是否已静止就绪。
+fn sample_buttons_surface_hash(bounds: &RECT, dib: &DibTarget, buttons: &[NativeButton]) -> u64 {
+    let Some(ptr) = (!dib.ptr.is_null()).then_some(dib.ptr) else {
+        return 0;
+    };
+    let stride = dib.w as usize * 4;
+    let src = unsafe { std::slice::from_raw_parts(ptr as *const u8, stride * dib.h as usize) };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for button in buttons {
+        let r = button.image_rect;
+        let x0 = (r.left - bounds.left).clamp(0, dib.w);
+        let y0 = (r.top - bounds.top).clamp(0, dib.h);
+        let x1 = (r.right - bounds.left).clamp(x0, dib.w);
+        let y1 = (r.bottom - bounds.top).clamp(y0, dib.h);
+        for y in y0..y1 {
+            let row = y as usize * stride;
+            for b in &src[row + x0 as usize * 4..row + x1 as usize * 4] {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x1000_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+fn wait_cancelable(cancel: Option<&CancelSignal>, ms: u64) -> bool {
+    let dur = Duration::from_millis(ms);
+    if let Some(sig) = cancel {
+        sig.wait_timeout(dur)
+    } else {
+        thread::sleep(dur);
+        false
+    }
+}
+
+/// 截取溢出区原生图标像素并更新为 `Live` 缓存：通过排除 WinDock 自有遮罩窗口零闪烁直采屏幕上的真实 XAML 图标。
+fn capture_overflow_buttons(
+    uia: &IUIAutomation,
+    overflow_hwnd: HWND,
+    buttons: &mut [NativeButton],
+    cache: &TrayIconCache,
+    generation: u64,
+    settle: bool,
+    cancel: Option<&CancelSignal>,
+) -> bool {
+    if buttons.is_empty() || overflow_hwnd.0.is_null() {
+        return false;
+    }
+    if cancel.is_some_and(|sig| sig.is_canceled()) {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(overflow_hwnd, &mut bounds).is_err() }
+        || bounds.right <= bounds.left
+        || bounds.bottom <= bounds.top
+    {
+        return false;
+    }
+
+    let mut captured: Option<(RECT, DibTarget)> = None;
+    if settle {
+        // 先等待 Win11 XAML 溢出浮层完成大部分淡入再连续对比两帧，确认透明度与坐标已稳定
+        if wait_cancelable(cancel, 110) {
+            return false;
+        }
+        let mut prev_hash: Option<u64> = None;
+        for step in 0..3 {
+            if cancel.is_some_and(|sig| sig.is_canceled()) {
+                return false;
+            }
+            refresh_button_image_rects(uia, buttons);
+            if unsafe { GetWindowRect(overflow_hwnd, &mut bounds).is_ok() }
+                && bounds.right > bounds.left
+                && bounds.bottom > bounds.top
+            {
+                if let Some(dib) = tray_popup::capture_screen_excluding_own(bounds) {
+                    let h = sample_buttons_surface_hash(&bounds, &dib, buttons);
+                    captured = Some((bounds, dib));
+                    if prev_hash == Some(h) && h != 0 {
+                        break;
+                    }
+                    prev_hash = Some(h);
+                }
+            }
+            if step < 2 && wait_cancelable(cancel, 40) {
+                return false;
+            }
+        }
+    } else if let Some(dib) = tray_popup::capture_screen_excluding_own(bounds) {
+        captured = Some((bounds, dib));
+    }
+
+    // 兜底：若屏幕直采失败（如无有效屏幕上下文），对经典溢出窗口尝试 PrintWindow
+    if captured.is_none() {
+        captured = print_surface(overflow_hwnd);
+    }
+    let Some((bounds, dib)) = captured else {
+        return false;
+    };
+
+    let mut icons_changed = false;
+    for button in buttons.iter() {
+        if cancel.is_some_and(|sig| sig.is_canceled()) {
+            break;
+        }
+        let icon = button.image_rect;
+        let width = icon.right - icon.left;
+        let height = icon.bottom - icon.top;
+        if !(8..=128).contains(&width) || !(8..=128).contains(&height) {
+            continue;
+        }
+        let area = RECT {
+            left: (icon.left - 1).max(bounds.left),
+            top: (icon.top - 1).max(bounds.top),
+            right: (icon.right + 1).min(bounds.right),
+            bottom: (icon.bottom + 1).min(bounds.bottom),
+        };
+        if area.right - area.left < 8 || area.bottom - area.top < 8 {
+            continue;
+        }
+        if tray_popup::is_occluded_by_external_window(overflow_hwnd, area) {
+            continue;
+        }
+        if let Some(pixels) = icon_from_surface(&bounds, &dib, area)
+            .as_ref()
+            .and_then(crop_opaque)
+            .filter(|cropped| looks_like_real_icon(cropped))
+            .and_then(|p| normalize_square(&p, 32))
+        {
+            icons_changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
+        }
+    }
+    icons_changed
+}
+
 fn collect_snapshot(
+    uia: &IUIAutomation,
     main: Option<&[NativeButton]>,
-    overflow: Option<&[NativeButton]>,
+    mut overflow: Option<&mut [NativeButton]>,
+    overflow_win: Option<HWND>,
     cache: &TrayIconCache,
     generation: u64,
     covered: bool,
     registered: Option<&[Registration]>,
 ) -> TraySnapshot {
     let mut icons_changed = false;
-    let mut collect = |buttons: &[NativeButton]| {
+    let main = main.map(|buttons| {
         let mut printed = None;
-        buttons.iter().map(|button| {
-            // 溢出区已存在注册表高清快照时，不再用易受动画/边框干扰的屏幕抓图覆盖
-            let keep_registered_overflow = button.item.overflow && cache.get(&button.item.key).is_some();
-            if !keep_registered_overflow {
+        buttons
+            .iter()
+            .map(|button| {
                 if let Some(pixels) = capture_button(button, covered, &mut printed)
                     .as_ref()
                     .and_then(crop_opaque)
                     .filter(|cropped| looks_like_real_icon(cropped))
                     .and_then(|p| normalize_square(&p, 32))
                 {
-                    icons_changed |= cache.insert_if_changed(&button.item.key, pixels, generation);
+                    icons_changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
                 }
-            }
-            button.item.clone()
-        }).collect()
-    };
-    let main = main.map(&mut collect);
-    let overflow = overflow.map(collect);
+                button.item.clone()
+            })
+            .collect()
+    });
+    if let Some(buttons) = overflow.as_deref_mut() {
+        let target_hwnd = overflow_win.or_else(|| buttons.first().map(|b| b.root));
+        if let Some(hwnd) = target_hwnd {
+            icons_changed |= capture_overflow_buttons(uia, hwnd, buttons, cache, generation, false, None);
+        }
+    }
+    let overflow = overflow.map(|buttons| buttons.iter().map(|b| b.item.clone()).collect());
     TraySnapshot { main, overflow, registered: registrations_as_items(registered), generation, icons_changed }
 }
 
@@ -1047,12 +1237,21 @@ fn capture_button(button: &NativeButton, covered: bool, printed: &mut Option<Opt
     if !covered && belongs_to(button.root, center(icon)) {
         return crate::dock::icons::capture_screen_rect(area.left, area.top, width + 2, height + 2);
     }
-    // 只有主托盘支持可靠的被遮挡渲染。原生 XAML 溢出区可能返回其背后的桌面。
     if button.item.overflow {
         return None;
     }
-    let (bounds, dib) = printed.get_or_insert_with(|| print_surface(button.root)).as_ref()?;
-    icon_from_surface(bounds, dib, area)
+    if let Some((bounds, dib)) = printed.get_or_insert_with(|| print_surface(button.root)).as_ref() {
+        if let Some(px) = icon_from_surface(bounds, dib, area) {
+            return Some(px);
+        }
+    }
+    // 若 PrintWindow 失败或表面不可用且未被外部应用遮挡，则排除 WinDock 自有遮罩后直接屏幕采样兜底
+    if !tray_popup::is_occluded_by_external_window(button.root, area) {
+        if let Some(dib) = tray_popup::capture_screen_excluding_own(area) {
+            return icon_from_surface(&area, &dib, area);
+        }
+    }
+    None
 }
 
 struct FlashFrame {
@@ -1376,11 +1575,21 @@ fn invoke(
     }
 
     let covered = reveal.as_ref().is_some_and(|display| display.cover.is_some());
+    let overflow_win = overflow.as_ref().and_then(|_| overflow_window(tray, true));
     // 右键路径只派发菜单，定期刷新继续负责图像采集。
     let mut snapshot = if right {
         TraySnapshot::default()
     } else {
-        collect_snapshot(main.as_deref(), overflow.as_deref(), cache, generation, covered, registered.as_deref())
+        collect_snapshot(
+            uia,
+            main.as_deref(),
+            overflow.as_deref_mut(),
+            overflow_win,
+            cache,
+            generation,
+            covered,
+            registered.as_deref(),
+        )
     };
     let target = find_target(item, main.iter().flatten().chain(overflow.iter().flatten()));
     let mut cursor = POINT::default();
@@ -1453,7 +1662,17 @@ fn invoke(
                     cache.record_learned_tips(buttons);
                 }
             }
-            let after = collect_snapshot(main.as_deref(), overflow.as_deref(), cache, bump_generation(), covered, registered.as_deref());
+            let overflow_win = overflow.as_ref().and_then(|_| overflow_window(tray, true));
+            let after = collect_snapshot(
+                uia,
+                main.as_deref(),
+                overflow.as_deref_mut(),
+                overflow_win,
+                cache,
+                bump_generation(),
+                covered,
+                registered.as_deref(),
+            );
             if after.main.is_some() || after.overflow.is_some() {
                 snapshot.icons_changed |= after.icons_changed;
                 snapshot.generation = after.generation;
@@ -1473,15 +1692,24 @@ fn invoke(
     (target.is_none() && item.uia_key.is_none(), snapshot, menu)
 }
 
+/// 托盘图标缓存来源标记：实时屏幕/窗口采集优先级高于注册表 `IconSnapshot` 静态快照。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconSource {
+    Registry,
+    Live,
+}
+
 /// 图标像素缓存（托盘镜像与窗口实时图标，预算 2 MB）。
 pub struct TrayIconCache {
-    inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64)>>,
+    inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
     bytes: std::sync::atomic::AtomicUsize,
     mouse_menus: Mutex<HashSet<String>>,
     registrations: Mutex<Option<(u32, u64, Arc<[Registration]>)>>,
     flashes: Mutex<HashMap<String, FlashPattern>>,
     /// 注册表 `IconSnapshot` 原始字节哈希（id -> (hash, generation)），用于感知图标动态更新并避免重复 WIC 解码。
     snapshot_hashes: Mutex<HashMap<u64, (u64, u64)>>,
+    /// 上一次扫描仍然活跃的注册 ID 集合，用于在应用退出重启后重置 `Live` 标记。
+    active_reg_ids: Mutex<HashSet<u64>>,
     /// 溢出区已成功认领的动态提示缓存（reg_id -> 最近绑定的 UIA 文本），协助后续扫描直接按提示对齐。
     learned_tips: Mutex<HashMap<u64, String>>,
 }
@@ -1497,12 +1725,33 @@ impl Default for TrayIconCache {
             registrations: Default::default(),
             flashes: Default::default(),
             snapshot_hashes: Default::default(),
+            active_reg_ids: Default::default(),
             learned_tips: Default::default(),
         }
     }
 }
 
 impl TrayIconCache {
+    fn sync_active_ids(&self, active_ids: &HashSet<u64>) {
+        let prev = {
+            let mut guard = self.active_reg_ids.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::replace(&mut *guard, active_ids.clone())
+        };
+        let disappeared: Vec<u64> = prev.difference(active_ids).copied().collect();
+        if disappeared.is_empty() {
+            return;
+        }
+        // 已退出应用的注册项再次启动时，解除旧 Live 锁并清理快照哈希，允许重新拉取最新注册快照与实时画面
+        let mut hashes = self.snapshot_hashes.lock().unwrap_or_else(|error| error.into_inner());
+        let mut map = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        for id in disappeared {
+            hashes.remove(&id);
+            if let Some(entry) = map.get_mut(&format!("tray:{id}")) {
+                entry.3 = IconSource::Registry;
+            }
+        }
+    }
+
     fn snapshot_unchanged(&self, id: u64, hash: u64) -> bool {
         let has_px = self.get(&format!("tray:{id}")).is_some();
         has_px
@@ -1556,8 +1805,8 @@ impl TrayIconCache {
             keys.remove(key);
         }
     }
-    /// 写入图标并在像素哈希变化时返回 true，避免重复触发重绘。
-    pub fn insert_if_changed(&self, key: &str, px: IconPixels, generation: u64) -> bool {
+
+    fn insert_with_source(&self, key: &str, px: IconPixels, generation: u64, source: IconSource) -> bool {
         let hash = fnv1a64(&px.px);
         let cost = px.px.len() + 64;
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1565,17 +1814,24 @@ impl TrayIconCache {
             if cur.1 > generation {
                 return false;
             }
+            // 已采集的实时屏幕图标不可被注册表陈旧快照（如 QQ 离线灰企鹅）覆盖回退
+            if cur.3 == IconSource::Live && source == IconSource::Registry {
+                return false;
+            }
             if cur.2 == hash {
                 cur.1 = generation;
+                if source == IconSource::Live {
+                    cur.3 = IconSource::Live;
+                }
                 return false;
             }
         }
-        if let Some(old) = map.insert(key.to_string(), (px, generation, hash)) {
+        if let Some(old) = map.insert(key.to_string(), (px, generation, hash, source)) {
             let _ = self.bytes.fetch_sub(old.0.px.len() + 64, Ordering::SeqCst);
         }
         let _ = self.bytes.fetch_add(cost, Ordering::SeqCst);
         while self.bytes.load(Ordering::SeqCst) > TRAY_ICON_BUDGET {
-            let Some(k) = map.iter().min_by_key(|(_, (_, g, _))| *g).map(|(k, _)| k.clone()) else { break };
+            let Some(k) = map.iter().min_by_key(|(_, (_, g, _, _))| *g).map(|(k, _)| k.clone()) else { break };
             if let Some(old) = map.remove(&k) {
                 let _ = self.bytes.fetch_sub(old.0.px.len() + 64, Ordering::SeqCst);
             }
@@ -1583,12 +1839,31 @@ impl TrayIconCache {
         true
     }
 
+    /// 写入静态注册快照或常规图标并在像素哈希变化时返回 true，避免重复触发重绘。
+    pub fn insert_if_changed(&self, key: &str, px: IconPixels, generation: u64) -> bool {
+        self.insert_with_source(key, px, generation, IconSource::Registry)
+    }
+
+    /// 写入实时托盘抓图图标；可覆盖注册表静态快照，像素变化时返回 true。
+    pub fn insert_live_if_changed(&self, key: &str, px: IconPixels, generation: u64) -> bool {
+        self.insert_with_source(key, px, generation, IconSource::Live)
+    }
+
+    /// 判断指定图标键是否已经拥有实时抓图版本（未停留在注册表静态快照）。
+    pub fn is_live(&self, key: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|(_, _, _, source)| *source == IconSource::Live)
+    }
+
     pub fn insert(&self, key: &str, px: IconPixels, generation: u64) {
         let _ = self.insert_if_changed(key, px, generation);
     }
 
     pub fn get(&self, key: &str) -> Option<IconPixels> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|(p, _, _)| p.clone())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|(p, _, _, _)| p.clone())
     }
 
     pub fn displayed_icon(&self, key: &str) -> Option<IconPixels> {
@@ -2085,5 +2360,44 @@ mod tests {
         assert!(snap.apply(&mut items, &mut gen));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].key, bound.key);
+    }
+
+    #[test]
+    fn live_tray_icon_replaces_stale_registry_snapshot_and_resists_registry_downgrade() {
+        let cache = TrayIconCache::default();
+        let gray_px = IconPixels { w: 2, h: 2, px: Arc::new(vec![128u8; 16]) };
+        let color_px = IconPixels { w: 2, h: 2, px: Arc::new(vec![20, 140, 240, 255].repeat(4)) };
+        let key = "tray:4445105723402391754";
+
+        let mut active = HashSet::new();
+        active.insert(4445105723402391754);
+        cache.sync_active_ids(&active);
+
+        // 1. 先载入注册表陈旧灰色快照
+        assert!(cache.insert_if_changed(key, gray_px.clone(), 1));
+        assert!(!cache.is_live(key));
+
+        // 2. 实时溢出区采集到亮色图标后应覆盖陈旧快照，并升级为 Live
+        assert!(cache.insert_live_if_changed(key, color_px.clone(), 2));
+        assert!(cache.is_live(key));
+        assert_eq!(cache.get(key).unwrap().px.as_slice(), color_px.px.as_slice());
+
+        // 3. 后续注册表再次写入旧快照时不得覆写已采到的 Live 图标
+        assert!(!cache.insert_if_changed(key, gray_px.clone(), 3));
+        assert!(cache.is_live(key));
+        assert_eq!(cache.get(key).unwrap().px.as_slice(), color_px.px.as_slice());
+
+        // 4. 若实时抓图恰好与注册表一致，也应静默升级为 Live 且不触发无意义重绘
+        let key2 = "tray:3066566196879058422";
+        assert!(cache.insert_if_changed(key2, gray_px.clone(), 3));
+        assert!(!cache.is_live(key2));
+        assert!(!cache.insert_live_if_changed(key2, gray_px.clone(), 4));
+        assert!(cache.is_live(key2));
+
+        // 5. 应用退出后再重启（注册 ID 曾从活跃列表消失），应允许重新拉取注册快照并等待新 Live 同步
+        cache.sync_active_ids(&HashSet::new());
+        assert!(!cache.is_live(key));
+        assert!(cache.insert_if_changed(key, gray_px.clone(), 5));
+        assert_eq!(cache.get(key).unwrap().px.as_slice(), gray_px.px.as_slice());
     }
 }
