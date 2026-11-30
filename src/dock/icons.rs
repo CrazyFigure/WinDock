@@ -30,7 +30,7 @@ use crate::ui::IconPixels;
 use crate::win32::{exe_path, fnv1a64, wide};
 
 pub const WM_APP_ICON: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
-const ICON_CACHE_MAGIC: &[u8; 4] = b"WDF3";
+const ICON_CACHE_MAGIC: &[u8; 4] = b"WDF4";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 图标像素缓存字节预算（8 MB）。
 pub const ICON_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -87,9 +87,9 @@ impl IconWorker {
 
     pub fn cache_path(cache_dir: &Path, key: &str, size: u32) -> PathBuf {
         let bucket = Self::bucket_size(size);
-        let sig = format!("wdf3|{}|{}", key.to_lowercase(), bucket);
+        let sig = format!("wdf4|{}|{}", key.to_lowercase(), bucket);
         let h = fnv1a64(sig.as_bytes());
-        cache_dir.join(format!("wdf3_{h:016x}_{bucket}.icache"))
+        cache_dir.join(format!("wdf4_{h:016x}_{bucket}.icache"))
     }
 
     /// 清空磁盘图标缓存。
@@ -170,8 +170,21 @@ fn post_icon(hwnd: HWND, key: String, size: u32, extracted: Option<(Vec<u8>, u32
     }
 }
 
+/// 清理旧版本（wdf3 及更早）遗留的 `.icache` 文件，触发升级后自动按新算法重建并避免占用额外磁盘。
+fn cleanup_legacy_cache(cache_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else { return };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("icache")) && !name.starts_with("wdf4_") {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 fn icon_thread(queue: Arc<(Mutex<Queue>, Condvar)>, hwnd_raw: isize, cache_dir: PathBuf) {
     let hwnd = HWND(hwnd_raw as *mut _);
+    cleanup_legacy_cache(&cache_dir);
     loop {
         let mut batch: Vec<IconKey> = Vec::new();
         {
@@ -305,36 +318,255 @@ pub fn running_image_key(path: &str) -> String {
     }
 }
 
-/// 返回 (归一化预乘 BGRA 像素, 宽, 高)。仅在工作进程中调用。
-pub fn extract(key: &str, size: u32) -> Option<(Vec<u8>, u32, u32)> {
-    let target = size.clamp(32, 192);
-    // 请求 256px 高清原图后再经精确区域重采样缩小，显著提升细节锐度与抗锯齿质量
-    let fetch_sz = target.max(256);
+/// 在 XML 片段中按词边界读取指定属性的值（自动跳过引号内部与注释干扰）。
+fn xml_attr_value(fragment: &str, attr_name: &str) -> Option<String> {
+    let bytes = fragment.as_bytes();
+    let name_bytes = attr_name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let boundary_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if boundary_ok
+            && i + name_bytes.len() <= bytes.len()
+            && bytes[i..i + name_bytes.len()].eq_ignore_ascii_case(name_bytes)
+        {
+            let mut j = i + name_bytes.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    let val_start = j + 1;
+                    let mut k = val_start;
+                    while k < bytes.len() && bytes[k] != q {
+                        k += 1;
+                    }
+                    if k < bytes.len() {
+                        return Some(fragment[val_start..k].to_owned());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 规范化 AppxManifest 中的相对路径（去除前导 `./`、`.\`、`/`、`\` 并统一为反斜杠）。
+fn normalize_manifest_rel_path(path: &str) -> String {
+    let mut s = path.trim().replace('/', "\\");
+    loop {
+        if let Some(rest) = s.strip_prefix(".\\") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix('\\') {
+            s = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// 大小写不敏感查找 ASCII 标签结束位置，返回相对起点的字节偏移。
+fn find_ascii_tag_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return None;
+    }
+    hb.windows(nb.len())
+        .position(|win| win.eq_ignore_ascii_case(nb))
+}
+
+/// 在 AppxManifest.xml 中查找与包内相对可执行文件路径匹配且可见的 Application/@Id。
+fn find_manifest_app_id(manifest_xml: &str, rel_exe: &str) -> Option<String> {
+    let target_rel = normalize_manifest_rel_path(rel_exe);
+    if target_rel.is_empty() {
+        return None;
+    }
+    let bytes = manifest_xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = manifest_xml[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let tag_pat = b"<Application";
+        if i + tag_pat.len() < bytes.len()
+            && bytes[i..i + tag_pat.len()].eq_ignore_ascii_case(tag_pat)
+            && bytes[i + tag_pat.len()].is_ascii_whitespace()
+        {
+            let open_attr_start = i + tag_pat.len();
+            let mut j = open_attr_start;
+            let mut self_closing = false;
+            while j < bytes.len() {
+                if bytes[j] == b'"' || bytes[j] == b'\'' {
+                    let q = bytes[j];
+                    j += 1;
+                    while j < bytes.len() && bytes[j] != q {
+                        j += 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'>' {
+                    self_closing = j > open_attr_start && bytes[j - 1] == b'/';
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                break;
+            }
+            let open_tag_end = if self_closing { j - 1 } else { j };
+            let open_tag = &manifest_xml[open_attr_start..open_tag_end];
+            let (block, next_i) = if self_closing {
+                (open_tag, j + 1)
+            } else if let Some(rel_close) = find_ascii_tag_ignore_case(&manifest_xml[j + 1..], "</Application>") {
+                let close_idx = j + 1 + rel_close;
+                (&manifest_xml[i..close_idx], close_idx + "</Application>".len())
+            } else {
+                (&manifest_xml[i..], bytes.len())
+            };
+            i = next_i;
+            // 跳过标记为不在应用列表显示（后台辅助进程）的入口，避免错配辅助项
+            if xml_attr_value(block, "AppListEntry").is_some_and(|v| v.eq_ignore_ascii_case("none")) {
+                continue;
+            }
+            if let Some(exec) = xml_attr_value(open_tag, "Executable") {
+                let exec_norm = normalize_manifest_rel_path(&exec);
+                if exec_norm.eq_ignore_ascii_case(&target_rel) {
+                    if let Some(id) = xml_attr_value(open_tag, "Id").filter(|id| !id.is_empty()) {
+                        return Some(id);
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 将 `uwp:<aumid>` 或 `WindowsApps` 包内可执行文件路径解析为 `shell:AppsFolder\<AUMID>`，
+/// 优先通过 AppxManifest 资产获取高清矢量/单色图标（如 ChatGPT 的 lightunplated 资产）。
+fn resolve_packaged_app_icon_key(key: &str) -> Option<String> {
+    if let Some(aumid) = key.strip_prefix("uwp:") {
+        let aumid = aumid.trim();
+        if !aumid.is_empty() {
+            return Some(format!("shell:AppsFolder\\{aumid}"));
+        }
+    }
+    let comps: Vec<std::path::Component<'_>> = Path::new(key).components().collect();
+    let wa_idx = comps.iter().position(|c| {
+        matches!(c, std::path::Component::Normal(s) if s.to_str().is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps")))
+    })?;
+    let pkg_dir = match comps.get(wa_idx + 1)? {
+        std::path::Component::Normal(s) => s.to_str()?,
+        _ => return None,
+    };
+    if comps.len() <= wa_idx + 2 {
+        return None;
+    }
+    // 包目录全名形如 `<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>`，PFN 为 `<Name>_<PublisherId>`
+    let parts: Vec<&str> = pkg_dir.split('_').collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let pkg_name = parts[..parts.len() - 4].join("_");
+    let pub_id = parts[parts.len() - 1];
+    if pkg_name.is_empty() || pub_id.is_empty() {
+        return None;
+    }
+    let pfn = format!("{pkg_name}_{pub_id}");
+
+    let mut pkg_root = PathBuf::new();
+    for c in &comps[..=wa_idx + 1] {
+        pkg_root.push(c.as_os_str());
+    }
+    let mut rel_parts = Vec::new();
+    for c in &comps[wa_idx + 2..] {
+        if let std::path::Component::Normal(s) = c {
+            rel_parts.push(s.to_str()?);
+        }
+    }
+    if rel_parts.is_empty() {
+        return None;
+    }
+    let rel_exe = rel_parts.join("\\");
+    let manifest_xml = std::fs::read_to_string(pkg_root.join("AppxManifest.xml")).ok()?;
+    let app_id = find_manifest_app_id(&manifest_xml, &rel_exe)?;
+    Some(format!("shell:AppsFolder\\{pfn}!{app_id}"))
+}
+
+/// 按键提取未归一化的原始图标位图（`uwp:` / `WindowsApps` 优先走 `shell:AppsFolder`，`.lnk` 兼顾打包目标与自身图标）。
+fn extract_raw_icon(key: &str, fetch_sz: u32) -> Option<(Vec<u8>, u32, u32)> {
     // 便携应用可能用 .dat 承载可执行映像，Shell 按扩展名只会返回文件类型图标。
-    let key = if let Some(path) = key.strip_prefix(IMAGE_RESOURCE_PREFIX) {
+    if let Some(path) = key.strip_prefix(IMAGE_RESOURCE_PREFIX) {
+        if let Some(app_key) = resolve_packaged_app_icon_key(path) {
+            if let Some(img) = extract_item(&app_key, fetch_sz) {
+                return Some(img);
+            }
+        }
         let mut icon = HICON::default();
         let status = unsafe {
             SHDefExtractIconW(PCWSTR(wide(path).as_ptr()), 0, 0, Some(&mut icon), None, fetch_sz)
         };
         if status.is_ok() && !icon.is_invalid() {
-            if let Some((px, w, h)) = hicon_to_straight_bgra(icon, fetch_sz) {
-                return Some(normalize_and_premultiply(px, w, h, target));
+            if let Some(img) = hicon_to_straight_bgra(icon, fetch_sz) {
+                return Some(img);
             }
         }
-        path
-    } else {
-        key
-    };
-    let raw = extract_item(key, fetch_sz).or_else(|| {
-        if Path::new(key).extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
-            if let Some(t) = read_lnk_target(Path::new(key)) {
-                if Path::new(&t).exists() {
-                    return extract_item(&t, fetch_sz);
+        return extract_item(path, fetch_sz);
+    }
+    if let Some(app_key) = resolve_packaged_app_icon_key(key) {
+        return extract_item(&app_key, fetch_sz).or_else(|| extract_item(key, fetch_sz));
+    }
+    // 指向 WindowsApps 打包应用的快捷方式优先尝试 AppsFolder 资产，普通快捷方式保留自身定制图标优先。
+    if Path::new(key).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        let lnk_target = read_lnk_target(Path::new(key));
+        if let Some(ref target_path) = lnk_target {
+            if let Some(app_key) = resolve_packaged_app_icon_key(target_path) {
+                if let Some(img) = extract_item(&app_key, fetch_sz) {
+                    return Some(img);
                 }
             }
         }
-        None
-    })?;
+        if let Some(img) = extract_item(key, fetch_sz) {
+            return Some(img);
+        }
+        if let Some(target_path) = lnk_target {
+            if Path::new(&target_path).exists() {
+                return extract_item(&target_path, fetch_sz);
+            }
+        }
+        return None;
+    }
+    extract_item(key, fetch_sz)
+}
+
+/// 返回 (归一化预乘 BGRA 像素, 宽, 高)。仅在工作进程中调用。
+pub fn extract(key: &str, size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let target = size.clamp(32, 192);
+    // 请求 256px 高清原图后再经精确 Lanczos3 重采样缩小，显著提升细节锐度与抗锯齿质量
+    let fetch_sz = target.max(256);
+    let raw = extract_raw_icon(key, fetch_sz)?;
     Some(normalize_and_premultiply(raw.0, raw.1, raw.2, target))
 }
 
@@ -807,8 +1039,130 @@ fn sample_area_premul(
     [sb * inv, sg * inv, sr * inv, sa * inv]
 }
 
+#[inline]
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-5 {
+        return 1.0;
+    }
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    let pi_x = std::f32::consts::PI * ax;
+    (pi_x.sin() / pi_x) * ((pi_x / 3.0).sin() / (pi_x / 3.0))
+}
+
+/// 在预乘 f32 BGRA 缓冲上执行 2-pass 自适应支撑 Lanczos3 重采样，
+/// 并根据 `clamp_edge` 决定边缘外插方式（实心方卡钳位、非矩形零填充，消除十字突刺）。
+fn resample_premul_f32(
+    premul: &[[f32; 4]],
+    sw: i32,
+    sh: i32,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    dw: u32,
+    dh: u32,
+    clamp_edge: bool,
+) -> Vec<[f32; 4]> {
+    let dw = dw.max(1) as usize;
+    let dh = dh.max(1) as usize;
+    let cw_i = (max_x - min_x + 1).max(1);
+    let ch_i = (max_y - min_y + 1).max(1);
+    let cw = cw_i as f32;
+    let ch = ch_i as f32;
+
+    // 预计算一维 Lanczos3 抽头权重表，大幅降低逐像素重采样时的三角函数调用
+    let build_taps = |dst_len: usize, src_min: i32, src_len: f32| -> Vec<(Vec<(i32, f32)>, f32)> {
+        let src_max = src_min + src_len as i32 - 1;
+        let scale = dst_len as f32 / src_len;
+        let inv_scale = if scale < 1.0 { scale } else { 1.0 };
+        let radius = (3.0 / inv_scale).ceil() as i32;
+        (0..dst_len)
+            .map(|d| {
+                let center = src_min as f32 + ((d as f32 + 0.5) / dst_len as f32) * src_len - 0.5;
+                let base = center.floor() as i32;
+                let mut taps = Vec::with_capacity((radius * 2 + 2) as usize);
+                let mut wsum = 0.0f32;
+                for s in (base - radius)..=(base + radius + 1) {
+                    let w = lanczos3((center - s as f32) * inv_scale);
+                    if w.abs() < 1e-6 {
+                        continue;
+                    }
+                    wsum += w;
+                    if clamp_edge {
+                        taps.push((s.clamp(src_min, src_max), w));
+                    } else if s >= src_min && s <= src_max {
+                        taps.push((s, w));
+                    }
+                }
+                (taps, wsum)
+            })
+            .collect()
+    };
+
+    let x_taps = build_taps(dw, min_x, cw);
+    let y_taps = build_taps(dh, min_y, ch);
+    let mut horiz = vec![[0.0f32; 4]; dw * ch_i as usize];
+    for sy_off in 0..ch_i {
+        let sy = (min_y + sy_off).clamp(0, sh - 1);
+        let row_src = (sy * sw) as usize;
+        let row_dst = sy_off as usize * dw;
+        for (dx, (taps, wsum)) in x_taps.iter().enumerate() {
+            if *wsum <= 1e-6 {
+                continue;
+            }
+            let [mut sb, mut sg, mut sr, mut sa] = [0.0f32; 4];
+            for &(sx, w) in taps {
+                let p = premul[row_src + sx.clamp(0, sw - 1) as usize];
+                sb += p[0] * w;
+                sg += p[1] * w;
+                sr += p[2] * w;
+                sa += p[3] * w;
+            }
+            let inv = 1.0 / *wsum;
+            let a = (sa * inv).clamp(0.0, 1.0);
+            horiz[row_dst + dx] = [
+                (sb * inv).clamp(0.0, a),
+                (sg * inv).clamp(0.0, a),
+                (sr * inv).clamp(0.0, a),
+                a,
+            ];
+        }
+    }
+
+    let mut out = vec![[0.0f32; 4]; dw * dh];
+    for (dy, (taps, wsum)) in y_taps.iter().enumerate() {
+        if *wsum <= 1e-6 {
+            continue;
+        }
+        let inv = 1.0 / *wsum;
+        let row_dst = dy * dw;
+        for dx in 0..dw {
+            let [mut sb, mut sg, mut sr, mut sa] = [0.0f32; 4];
+            for &(sy, w) in taps {
+                let sy_off = (sy - min_y).clamp(0, ch_i - 1) as usize;
+                let p = horiz[sy_off * dw + dx];
+                sb += p[0] * w;
+                sg += p[1] * w;
+                sr += p[2] * w;
+                sa += p[3] * w;
+            }
+            let a = (sa * inv).clamp(0.0, 1.0);
+            out[row_dst + dx] = [
+                (sb * inv).clamp(0.0, a),
+                (sg * inv).clamp(0.0, a),
+                (sr * inv).clamp(0.0, a),
+                a,
+            ];
+        }
+    }
+    out
+}
+
 /// 图标内容边界归一化：裁剪透明留白、尖角矩形圆角化、
-/// 纯暗色透明图标自动衬 macOS 浅色圆角卡片、全预乘精确区域重采样（绝不双重预乘）。
+/// 纯暗色透明图标自动衬 macOS 浅色圆角卡片、全预乘 Lanczos3 重采样（绝不双重预乘）。
 pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (Vec<u8>, u32, u32) {
     let target = target.max(1);
     let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -867,7 +1221,8 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
         at(min_x + inset_c, max_y - inset_c)[3] > 200,
         at(max_x - inset_c, max_y - inset_c)[3] > 200,
     ];
-    let is_sharp_rect = sharp_corners.iter().filter(|&&b| b).count() >= 3;
+    // 严格要求四角均为实心不透明才判定为方卡，避免缺角/对话气泡类图标被误裁
+    let is_sharp_rect = sharp_corners.iter().filter(|&&b| b).count() == 4;
 
     if is_sharp_rect && cw0 > 24 && ch0 > 24 {
         let is_white_ring = |d: i32| -> bool {
@@ -897,11 +1252,16 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
     let ch = ch_i as f32;
     let edge_opaque = at(min_x + cw_i / 2, min_y + 2)[3] > 200 && at(min_x + 2, min_y + ch_i / 2)[3] > 200;
 
-    // 基于还原后的真实非预乘色彩按 Alpha 权重统计亮度与饱和度，精准识别 ChatGPT / Seer 等暗色透明图标
+    // 同步统计全可见像素与高不透明主干核心像素（a >= 0.70）的亮度与色彩占比，
+    // 既覆盖纯黑剪影，也识别“深色主体 + 半透明浅白外发光”的内嵌桌面版图标（如 ChatGPT.exe）
     let mut trans_px = 0usize;
     let mut vis_weight = 0.0f32;
     let mut bright_or_color_weight = 0.0f32;
+    let mut color_weight = 0.0f32;
     let mut luma_sum = 0.0f32;
+    let mut core_weight = 0.0f32;
+    let mut core_bright_weight = 0.0f32;
+    let mut core_luma_sum = 0.0f32;
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let p = premul[(y * iw + x) as usize];
@@ -914,10 +1274,21 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
                 let r = (p[2] / a).clamp(0.0, 1.0);
                 let luma = 0.114 * b + 0.587 * g + 0.299 * r;
                 let sat = b.max(g).max(r) - b.min(g).min(r);
+                let is_bright_or_color = luma > 0.42 || sat > 0.26;
                 vis_weight += a;
                 luma_sum += luma * a;
-                if luma > 0.42 || sat > 0.26 {
+                if is_bright_or_color {
                     bright_or_color_weight += a;
+                }
+                if sat > 0.25 {
+                    color_weight += a;
+                }
+                if a >= 0.70 {
+                    core_weight += a;
+                    core_luma_sum += luma * a;
+                    if is_bright_or_color {
+                        core_bright_weight += a;
+                    }
                 }
             }
         }
@@ -926,8 +1297,22 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
     let trans_ratio = trans_px as f32 / total_box;
     let avg_luma = if vis_weight > 0.0 { luma_sum / vis_weight } else { 1.0 };
     let bright_ratio = if vis_weight > 0.0 { bright_or_color_weight / vis_weight } else { 1.0 };
-    // 非尖角实心方卡且整体为极暗无彩色透明图标（如 ChatGPT、Seer 等）自动衬上 macOS 浅色圆角卡片
-    let needs_light_card = !is_sharp_rect && trans_ratio > 0.05 && avg_luma < 0.38 && bright_ratio < 0.20;
+    let color_ratio = if vis_weight > 0.0 { color_weight / vis_weight } else { 1.0 };
+    let core_frac = if vis_weight > 0.0 { core_weight / vis_weight } else { 0.0 };
+    let core_avg_luma = if core_weight > 0.0 { core_luma_sum / core_weight } else { 1.0 };
+    let core_bright_ratio = if core_weight > 0.0 { core_bright_weight / core_weight } else { 1.0 };
+
+    // 实心正圆含 1px 抗锯齿缓冲框后透明角占比约 0.22~0.28，故纯暗色剪影采用 > 0.30 避开深色实心圆盘；
+    // 若外围包裹半透明白色光晕（core_frac < 0.88，如 ChatGPT.exe），按核心不透明像素检测主干深浅。
+    let base_dark = trans_ratio > 0.30 && avg_luma < 0.34 && bright_ratio < 0.18;
+    let core_dark_with_halo = trans_ratio > 0.12
+        && color_ratio < 0.16
+        && core_frac >= 0.25
+        && core_frac < 0.88
+        && core_avg_luma < 0.34
+        && core_bright_ratio < 0.18;
+    // 非实心方卡且主体为极暗无彩色透明图标（无论是否带外发光）自动衬上浅银渐变圆角卡片
+    let needs_light_card = !is_sharp_rect && (base_dark || core_dark_with_halo);
 
     let mut out = vec![0u8; (target * target * 4) as usize];
     if needs_light_card {
@@ -940,20 +1325,32 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
         let card_rad = (card_sz * 0.22).max(4.0);
         let card_hw = card_sz * 0.5 - card_rad;
         let card_hh = card_sz * 0.5 - card_rad;
-        let inner_fit = card_sz * 0.66;
+        // 与 WinLaunchpad 一致将暗色图标缩放到卡片边长的 62% 并居中留白
+        let inner_fit = card_sz * 0.62;
         let iscale = (inner_fit / cw).min(inner_fit / ch);
-        let dw = (cw * iscale).round().max(1.0);
-        let dh = (ch * iscale).round().max(1.0);
-        let dx0 = (target as f32 - dw) * 0.5;
-        let dy0 = (target as f32 - dh) * 0.5;
+        let dw_i = (cw * iscale).round().clamp(1.0, target as f32) as i32;
+        let dh_i = (ch * iscale).round().clamp(1.0, target as f32) as i32;
+        let dx0_i = ((target as f32 - dw_i as f32) * 0.5).round() as i32;
+        let dy0_i = ((target as f32 - dh_i as f32) * 0.5).round() as i32;
+        let fg_px = resample_premul_f32(
+            &premul,
+            iw,
+            ih,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            dw_i as u32,
+            dh_i as u32,
+            false,
+        );
         for y in 0..target as i32 {
             let fy = y as f32 + 0.5;
             let grad_t = ((fy - card_y0) / card_sz).clamp(0.0, 1.0);
-            let base_r = (252.0 - 17.0 * grad_t) / 255.0;
-            let base_g = (253.0 - 15.0 * grad_t) / 255.0;
-            let base_b = (255.0 - 11.0 * grad_t) / 255.0;
-            let sy0 = min_y as f32 + ((y as f32 - dy0) / dh) * ch;
-            let sy1 = min_y as f32 + ((y as f32 + 1.0 - dy0) / dh) * ch;
+            // 浅银白渐变 (#FAFAFD -> #E6EBF3) 与轻微边缘高光，避免在深色 Dock 下沉没或过曝
+            let base_r = (250.0 - 20.0 * grad_t) / 255.0;
+            let base_g = (250.0 - 15.0 * grad_t) / 255.0;
+            let base_b = (253.0 - 10.0 * grad_t) / 255.0;
             for x in 0..target as i32 {
                 let fx = x as f32 + 0.5;
                 let qx = (fx - card_rcx).abs() - card_hw;
@@ -963,14 +1360,18 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
                 if card_cov <= 0.0 {
                     continue;
                 }
-                let rim = if sd > -1.3 && sd < 0.2 { 1.0 - ((sd + 0.55).abs() / 0.85).clamp(0.0, 1.0) } else { 0.0 };
-                let mut r = base_r + (1.0 - base_r) * rim * 0.55;
-                let mut g = base_g + (1.0 - base_g) * rim * 0.55;
-                let mut b = base_b + (1.0 - base_b) * rim * 0.55;
-                if fx >= dx0 && fx <= dx0 + dw && fy >= dy0 && fy <= dy0 + dh {
-                    let sx0 = min_x as f32 + ((x as f32 - dx0) / dw) * cw;
-                    let sx1 = min_x as f32 + ((x as f32 + 1.0 - dx0) / dw) * cw;
-                    let fg = sample_area_premul(&premul, iw, ih, min_x, min_y, max_x, max_y, sx0, sy0, sx1, sy1);
+                let rim = if sd > -1.3 && sd < 0.2 {
+                    1.0 - ((sd + 0.55).abs() / 0.85).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut r = base_r + (1.0 - base_r) * rim * 0.45;
+                let mut g = base_g + (1.0 - base_g) * rim * 0.45;
+                let mut b = base_b + (1.0 - base_b) * rim * 0.45;
+                let lx = x - dx0_i;
+                let ly = y - dy0_i;
+                if lx >= 0 && lx < dw_i && ly >= 0 && ly < dh_i {
+                    let fg = fg_px[(ly * dw_i + lx) as usize];
                     let inv_a = 1.0 - fg[3].clamp(0.0, 1.0);
                     // 标准预乘 Porter-Duff OVER：前景已预乘，直接叠加在卡片底色上
                     b = fg[0] + b * inv_a;
@@ -991,10 +1392,26 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
     let fill_ratio = if is_sharp_rect || edge_opaque { 0.86 } else { 0.90 };
     let fit = target as f32 * fill_ratio;
     let scale = (fit / cw).min(fit / ch);
-    let dw = (cw * scale).round().max(1.0);
-    let dh = (ch * scale).round().max(1.0);
-    let dx0 = (target as f32 - dw) * 0.5;
-    let dy0 = (target as f32 - dh) * 0.5;
+    let dw_i = (cw * scale).round().clamp(1.0, target as f32) as i32;
+    let dh_i = (ch * scale).round().clamp(1.0, target as f32) as i32;
+    let dw = dw_i as f32;
+    let dh = dh_i as f32;
+    let dx0_i = ((target as f32 - dw) * 0.5).round() as i32;
+    let dy0_i = ((target as f32 - dh) * 0.5).round() as i32;
+    let dx0 = dx0_i as f32;
+    let dy0 = dy0_i as f32;
+    let fg_px = resample_premul_f32(
+        &premul,
+        iw,
+        ih,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        dw_i as u32,
+        dh_i as u32,
+        is_sharp_rect,
+    );
     // macOS 风格柔和圆润圆角（约 22% 边长），避免 Windows 尖角方卡显得生硬
     let rad = (dw.min(dh) * 0.22).max(4.0);
     let half_w = dw * 0.5 - rad;
@@ -1002,35 +1419,30 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
     let rcx = dx0 + dw * 0.5;
     let rcy = dy0 + dh * 0.5;
 
-    for y in 0..target as i32 {
-        let fy_out = y as f32 + 0.5;
-        if fy_out < dy0 - 0.5 || fy_out > dy0 + dh + 0.5 {
+    for ly in 0..dh_i {
+        let y = dy0_i + ly;
+        if y < 0 || y >= target as i32 {
             continue;
         }
-        let sy0 = min_y as f32 + ((y as f32 - dy0) / dh) * ch;
-        let sy1 = min_y as f32 + ((y as f32 + 1.0 - dy0) / dh) * ch;
-        for x in 0..target as i32 {
-            let fx_out = x as f32 + 0.5;
-            if fx_out < dx0 - 0.5 || fx_out > dx0 + dw + 0.5 {
+        let fy_out = y as f32 + 0.5;
+        let row_src = ly as usize * dw_i as usize;
+        for lx in 0..dw_i {
+            let x = dx0_i + lx;
+            if x < 0 || x >= target as i32 {
                 continue;
             }
-            let sx0 = min_x as f32 + ((x as f32 - dx0) / dw) * cw;
-            let sx1 = min_x as f32 + ((x as f32 + 1.0 - dx0) / dw) * cw;
-            let [mut b, mut g, mut r, mut a] = sample_area_premul(&premul, iw, ih, min_x, min_y, max_x, max_y, sx0, sy0, sx1, sy1);
-            // 若采样框越出目标图像边缘，平滑裁切边缘覆盖率
-            let clip_x = ((x as f32 + 1.0).min(dx0 + dw) - (x as f32).max(dx0)).clamp(0.0, 1.0);
-            let clip_y = ((y as f32 + 1.0).min(dy0 + dh) - (y as f32).max(dy0)).clamp(0.0, 1.0);
-            let mut cov = clip_x * clip_y;
+            let fx_out = x as f32 + 0.5;
+            let [mut b, mut g, mut r, mut a] = fg_px[row_src + lx as usize];
             if is_sharp_rect {
                 let qx = (fx_out - rcx).abs() - half_w;
                 let qy = (fy_out - rcy).abs() - half_h;
                 let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
-                cov *= (0.5 - sd).clamp(0.0, 1.0);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                b *= cov;
+                g *= cov;
+                r *= cov;
+                a *= cov;
             }
-            b *= cov;
-            g *= cov;
-            r *= cov;
-            a *= cov;
             let ai = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             let oi = ((y as u32 * target + x as u32) * 4) as usize;
             // b/g/r 已处于预乘空间，直接写出不再二次乘以 alpha
@@ -1293,6 +1705,244 @@ mod tests {
         assert_eq!(px[((6 * w + 8) * 4 + 3) as usize], 255);
         assert_eq!(px[((10 * w + 8) * 4 + 3) as usize], 255);
         // 所有像素严格满足预乘 Alpha 不变量
+        for p in px.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
+    }
+
+    #[test]
+    fn dark_core_with_translucent_white_halo_gets_light_card_backdrop() {
+        // 模拟桌面版 ChatGPT.exe 内嵌图标：暗灰石板主体线稿 + 半透明白色外发光（a=95）
+        let sz = 128u32;
+        let mut px = vec![0u8; (sz * sz * 4) as usize];
+        for y in 0..sz {
+            for x in 0..sz {
+                let dx = x as f32 - 63.5;
+                let dy = y as f32 - 63.5;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let i = ((y * sz + x) * 4) as usize;
+                if (22.0..=36.0).contains(&dist) {
+                    // 高不透明暗色主体
+                    px[i..i + 4].copy_from_slice(&[34, 28, 25, 255]);
+                } else if (16.0..22.0).contains(&dist) || (36.0..=42.0).contains(&dist) {
+                    // 围绕主体的半透明浅白外发光（非预乘 straight BGRA）
+                    px[i..i + 4].copy_from_slice(&[255, 250, 248, 95]);
+                }
+            }
+        }
+        let (out, w, h) = normalize_and_premultiply(px, sz, sz, DOCK_ICON_SRC_SIZE);
+        assert_eq!((w, h), (DOCK_ICON_SRC_SIZE, DOCK_ICON_SRC_SIZE));
+        // 卡片中心透明镂空处应自动衬上柔和浅银白底色
+        let center = ((64 * w + 64) * 4) as usize;
+        assert!(out[center + 3] > 240);
+        assert!(out[center] > 220 && out[center + 1] > 220 && out[center + 2] > 220);
+        // 画布最外角应保持透明，说明卡片自带圆角与外留白
+        assert_eq!(out[3], 0);
+        for p in out.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
+    }
+
+    #[test]
+    fn bright_and_colorful_transparent_icons_keep_transparent_background() {
+        let sz = 64u32;
+        // 1) 纯白线稿透明图标不应再叠加白色卡片
+        let mut white_glyph = vec![0u8; (sz * sz * 4) as usize];
+        // 2) 高饱和彩色透明图标不应叠加白色卡片
+        let mut color_glyph = vec![0u8; (sz * sz * 4) as usize];
+        for y in 0..sz {
+            for x in 0..sz {
+                let dx = x as f32 - 31.5;
+                let dy = y as f32 - 31.5;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if (14.0..=22.0).contains(&dist) {
+                    let i = ((y * sz + x) * 4) as usize;
+                    white_glyph[i..i + 4].copy_from_slice(&[248, 246, 245, 255]);
+                    color_glyph[i..i + 4].copy_from_slice(&[240, 140, 30, 255]);
+                }
+            }
+        }
+        let (w_out, _, _) = normalize_and_premultiply(white_glyph, sz, sz, 64);
+        let (c_out, _, _) = normalize_and_premultiply(color_glyph, sz, sz, 64);
+        let center = ((32 * 64 + 32) * 4 + 3) as usize;
+        assert_eq!(w_out[center], 0);
+        assert_eq!(c_out[center], 0);
+    }
+
+    #[test]
+    fn three_corner_icon_is_not_clipped_as_sharp_rect() {
+        // 右下角斜切缺角图标（只有 3 个尖角为实心）不应被当作 4 角方卡裁剪圆角
+        let sz = 64u32;
+        let mut px = vec![0u8; (sz * sz * 4) as usize];
+        for y in 0..sz {
+            for x in 0..sz {
+                if x + y < 96 {
+                    let i = ((y * sz + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&[40, 130, 240, 255]);
+                }
+            }
+        }
+        let (out, w, h) = normalize_and_premultiply(px, sz, sz, 64);
+        assert_eq!((w, h), (64, 64));
+        // edge_opaque=true 时 fill_ratio=0.86，dx0=5, dw=55；若误判为 4 角方卡则会按 ~12px 圆角半径把 (6, 6) 切空
+        let tl = ((6 * w + 6) * 4 + 3) as usize;
+        assert!(out[tl] > 200, "三尖角图标左上角不应被圆角 SDF 误切: alpha={}", out[tl]);
+    }
+
+    #[test]
+    fn circular_edge_touching_icon_has_no_cardinal_protrusions() {
+        // 贴满四边的正圆图标在重采样时四方向（上下左右）与对角线方向半径应保持一致
+        let sz = 128u32;
+        let mut px = vec![0u8; (sz * sz * 4) as usize];
+        let c = 63.5f32;
+        let r_in = 63.0f32;
+        for y in 0..sz {
+            for x in 0..sz {
+                let dist = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
+                if dist <= r_in {
+                    let cov = ((r_in - dist).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let i = ((y * sz + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&[235, 130, 30, cov.max(255)]);
+                }
+            }
+        }
+        let (out, w, h) = normalize_and_premultiply(px, sz, sz, DOCK_ICON_SRC_SIZE);
+        assert_eq!((w, h), (DOCK_ICON_SRC_SIZE, DOCK_ICON_SRC_SIZE));
+        let oc = (w as f32 - 1.0) * 0.5;
+        let max_rad_along = |dx: f32, dy: f32| -> f32 {
+            let mut best = 0.0f32;
+            for step in 0..(w * 2) {
+                let t = step as f32 * 0.5;
+                let x = (oc + dx * t).round() as i32;
+                let y = (oc + dy * t).round() as i32;
+                if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
+                    let a = out[((y as u32 * w + x as u32) * 4 + 3) as usize];
+                    if a > 64 {
+                        best = best.max(t);
+                    }
+                }
+            }
+            best
+        };
+        let d45 = std::f32::consts::FRAC_1_SQRT_2;
+        let cardinal = [
+            max_rad_along(1.0, 0.0),
+            max_rad_along(-1.0, 0.0),
+            max_rad_along(0.0, 1.0),
+            max_rad_along(0.0, -1.0),
+        ];
+        let diagonal = [
+            max_rad_along(d45, d45),
+            max_rad_along(-d45, d45),
+            max_rad_along(d45, -d45),
+            max_rad_along(-d45, -d45),
+        ];
+        let avg_diag = diagonal.iter().sum::<f32>() / 4.0;
+        for r in cardinal {
+            assert!((r - avg_diag).abs() <= 2.0, "正方向半径 {r} 与对角方向均值 {avg_diag} 偏差过大");
+        }
+        for p in out.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
+    }
+
+    #[test]
+    fn packaged_windowsapps_manifest_resolves_to_appsfolder_aumid() {
+        assert_eq!(
+            resolve_packaged_app_icon_key("uwp:OpenAI.Codex_2p2nqsd0c76g0!App").as_deref(),
+            Some("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App")
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Applications>
+    <Application Id="HelperHidden" Executable="app/ChatGPT.exe">
+      <uap:VisualElements DisplayName="Helper" AppListEntry="none" />
+    </Application>
+    <Application Id="App" Executable="./app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="ChatGPT" Square44x44Logo="assets\Logo.png" />
+    </application>
+  </Applications>
+</Package>"#;
+        assert_eq!(find_manifest_app_id(xml, r"app\ChatGPT.exe").as_deref(), Some("App"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir
+            .path()
+            .join("WindowsApps")
+            .join("Demo.Pkg_1.0.0.0_x64__abc123def4560");
+        std::fs::create_dir_all(pkg_dir.join("app")).unwrap();
+        std::fs::write(
+            pkg_dir.join("AppxManifest.xml"),
+            r#"<Package><Applications><Application Id="Main" Executable="app\Demo.exe"><uap:VisualElements DisplayName="Demo"/></Application></Applications></Package>"#,
+        )
+        .unwrap();
+        let exe_path = pkg_dir.join("app").join("Demo.exe");
+        assert_eq!(
+            resolve_packaged_app_icon_key(exe_path.to_str().unwrap()).as_deref(),
+            Some("shell:AppsFolder\\Demo.Pkg_abc123def4560!Main")
+        );
+    }
+
+    #[test]
+    fn cleanup_legacy_cache_removes_only_legacy_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy2 = dir.path().join("wdf2_1111_128.icache");
+        let legacy3 = dir.path().join("wdf3_2222_128.icache");
+        let current = dir.path().join("wdf4_3333_128.icache");
+        let other = dir.path().join("keep.txt");
+        std::fs::write(&legacy2, b"old2").unwrap();
+        std::fs::write(&legacy3, b"old3").unwrap();
+        std::fs::write(&current, b"new4").unwrap();
+        std::fs::write(&other, b"keep").unwrap();
+
+        cleanup_legacy_cache(dir.path());
+        assert!(!legacy2.exists());
+        assert!(!legacy3.exists());
+        assert!(current.exists());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn dark_solid_disc_with_small_emblem_is_not_wrapped_in_card() {
+        // 实心黑色圆盘内嵌少量白色徽标（四角透明约 21.5%，无半透明外发光）不应被缩小包进白卡
+        let sz = 64u32;
+        let mut px = vec![0u8; (sz * sz * 4) as usize];
+        let c = 31.5f32;
+        for y in 0..sz {
+            for x in 0..sz {
+                let dx = x as f32 - c;
+                let dy = y as f32 - c;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= 29.0 {
+                    let i = ((y * sz + x) * 4) as usize;
+                    if dist <= 8.0 {
+                        px[i..i + 4].copy_from_slice(&[245, 245, 245, 255]);
+                    } else {
+                        px[i..i + 4].copy_from_slice(&[18, 18, 22, 255]);
+                    }
+                }
+            }
+        }
+        let (out, w, h) = normalize_and_premultiply(px, sz, sz, 64);
+        assert_eq!((w, h), (64, 64));
+        // 最外角仍保持透明，且靠圆盘边缘（如 (32, 6)）保持原有深色盘面而不是白卡底色
+        assert_eq!(out[3], 0);
+        let rim_pt = ((6 * w + 32) * 4) as usize;
+        assert!(out[rim_pt + 3] > 200 && out[rim_pt] < 60 && out[rim_pt + 2] < 60);
+    }
+
+    #[test]
+    fn packaged_uwp_chatgpt_extract_when_installed() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let Some((px, w, h)) = extract("uwp:OpenAI.Codex_2p2nqsd0c76g0!App", DOCK_ICON_SRC_SIZE) else {
+            return;
+        };
+        assert_eq!((w, h), (DOCK_ICON_SRC_SIZE, DOCK_ICON_SRC_SIZE));
+        let center = ((64 * w + 64) * 4) as usize;
+        assert!(px[center + 3] > 240, "中心应铺设不透明浅银白圆角卡片");
+        assert!(px[center] > 220 && px[center + 1] > 220 && px[center + 2] > 220);
+        assert_eq!(px[3], 0, "画布外角应保持透明");
         for p in px.chunks_exact(4) {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
         }

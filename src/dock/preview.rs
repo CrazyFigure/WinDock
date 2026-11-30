@@ -460,7 +460,8 @@ impl WindowPreview {
                 let icx = (c.thumb_rect.left + c.thumb_rect.right) as f32 * 0.5;
                 let icy = (c.thumb_rect.top + c.thumb_rect.bottom) as f32 * 0.5 - 8.0 * s;
                 if let Some(px) = icons.pixels(&self.exe_key, DOCK_ICON_SRC_SIZE) {
-                    sf.draw_icon_bilinear(&px, icx, icy, 36.0 * s, false, 0.0);
+                    // 深色预览卡片回退图标同样开启自适应可见性保护
+                    sf.draw_icon_adaptive(&px, icx, icy, 36.0 * s, self.dark, false, 0.0);
                 }
                 let hint = if c.minimized { "已最小化 · 点击恢复" } else { "点击切换到窗口" };
                 let hrc = RECT {

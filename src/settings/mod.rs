@@ -2569,7 +2569,8 @@ fn paint_dock_row_content(
         let key = dock_icon_key(it);
         app.icon_worker.request(&key, DOCK_ICON_SRC_SIZE);
         if let Some(px) = app.icons.pixels(&key, DOCK_ICON_SRC_SIZE) {
-            sf.draw_icon_bilinear(&px, icx, icy, isz as f32, false, 0.0);
+            // 深色设置页下启用暗色单色图标自适应提亮，防止透明暗色图标沉入深灰底色
+            sf.draw_icon_adaptive(&px, icx, icy, isz as f32, dlg.dark, false, 0.0);
         } else {
             sf.fill_rrect(
                 &rc((icx - half) as i32, (icy - half) as i32, (icx + half) as i32, (icy + half) as i32),
@@ -2706,11 +2707,12 @@ fn paint_tray_list(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
                 .or_else(|| app.tray_icons.get(&format!("win:{}", it.key)))
                 .or_else(|| app.tray_icons.get(&it.key));
             if let Some(px) = live_px {
-                sf.draw_icon_bilinear(&px, icx, icy, isz as f32, false, 0.0);
+                // 深色设置页托盘列表同步开启暗色单色图标自适应提亮
+                sf.draw_icon_adaptive(&px, icx, icy, isz as f32, dlg.dark, false, 0.0);
             } else if let Some(exe) = &it.app_exe {
                 app.icon_worker.request(exe, DOCK_ICON_SRC_SIZE);
                 if let Some(px) = app.icons.pixels(exe, DOCK_ICON_SRC_SIZE) {
-                    sf.draw_icon_bilinear(&px, icx, icy, isz as f32, false, 0.0);
+                    sf.draw_icon_adaptive(&px, icx, icy, isz as f32, dlg.dark, false, 0.0);
                 }
             }
             let pill = rc(r.right - dlg.px(78.0), (icy - dlg.px(11.0) as f32) as i32, r.right - dlg.px(14.0), (icy + dlg.px(11.0) as f32) as i32);
