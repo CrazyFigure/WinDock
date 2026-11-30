@@ -22,7 +22,8 @@ use crate::win32::{dp, get_wheel_delta, get_x_lparam, get_y_lparam, wide_static}
 pub const CLASS_POPOVER: &str = "WinDockPopover";
 
 const COLS: usize = 6;
-const MAX_VISIBLE_ROWS: usize = 4;
+// 收纳浮层最多同时展示 6 行（36 枚图标），超出后再出现右侧滚动条
+const MAX_VISIBLE_ROWS: usize = 6;
 
 /// 使用 Windows 当前区域的名称顺序。同名图标用固定键打破平局，前台切换时也不会换位。
 fn sort_items(items: &mut [TrayItem]) {
@@ -95,6 +96,71 @@ mod tests {
         // 向上翻转时：e=0 完全藏于锚点下方（card_top = card_h + gap），e=1 落位在 0 处
         assert_eq!(compute_drawer_card_top(80, 4, 0, false, 0.0), 84);
         assert_eq!(compute_drawer_card_top(80, 4, 0, false, 1.0), 0);
+    }
+
+    #[test]
+    fn visible_grid_shows_thirty_six_items_including_file_manager_without_scrolling() {
+        let mut p = Popover::new(std::ptr::null_mut(), 96).expect("Popover test window should create");
+        let mut items: Vec<TrayItem> = (0..25)
+            .map(|i| item(&format!("app:a{i:02}.exe"), &format!("App {i:02}")))
+            .collect();
+        items.push(item("app:c:\\windows\\explorer.exe", "文件管理器"));
+        let anchor = RECT { left: 1600, top: 0, right: 1630, bottom: 30 };
+        let mut reduced = Appearance::default();
+        reduced.reduce_motion = true;
+
+        p.open(anchor, items, Vec::new(), HWND::default(), &reduced);
+        assert_eq!(p.total_rows(), 5);
+        assert_eq!(p.scroll_max(), 0);
+        assert!(!p.has_scrollbar());
+        assert!(p.scrollbar_track().is_none());
+
+        let fm_idx = p.items.iter().position(|it| it.key == "app:c:\\windows\\explorer.exe").expect("explorer should be in popover");
+        let fm_rect = p.cell_rect(fm_idx).expect("文件管理器在第 5 行应可直接显示在收纳区内");
+        let cx = (fm_rect.left + fm_rect.right) / 2;
+        let cy = (fm_rect.top + fm_rect.bottom) / 2;
+        assert_eq!(p.index_at(cx, cy), Some(fm_idx));
+
+        p.destroy();
+    }
+
+    #[test]
+    fn overflowing_grid_shows_scrollbar_and_supports_drag_scrolling() {
+        let mut p = Popover::new(std::ptr::null_mut(), 96).expect("Popover test window should create");
+        let items: Vec<TrayItem> = (0..40)
+            .map(|i| item(&format!("k{i:02}"), &format!("App {i:02}")))
+            .collect();
+        let anchor = RECT { left: 1600, top: 0, right: 1630, bottom: 30 };
+        let mut reduced = Appearance::default();
+        reduced.reduce_motion = true;
+
+        p.open(anchor, items, vec!["k00".into()], HWND::default(), &reduced);
+        assert_eq!(p.total_rows(), 7);
+        assert_eq!(p.scroll_max(), 1);
+        assert!(p.has_scrollbar());
+        let track = p.scrollbar_track().expect("超出 36 个图标时应生成右侧滚动条轨道");
+        assert!(p.cell_rect(35).is_some());
+        assert!(p.cell_rect(36).is_none());
+
+        // 命中滚动条不应误命中旁边图标格，也不会触发固定切换
+        let hit_x = (track.left + track.right) / 2;
+        assert_eq!(p.index_at(hit_x, track.top + 8), None);
+        assert!(p.on_lbutton_down(hit_x, track.top + 4));
+        p.on_mouse_move(hit_x, track.bottom - 2);
+        assert_eq!(p.scroll, 1);
+        assert!(p.cell_rect(36).is_some());
+        assert_eq!(p.on_lbutton_up(hit_x, track.bottom - 2), None);
+        assert!(p.sb_drag.is_none());
+
+        // 条目减少到 <= 36 后应自动收起滚动条并重置拖拽/悬停状态
+        let shrunk: Vec<TrayItem> = (0..30).map(|i| item(&format!("k{i:02}"), &format!("App {i:02}"))).collect();
+        p.update_items(shrunk);
+        assert!(!p.has_scrollbar());
+        assert!(p.scrollbar_track().is_none());
+        assert!(!p.sb_hover);
+        assert!(p.sb_drag.is_none());
+
+        p.destroy();
     }
 
     #[test]
@@ -220,6 +286,8 @@ pub struct Popover {
     anchor: RECT,
     prev_fg: HWND,
     context_key: Option<String>,
+    pub sb_hover: bool,
+    pub sb_drag: Option<(f32, f32)>,
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -277,6 +345,8 @@ impl Popover {
                 anchor: RECT::default(),
                 prev_fg: HWND::default(),
                 context_key: None,
+                sb_hover: false,
+                sb_drag: None,
             })
         }
     }
@@ -304,6 +374,50 @@ impl Popover {
 
     pub fn scroll_max(&self) -> usize {
         self.total_rows().saturating_sub(MAX_VISIBLE_ROWS)
+    }
+
+    pub fn has_scrollbar(&self) -> bool {
+        self.scroll_max() > 0
+    }
+
+    /// 超过最大可见行数时为卡片右侧预留滚动条宽度。
+    fn scrollbar_reserve(&self) -> i32 {
+        if self.has_scrollbar() {
+            dp(10, self.dpi)
+        } else {
+            0
+        }
+    }
+
+    /// 返回收纳卡片右侧滚动条的视觉轨道区域（无需滚动时返回 `None`）。
+    pub fn scrollbar_track(&self) -> Option<RECT> {
+        if !self.has_scrollbar() {
+            return None;
+        }
+        let pad = self.pad();
+        let card = self.card_rect();
+        let s = self.dpi as f32 / 96.0;
+        let track_w = (8.0 * s).round().max(6.0) as i32;
+        let right = card.right - (3.0 * s).round().max(2.0) as i32;
+        let top = card.top + pad;
+        let bottom = card.bottom - pad;
+        if bottom <= top + track_w {
+            return None;
+        }
+        Some(RECT { left: right - track_w, top, right, bottom })
+    }
+
+    /// 返回滚动条的鼠标命中热区（横向略宽于滑块，同时与最右列图标保留安全间距）。
+    fn scrollbar_hit_rect(&self) -> Option<RECT> {
+        let track = self.scrollbar_track()?;
+        let s = self.dpi as f32 / 96.0;
+        let expand = (4.0 * s).round().max(3.0) as i32;
+        Some(RECT {
+            left: (track.left - expand).max(0),
+            top: track.top,
+            right: (track.right + expand).min(self.w),
+            bottom: track.bottom,
+        })
     }
 
     /// 是否处于打开态（未进入收起动画）。
@@ -345,6 +459,8 @@ impl Popover {
         self.hover_idx = None;
         self.press = None;
         self.context_key = None;
+        self.sb_hover = false;
+        self.sb_drag = None;
         self.dark = appearance.is_dark();
         self.accent = accent_from_config(appearance);
         self.anchor = anchor;
@@ -370,6 +486,10 @@ impl Popover {
             self.scroll = self.scroll.min(self.scroll_max());
             self.hover_idx = None;
             self.press = None;
+            self.sb_drag = None;
+            if !self.has_scrollbar() {
+                self.sb_hover = false;
+            }
             self.resize_to_items();
         }
         self.render();
@@ -386,7 +506,7 @@ impl Popover {
         let pad = self.pad();
         let cell = self.cell_sz();
         let gap = self.cell_gap();
-        let card_w = pad * 2 + cols as i32 * cell + (cols as i32 - 1).max(0) * gap;
+        let card_w = pad * 2 + cols as i32 * cell + (cols as i32 - 1).max(0) * gap + self.scrollbar_reserve();
         let card_h = pad * 2 + rows as i32 * cell + (rows as i32 - 1).max(0) * gap;
 
         self.w = if self.items.is_empty() {
@@ -424,6 +544,8 @@ impl Popover {
         self.hover_idx = None;
         self.press = None;
         self.context_key = None;
+        self.sb_hover = false;
+        self.sb_drag = None;
         // 收起动作启动瞬间即归还原应用前台焦点，避免关闭动画期间键盘操作延迟
         crate::win32::restore_foreground_if_owned(self.hwnd, self.prev_fg);
         if !self.drawer.begin_close(reduce) {
@@ -468,6 +590,8 @@ impl Popover {
         self.hover_idx = None;
         self.press = None;
         self.context_key = None;
+        self.sb_hover = false;
+        self.sb_drag = None;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -519,7 +643,13 @@ impl Popover {
     }
 
     pub fn index_at(&self, x: i32, y: i32) -> Option<usize> {
-        if x < 0 || y < 0 || (self.w > 0 && x >= self.w) || (self.h > 0 && y >= self.h) {
+        if self.sb_drag.is_some()
+            || x < 0
+            || y < 0
+            || (self.w > 0 && x >= self.w)
+            || (self.h > 0 && y >= self.h)
+            || self.scrollbar_hit_rect().is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        {
             return None;
         }
         let start = self.scroll * COLS;
@@ -534,23 +664,100 @@ impl Popover {
         None
     }
 
-    /// 按住移出原图标格时取消点击，防止跨格移动改变固定状态。
+    /// 处理浮层内左键按下：命中滚动条时进入滑块拖拽并返回 `true`，以便宿主窗口建立鼠标捕获。
+    pub fn on_lbutton_down(&mut self, x: i32, y: i32) -> bool {
+        if self.scrollbar_hit_rect().is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+            if let Some(track) = self.scrollbar_track() {
+                let s = self.dpi as f32 / 96.0;
+                let total = self.total_rows();
+                if let Some((thumb, _, _)) = scrollbar_thumb_rect(&track, total, MAX_VISIBLE_ROWS, self.scroll, s) {
+                    // 按在滑块内部时保留相对偏移防止起始跳变；点击空白轨道时将滑块中心对齐至光标。
+                    let grab_dy = if y >= thumb.top && y < thumb.bottom {
+                        (y - thumb.top) as f32
+                    } else {
+                        ((thumb.bottom - thumb.top) as f32) * 0.5
+                    };
+                    if let Some((next_scroll, frac)) = scrollbar_offset_from_y(&track, total, MAX_VISIBLE_ROWS, y, grab_dy, s) {
+                        self.scroll = next_scroll.min(self.scroll_max());
+                        self.sb_drag = Some((grab_dy, frac));
+                        self.sb_hover = true;
+                        self.hover_idx = None;
+                        self.press = None;
+                        self.render();
+                        return true;
+                    }
+                }
+            }
+        }
+        self.press = self.index_at(x, y);
+        self.render();
+        false
+    }
+
+    /// 处理浮层内左键释放：结束滚动条拖拽时仅恢复状态，否则在原图标格内释放时返回待切换固定的 key。
+    pub fn on_lbutton_up(&mut self, x: i32, y: i32) -> Option<String> {
+        if self.sb_drag.take().is_some() {
+            self.sb_hover = self
+                .scrollbar_hit_rect()
+                .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+            self.render();
+            return None;
+        }
+        let index = self.press.take()?;
+        // 只在原图标格内完成点击时切换固定状态。
+        if self.index_at(x, y) == Some(index) {
+            Some(self.items[index].key.clone())
+        } else {
+            self.render();
+            None
+        }
+    }
+
+    /// 鼠标捕获意外丢失时安全终止滚动条拖拽，避免停留在激活态。
+    pub fn on_capture_lost(&mut self) {
+        if self.sb_drag.take().is_some() {
+            self.sb_hover = false;
+            self.render();
+        }
+    }
+
+    /// 拖拽滚动条时同步更新列表偏移；按住图标移出原格时取消点击，防止跨格移动误切换固定状态。
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
-        let hit = self.index_at(x, y);
+        if let Some((grab_dy, _)) = self.sb_drag {
+            if let Some(track) = self.scrollbar_track() {
+                let s = self.dpi as f32 / 96.0;
+                if let Some((next_scroll, frac)) = scrollbar_offset_from_y(&track, self.total_rows(), MAX_VISIBLE_ROWS, y, grab_dy, s) {
+                    self.scroll = next_scroll.min(self.scroll_max());
+                    self.sb_drag = Some((grab_dy, frac));
+                    self.render();
+                }
+            }
+            return;
+        }
+        let sb_hit = self
+            .scrollbar_hit_rect()
+            .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+        let hit = if sb_hit { None } else { self.index_at(x, y) };
         let canceled = self.press.is_some() && self.press != hit;
         if canceled {
             self.press = None;
         }
-        if canceled || hit != self.hover_idx {
+        let sb_changed = sb_hit != self.sb_hover;
+        if canceled || hit != self.hover_idx || sb_changed {
             self.hover_idx = hit;
+            self.sb_hover = sb_hit;
             self.render();
         }
     }
 
     pub fn on_mouse_leave(&mut self) {
+        if self.sb_drag.is_some() {
+            return;
+        }
         let was_hovering = self.hover_idx.take().is_some();
         let was_pressed = self.press.take().is_some();
-        if was_hovering || was_pressed {
+        let was_sb = std::mem::take(&mut self.sb_hover);
+        if was_hovering || was_pressed || was_sb {
             self.render();
         }
     }
@@ -624,6 +831,21 @@ impl Popover {
                     sf.fill_circle(dx, dy, 2.1 * s, (self.accent.0, self.accent.1, self.accent.2, 0.98));
                 }
 
+            }
+
+            if let Some(track) = self.scrollbar_track() {
+                draw_scrollbar_with_state(
+                    &mut sf,
+                    &track,
+                    self.total_rows(),
+                    MAX_VISIBLE_ROWS,
+                    self.scroll,
+                    self.sb_drag.map(|(_, frac)| frac),
+                    self.sb_hover,
+                    self.sb_drag.is_some(),
+                    self.dark,
+                    s,
+                );
             }
         }
 
@@ -729,6 +951,10 @@ unsafe extern "system" fn popover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let x = get_x_lparam(lparam.0);
             let y = get_y_lparam(lparam.0);
             crate::app::with_app(hwnd, |app| app.popover_lbutton_up(hwnd, x, y));
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            crate::app::with_app(hwnd, |app| app.popover_capture_lost(hwnd));
             return LRESULT(0);
         }
         WM_RBUTTONDOWN => {

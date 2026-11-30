@@ -13,7 +13,7 @@ use windows::core::{implement, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT, HGDIOBJ, AC_SRC_OVER, BLENDFUNCTION, HDC};
 use windows::Win32::System::Com::{IDataObject, FORMATETC, TYMED_HGLOBAL, DVASPECT_CONTENT};
-use windows::Win32::System::Ole::{RegisterDragDrop, IDropTarget, IDropTarget_Impl, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, CF_HDROP};
+use windows::Win32::System::Ole::{RegisterDragDrop, IDropTarget, IDropTarget_Impl, DROPEFFECT_NONE, CF_HDROP};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
@@ -1039,11 +1039,49 @@ impl Dock {
         x >= cap.left as f32 && x <= cap.right as f32 && y >= cap.top as f32 - 10.0 && y <= cap.bottom as f32
     }
 
+    /// 判断屏幕坐标 `(sx, sy)` 是否落在可见 Dock 胶囊的拖放响应区内（屏蔽上方透明放大/Tooltip 区及两侧透明边距）。
+    pub fn in_drop_zone(&self, sx: i32, sy: i32) -> bool {
+        if self.layout.capsule_w <= 0.0 || self.layout.capsule_h <= 0.0 || self.show_t <= 0.05 {
+            return false;
+        }
+        let pad = dp(6, self.dpi);
+        let cap = self.capsule_screen_rect();
+        sx >= cap.left - pad && sx <= cap.right + pad && sy >= cap.top - pad && sy <= cap.bottom + pad
+    }
+
+    /// 判断屏幕坐标 `(sx, sy)` 是否位于胶囊右侧文档/文件夹区（分隔线之后；若无左侧应用槽则允许整条胶囊）。
+    pub fn in_right_drop_zone(&self, sx: i32, sy: i32) -> bool {
+        if !self.in_drop_zone(sx, sy) {
+            return false;
+        }
+        let n = self.entries.apps.len();
+        if n == 0 {
+            return true;
+        }
+        let cap = self.capsule_screen_rect();
+        let app_right = self
+            .layout
+            .slots
+            .get(n - 1)
+            .map(|s| cap.left as f32 + s.center_x + s.size * 0.5)
+            .unwrap_or(cap.left as f32);
+        let sep_x = if let Some(first_right) = self.layout.slots.get(n) {
+            let right_left = cap.left as f32 + first_right.center_x - first_right.size * 0.5;
+            (app_right + right_left) * 0.5
+        } else {
+            app_right
+        };
+        (sx as f32) >= sep_x
+    }
+
     // ---------- OLE 拖放 ----------
 
     pub fn register_drop(&mut self) {
         unsafe {
-            let target = DropTarget { hwnd: self.hwnd_overlay };
+            let target = DropTarget {
+                hwnd: self.hwnd_overlay,
+                drag_files: std::cell::RefCell::new(Vec::new()),
+            };
             let obj: IDropTarget = target.into();
             if RegisterDragDrop(self.hwnd_overlay, &obj).is_ok() {
                 self.drop_cookie = Some(1);
@@ -1071,6 +1109,7 @@ impl Dock {
 #[implement(IDropTarget)]
 struct DropTarget {
     hwnd: HWND,
+    drag_files: std::cell::RefCell<Vec<String>>,
 }
 
 fn data_object_files(data: Option<&IDataObject>) -> Vec<String> {
@@ -1108,34 +1147,51 @@ fn data_object_files(data: Option<&IDataObject>) -> Vec<String> {
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(&self, pdataobj: Option<&IDataObject>, _grfkeystate: MODIFIERKEYS_FLAGS, pt: &windows::Win32::Foundation::POINTL, pdweffect: *mut windows::Win32::System::Ole::DROPEFFECT) -> Result<()> {
         let files = data_object_files(pdataobj);
-        unsafe {
-            *pdweffect = if files.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY | DROPEFFECT_LINK | DROPEFFECT_MOVE };
-        }
+        let mut effect = DROPEFFECT_NONE;
         if !files.is_empty() {
-            crate::app::with_app(self.hwnd, |app| app.dock_external_drag(self.hwnd, pt.x, pt.y, Some(files)));
+            crate::app::with_app(self.hwnd, |app| {
+                effect = app.dock_external_drag(self.hwnd, pt.x, pt.y, &files);
+            });
+        }
+        *self.drag_files.borrow_mut() = files;
+        unsafe {
+            *pdweffect = effect;
         }
         Ok(())
     }
 
     fn DragOver(&self, _grfkeystate: MODIFIERKEYS_FLAGS, pt: &windows::Win32::Foundation::POINTL, pdweffect: *mut windows::Win32::System::Ole::DROPEFFECT) -> Result<()> {
-        unsafe {
-            *pdweffect = DROPEFFECT_COPY | DROPEFFECT_LINK | DROPEFFECT_MOVE;
+        let files = self.drag_files.borrow();
+        let mut effect = DROPEFFECT_NONE;
+        if !files.is_empty() {
+            crate::app::with_app(self.hwnd, |app| {
+                effect = app.dock_external_drag(self.hwnd, pt.x, pt.y, &files);
+            });
         }
-        crate::app::with_app(self.hwnd, |app| app.dock_external_drag(self.hwnd, pt.x, pt.y, None));
+        unsafe {
+            *pdweffect = effect;
+        }
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
+        self.drag_files.borrow_mut().clear();
         crate::app::with_app(self.hwnd, |app| app.dock_external_drag_leave(self.hwnd));
         Ok(())
     }
 
     fn Drop(&self, pdataobj: Option<&IDataObject>, _grfkeystate: MODIFIERKEYS_FLAGS, pt: &windows::Win32::Foundation::POINTL, pdweffect: *mut windows::Win32::System::Ole::DROPEFFECT) -> Result<()> {
+        self.drag_files.borrow_mut().clear();
         let files = data_object_files(pdataobj);
-        unsafe {
-            *pdweffect = if files.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
+        let mut effect = DROPEFFECT_NONE;
+        if !files.is_empty() {
+            crate::app::with_app(self.hwnd, |app| {
+                effect = app.dock_external_drop(self.hwnd, pt.x, pt.y, files);
+            });
         }
-        crate::app::with_app(self.hwnd, |app| app.dock_external_drop(self.hwnd, pt.x, pt.y, files));
+        unsafe {
+            *pdweffect = effect;
+        }
         Ok(())
     }
 }
@@ -1437,6 +1493,63 @@ mod tests {
         dock.update_drag(slot2_cx, slot0_cy);
         assert!(!dock.drag.as_ref().unwrap().remove);
         assert!(dock.drag.as_ref().unwrap().target.is_some());
+
+        dock.destroy();
+    }
+
+    #[test]
+    fn drop_zone_excludes_invisible_margins_and_allows_capsule_and_right_side() {
+        use crate::dock::items::{Entry, EntryList, FuncEntry, FuncKind};
+        let mon = crate::win32::primary_monitor().unwrap_or(MonitorInfo {
+            hmonitor: windows::Win32::Graphics::Gdi::HMONITOR::default(),
+            rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            dpi: 96,
+            primary: true,
+        });
+        let mut cfg = DockCfg::default();
+        cfg.magnify_enabled = false;
+        let app_cfg = Appearance::default();
+        let mut dock = Dock::new(std::ptr::null_mut(), mon, &cfg, &app_cfg).expect("Dock should create");
+        let mk = |id: &str, p: usize| Entry {
+            id: id.into(),
+            pinned: Some(p),
+            running_exe: None,
+            label: id.into(),
+            icon_key: "special:settings".into(),
+            windows: Vec::new(),
+        };
+        dock.set_entries(EntryList {
+            apps: vec![mk("a", 0), mk("b", 1)],
+            right: vec![FuncEntry {
+                kind: FuncKind::Trash,
+                label: "回收站".into(),
+                icon_key: "special:trash".into(),
+            }],
+        });
+        dock.relayout(&cfg, &app_cfg);
+        dock.want_visible = true;
+        dock.show_t = 1.0;
+
+        let cap = dock.capsule_screen_rect();
+        let cy = (cap.top + cap.bottom) / 2;
+        let app_cx = cap.left + dock.layout.slots[0].center_x.round() as i32;
+        let trash_cx = cap.left + dock.layout.slots[2].center_x.round() as i32;
+
+        // 胶囊上方透明留白（Tooltip / 放大突破区）和左右透明边距不得接收外部文件拖放
+        assert!(!dock.in_drop_zone(app_cx, cap.top - dp(20, dock.dpi)));
+        assert!(!dock.in_drop_zone(cap.left - dp(16, dock.dpi), cy));
+        assert!(!dock.in_drop_zone(cap.right + dp(16, dock.dpi), cy));
+
+        // 胶囊内部应用区允许拖放但不属于右侧文档区；分隔线右侧属于右侧区
+        assert!(dock.in_drop_zone(app_cx, cy));
+        assert!(!dock.in_right_drop_zone(app_cx, cy));
+        assert!(dock.in_drop_zone(trash_cx, cy));
+        assert!(dock.in_right_drop_zone(trash_cx, cy));
+
+        // 隐藏态 Dock 不接收外部文件拖放
+        dock.show_t = 0.0;
+        assert!(!dock.in_drop_zone(app_cx, cy));
 
         dock.destroy();
     }

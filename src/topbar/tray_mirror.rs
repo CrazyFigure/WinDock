@@ -206,9 +206,26 @@ impl TraySnapshot {
         } else {
             next.extend(items.iter().filter(|item| item.registration.is_some()).cloned());
         }
-        next.extend(items.iter().filter(|item| {
-            item.registration.is_none() && if item.overflow { !refreshing_overflow } else { !refreshing_main }
-        }).cloned());
+        let extra: Vec<TrayItem> = items
+            .iter()
+            .filter(|item| {
+                if item.registration.is_some() {
+                    return false;
+                }
+                let area_idle = if item.overflow { !refreshing_overflow } else { !refreshing_main };
+                if !area_idle {
+                    return false;
+                }
+                // 若旧未绑定项已被本轮已注册项通过动态提示或旧键认领，不再保留重复残留条目
+                !next.iter().any(|bound| {
+                    bound.registration.is_some()
+                        && (bound.legacy_keys.contains(&item.key)
+                            || bound.native_tip.as_deref().is_some_and(|tip| tip == item.name))
+                })
+            })
+            .cloned()
+            .collect();
+        next.extend(extra);
         next.sort_by_key(|item| item.overflow);
         let mut keys = std::collections::HashSet::new();
         next.retain(|item| keys.insert(item.key.clone()));
@@ -350,7 +367,13 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                 return TraySnapshot::default();
             }
             if let Some(registered) = registered.as_deref() {
-                associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered);
+                let overflow_win = overflow_window(tray, true);
+                let live_rects = overflow.as_ref().map(|_| collect_overflow_live_rects(overflow_win, registered)).unwrap_or_default();
+                let tips = cache.learned_tips_snapshot();
+                associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered, &live_rects, &tips);
+                if let Some(buttons) = overflow.as_deref() {
+                    cache.record_learned_tips(buttons);
+                }
             }
             if stop() {
                 return TraySnapshot::default();
@@ -359,7 +382,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             let mut snapshot = collect_snapshot(main.as_deref(), overflow.as_deref(), &cache, generation, covered, registered.as_deref());
             if read_overflow && overflow.is_none() && !stop() {
                 // 后台借用原生溢出区只读取 UIA 状态，图像沿用注册缓存。
-                snapshot.overflow = read_hidden_overflow(uia, tray, registered.as_deref(), cover_ctx.clone(), &cancel)
+                snapshot.overflow = read_hidden_overflow(uia, tray, registered.as_deref(), &cache, cover_ctx.clone(), &cancel)
                     .map(|buttons| buttons.into_iter().map(|button| button.item).collect());
             }
             if !read_overflow && !stop() {
@@ -586,10 +609,18 @@ fn registration_item(entry: &Registration) -> TrayItem {
 }
 
 fn read_registrations(tray: HWND, cache: &TrayIconCache, generation: u64, canceled: impl Fn() -> bool) -> Option<Arc<[Registration]>> {
-    let mut registered = tray_registry::active_registrations(tray, |id| cache.get(&format!("tray:{id}")).is_some(), canceled)?;
+    let mut registered = tray_registry::active_registrations(
+        tray,
+        |id, snap_hash| cache.snapshot_unchanged(id, snap_hash),
+        canceled,
+    )?;
     for entry in &mut registered {
+        let key = entry.key();
         if let Some(pixels) = entry.pixels.take() {
-            cache.insert_if_changed(&entry.key(), pixels, generation);
+            cache.insert_if_changed(&key, pixels, generation);
+            if let Some(hash) = entry.snapshot_hash {
+                cache.record_snapshot_hash(entry.id, hash, generation);
+            }
         }
     }
     let registered: Arc<[Registration]> = registered.into();
@@ -600,10 +631,40 @@ fn read_registrations(tray: HWND, cache: &TrayIconCache, generation: u64, cancel
     Some(registered)
 }
 
+/// 采集当前已展开溢出面板窗口内各注册项的实时屏幕坐标（若系统仅返回统一折叠箭头则自动过滤失效结果）。
+fn collect_overflow_live_rects(overflow_hwnd: Option<HWND>, registered: &[Registration]) -> HashMap<u64, RECT> {
+    let Some(hwnd) = overflow_hwnd else {
+        return HashMap::new();
+    };
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut bounds) }.is_err() {
+        return HashMap::new();
+    }
+    let mut inside = Vec::new();
+    for entry in registered.iter().filter(|e| e.overflow) {
+        if let Some(rect) = entry.live_rect() {
+            let c = center(rect);
+            if c.x >= bounds.left && c.x < bounds.right && c.y >= bounds.top && c.y < bounds.bottom {
+                inside.push((entry.id, rect));
+            }
+        }
+    }
+    // 若至少有两个不重叠的面板内坐标，说明 Shell_NotifyIconGetRect 返回了真实网格槽位坐标
+    let distinct = inside.iter().enumerate().any(|(i, (_, a))| {
+        inside[i + 1..].iter().any(|(_, b)| !same_overflow_slot(*a, *b))
+    });
+    if distinct {
+        inside.into_iter().collect()
+    } else {
+        HashMap::new()
+    }
+}
+
 fn read_hidden_overflow(
     uia: &IUIAutomation,
     tray: HWND,
     registered: Option<&[Registration]>,
+    cache: &TrayIconCache,
     cover_ctx: CoverContext,
     cancel: &Arc<CancelSignal>,
 ) -> Option<Vec<NativeButton>> {
@@ -617,9 +678,16 @@ fn read_hidden_overflow(
         |_, overflow| cancel.is_canceled() || overflow.is_some_and(|buttons| buttons.len() >= expected),
     )
     .1;
+    let live_rects = registered
+        .map(|entries| collect_overflow_live_rects(Some(popup.window), entries))
+        .unwrap_or_default();
     drop(popup);
     if let Some(registered) = registered {
-        associate_buttons(None, overflow.as_deref_mut(), registered);
+        let tips = cache.learned_tips_snapshot();
+        associate_buttons(None, overflow.as_deref_mut(), registered, &live_rects, &tips);
+        if let Some(buttons) = overflow.as_deref() {
+            cache.record_learned_tips(buttons);
+        }
     }
     overflow
 }
@@ -686,27 +754,174 @@ fn same_slot(registration: RECT, button: RECT, horizontal: bool) -> bool {
         && close(registration.bottom - registration.top, button.bottom - button.top)
 }
 
+/// 溢出面板网格为二维排布，同时核对横纵中心坐标与控件尺寸。
+fn same_overflow_slot(registration: RECT, button: RECT) -> bool {
+    let close = |a: i32, b: i32| a.abs_diff(b) <= 4;
+    let a = center(registration);
+    let b = center(button);
+    close(a.x, b.x)
+        && close(a.y, b.y)
+        && close(registration.right - registration.left, button.right - button.left)
+        && close(registration.bottom - registration.top, button.bottom - button.top)
+}
+
 fn horizontal_tray(tray: HWND) -> bool {
     let mut bounds = RECT::default();
     let _ = unsafe { GetWindowRect(tray, &mut bounds) };
     bounds.right - bounds.left >= bounds.bottom - bounds.top
 }
 
-/// 用可核对的显示名校验溢出区顺序，只有注册数与可见按钮数一致才按序补齐无提示项。
-fn bind_overflow(buttons: &mut [NativeButton], registered: &[&Registration]) {
-    let mut assigned = Vec::with_capacity(buttons.len());
-    for button in buttons.iter() {
-        let exact = unique_best(registered.iter().enumerate().filter_map(|(index, entry)| {
-            entry.names.iter().filter_map(|name| name_match(&button.item.name, name)).max().map(|rank| (index, rank))
-        }));
-        assigned.push(exact);
+/// 在仅允许 1-to-1 唯一匹配的约束下，把候选映射提交到 `assigned` 与 `used_regs`。
+fn commit_unique_candidates(
+    candidates: &[Option<usize>],
+    assigned: &mut [Option<usize>],
+    used_regs: &mut [bool],
+) {
+    for (bi, &cand) in candidates.iter().enumerate() {
+        let Some(ri) = cand else { continue };
+        if assigned[bi].is_some() || used_regs[ri] {
+            continue;
+        }
+        if candidates.iter().filter(|c| **c == Some(ri)).count() == 1 {
+            assigned[bi] = Some(ri);
+            used_regs[ri] = true;
+        }
     }
-    let ordered = registered.iter().all(|entry| entry.order.is_some())
-        && verified_overflow_order(&assigned, registered.len());
-    for (index, (button, guess)) in buttons.iter_mut().zip(&assigned).enumerate() {
-        let matched = if ordered { Some(index) } else { *guess };
-        if let Some(matched) = matched.filter(|matched| ordered || assigned.iter().filter(|guess| **guess == Some(*matched)).count() == 1) {
-            bind_button(button, registered[matched]);
+}
+
+/// 溢出区多阶段绑定：依次尝试实时网格坐标、注册表名称/别名、历史已学动态提示、有序锚点对齐与全局唯一残差消元。
+fn match_overflow_indices(
+    button_names: &[&str],
+    button_rects: &[RECT],
+    registered: &[&Registration],
+    live_rects: &HashMap<u64, RECT>,
+    learned_tips: &HashMap<u64, String>,
+) -> Vec<Option<usize>> {
+    let b_len = button_names.len();
+    let r_len = registered.len();
+    let mut assigned = vec![None; b_len];
+    let mut used_regs = vec![false; r_len];
+
+    // 1. 实时溢出槽位坐标匹配（无视动态变更的提示文案）
+    if !live_rects.is_empty() {
+        let mut rect_cands = vec![None; b_len];
+        for (bi, &rect) in button_rects.iter().enumerate() {
+            let mut hits = registered.iter().enumerate().filter(|(ri, entry)| {
+                !used_regs[*ri]
+                    && live_rects
+                        .get(&entry.id)
+                        .is_some_and(|lr| same_overflow_slot(*lr, rect))
+            });
+            if let Some((ri, _)) = hits.next().filter(|_| hits.next().is_none()) {
+                rect_cands[bi] = Some(ri);
+            }
+        }
+        commit_unique_candidates(&rect_cands, &mut assigned, &mut used_regs);
+    }
+
+    // 2. 主候选名称/系统 GUID 别名匹配
+    let mut name_cands = vec![None; b_len];
+    for (bi, &bname) in button_names.iter().enumerate() {
+        if assigned[bi].is_some() {
+            continue;
+        }
+        name_cands[bi] = unique_best(registered.iter().enumerate().filter_map(|(ri, entry)| {
+            if used_regs[ri] {
+                return None;
+            }
+            entry
+                .names
+                .iter()
+                .filter_map(|name| name_match(bname, name))
+                .max()
+                .map(|rank| (ri, rank))
+        }));
+    }
+    commit_unique_candidates(&name_cands, &mut assigned, &mut used_regs);
+
+    // 3. 历史已认领的动态提示文案匹配（如多次出现的“同步成功”）
+    if !learned_tips.is_empty() {
+        let mut tip_cands = vec![None; b_len];
+        for (bi, &bname) in button_names.iter().enumerate() {
+            if assigned[bi].is_some() {
+                continue;
+            }
+            tip_cands[bi] = unique_best(registered.iter().enumerate().filter_map(|(ri, entry)| {
+                if used_regs[ri] {
+                    return None;
+                }
+                learned_tips
+                    .get(&entry.id)
+                    .and_then(|tip| name_match(bname, tip))
+                    .map(|rank| (ri, rank))
+            }));
+        }
+        commit_unique_candidates(&tip_cands, &mut assigned, &mut used_regs);
+    }
+
+    // 4. 校验排序一致性：全体等长且无逆序时按序补齐；否则在单调锚点之间做等长区间对齐
+    if registered.iter().all(|entry| entry.order.is_some())
+        && verified_overflow_order(&assigned, r_len)
+    {
+        for bi in 0..b_len {
+            if assigned[bi].is_none() && !used_regs[bi] {
+                assigned[bi] = Some(bi);
+                used_regs[bi] = true;
+            }
+        }
+    } else {
+        let anchors: Vec<(usize, usize)> = assigned
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, ri)| ri.map(|r| (bi, r)))
+            .collect();
+        let strictly_monotonic = anchors.len() >= 2
+            && anchors.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1);
+        if strictly_monotonic {
+            for win in anchors.windows(2) {
+                let (b0, r0) = win[0];
+                let (b1, r1) = win[1];
+                let b_gap = b1 - b0 - 1;
+                let r_gap = r1 - r0 - 1;
+                if b_gap > 0
+                    && b_gap == r_gap
+                    && (1..=b_gap).all(|k| {
+                        assigned[b0 + k].is_none()
+                            && !used_regs[r0 + k]
+                            && registered[r0 + k].order.is_some()
+                    })
+                {
+                    for k in 1..=b_gap {
+                        assigned[b0 + k] = Some(r0 + k);
+                        used_regs[r0 + k] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 全局唯一残差消元：当所有可识别图标绑定后仅余 1 个按钮与 1 个未用注册项时，构成唯一双射
+    let rem_b: Vec<usize> = (0..b_len).filter(|&bi| assigned[bi].is_none()).collect();
+    let rem_r: Vec<usize> = (0..r_len).filter(|&ri| !used_regs[ri]).collect();
+    if rem_b.len() == 1 && rem_r.len() == 1 {
+        assigned[rem_b[0]] = Some(rem_r[0]);
+    }
+
+    assigned
+}
+
+fn bind_overflow(
+    buttons: &mut [NativeButton],
+    registered: &[&Registration],
+    live_rects: &HashMap<u64, RECT>,
+    learned_tips: &HashMap<u64, String>,
+) {
+    let names: Vec<&str> = buttons.iter().map(|b| b.item.name.as_str()).collect();
+    let rects: Vec<RECT> = buttons.iter().map(|b| b.button_rect).collect();
+    let assigned = match_overflow_indices(&names, &rects, registered, live_rects, learned_tips);
+    for (button, matched) in buttons.iter_mut().zip(assigned) {
+        if let Some(ri) = matched {
+            bind_button(button, registered[ri]);
         }
     }
 }
@@ -717,7 +932,13 @@ fn verified_overflow_order(assigned: &[Option<usize>], registered_count: usize) 
         && assigned.iter().enumerate().all(|(index, guess)| guess.is_none_or(|known| known == index))
 }
 
-fn associate_buttons(main: Option<&mut [NativeButton]>, overflow: Option<&mut [NativeButton]>, registered: &[Registration]) {
+fn associate_buttons(
+    main: Option<&mut [NativeButton]>,
+    overflow: Option<&mut [NativeButton]>,
+    registered: &[Registration],
+    live_rects: &HashMap<u64, RECT>,
+    learned_tips: &HashMap<u64, String>,
+) {
     if let Some(buttons) = main {
         let horizontal = buttons.first().is_none_or(|button| horizontal_tray(button.root));
         for button in buttons {
@@ -729,7 +950,7 @@ fn associate_buttons(main: Option<&mut [NativeButton]>, overflow: Option<&mut [N
     }
     if let Some(buttons) = overflow {
         let registered: Vec<_> = registered.iter().filter(|entry| entry.overflow).collect();
-        bind_overflow(buttons, &registered);
+        bind_overflow(buttons, &registered, live_rects, learned_tips);
     }
 }
 
@@ -1112,7 +1333,13 @@ fn invoke(
     }
     let (mut main, mut overflow) = buttons;
     if let Some(registered) = registered.as_deref() {
-        associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered);
+        let overflow_win = overflow_window(tray, true);
+        let live_rects = overflow.as_ref().map(|_| collect_overflow_live_rects(overflow_win, registered)).unwrap_or_default();
+        let tips = cache.learned_tips_snapshot();
+        associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered, &live_rects, &tips);
+        if let Some(buttons) = overflow.as_deref() {
+            cache.record_learned_tips(buttons);
+        }
     }
     let mut chevron = None;
     if find_target(item, main.iter().flatten().chain(overflow.iter().flatten())).is_none() && overflow.is_none() {
@@ -1132,12 +1359,18 @@ fn invoke(
                             name_match(button.item.hint(), name).is_some_and(|(exact, _)| exact)
                         })))))
             });
+            let opened_overflow = overflow_window(tray, true);
             if let Some(display) = reveal.as_mut() {
                 // 只隐藏 WinDock 为当前交互打开的面板，遮罩在窗口隐藏前持续覆盖。
-                display.opened_overflow = overflow_window(tray, true);
+                display.opened_overflow = opened_overflow;
             }
             if let Some(registered) = registered.as_deref() {
-                associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered);
+                let live_rects = collect_overflow_live_rects(opened_overflow, registered);
+                let tips = cache.learned_tips_snapshot();
+                associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered, &live_rects, &tips);
+                if let Some(buttons) = overflow.as_deref() {
+                    cache.record_learned_tips(buttons);
+                }
             }
         }
     }
@@ -1212,7 +1445,13 @@ fn invoke(
             thread::sleep(Duration::from_millis(180));
             let (mut main, mut overflow) = scan_buttons(uia, tray);
             if let Some(registered) = registered.as_deref() {
-                associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered);
+                let overflow_win = overflow_window(tray, true);
+                let live_rects = overflow.as_ref().map(|_| collect_overflow_live_rects(overflow_win, registered)).unwrap_or_default();
+                let tips = cache.learned_tips_snapshot();
+                associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered, &live_rects, &tips);
+                if let Some(buttons) = overflow.as_deref() {
+                    cache.record_learned_tips(buttons);
+                }
             }
             let after = collect_snapshot(main.as_deref(), overflow.as_deref(), cache, bump_generation(), covered, registered.as_deref());
             if after.main.is_some() || after.overflow.is_some() {
@@ -1241,6 +1480,10 @@ pub struct TrayIconCache {
     mouse_menus: Mutex<HashSet<String>>,
     registrations: Mutex<Option<(u32, u64, Arc<[Registration]>)>>,
     flashes: Mutex<HashMap<String, FlashPattern>>,
+    /// 注册表 `IconSnapshot` 原始字节哈希（id -> (hash, generation)），用于感知图标动态更新并避免重复 WIC 解码。
+    snapshot_hashes: Mutex<HashMap<u64, (u64, u64)>>,
+    /// 溢出区已成功认领的动态提示缓存（reg_id -> 最近绑定的 UIA 文本），协助后续扫描直接按提示对齐。
+    learned_tips: Mutex<HashMap<u64, String>>,
 }
 
 pub const TRAY_ICON_BUDGET: usize = 2 * 1024 * 1024;
@@ -1253,11 +1496,54 @@ impl Default for TrayIconCache {
             mouse_menus: Default::default(),
             registrations: Default::default(),
             flashes: Default::default(),
+            snapshot_hashes: Default::default(),
+            learned_tips: Default::default(),
         }
     }
 }
 
 impl TrayIconCache {
+    fn snapshot_unchanged(&self, id: u64, hash: u64) -> bool {
+        let has_px = self.get(&format!("tray:{id}")).is_some();
+        has_px
+            && self
+                .snapshot_hashes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&id)
+                .is_some_and(|&(stored_hash, _)| stored_hash == hash)
+    }
+
+    fn record_snapshot_hash(&self, id: u64, hash: u64, generation: u64) {
+        let mut map = self.snapshot_hashes.lock().unwrap_or_else(|error| error.into_inner());
+        if map.get(&id).is_none_or(|&(_, cur_gen)| cur_gen <= generation) {
+            map.insert(id, (hash, generation));
+        }
+    }
+
+    fn learned_tips_snapshot(&self) -> HashMap<u64, String> {
+        self.learned_tips.lock().unwrap_or_else(|error| error.into_inner()).clone()
+    }
+
+    fn record_learned_tips(&self, buttons: &[NativeButton]) {
+        let mut tips = self.learned_tips.lock().unwrap_or_else(|error| error.into_inner());
+        for button in buttons {
+            let Some(reg_id) = button.item.registration else { continue };
+            if let Some(tip) = button.item.native_tip.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                // 若多个注册项先后声明相同提示，先移除旧认领避免歧义
+                let dup_ids: Vec<u64> = tips
+                    .iter()
+                    .filter(|(&k, v)| k != reg_id && v.as_str() == tip)
+                    .map(|(&k, _)| k)
+                    .collect();
+                for old_id in dup_ids {
+                    tips.remove(&old_id);
+                }
+                tips.insert(reg_id, tip.to_string());
+            }
+        }
+    }
+
     fn menu_uses_mouse(&self, key: &str) -> bool {
         self.mouse_menus.lock().unwrap_or_else(|error| error.into_inner()).contains(key)
     }
@@ -1709,5 +1995,95 @@ mod tests {
             }
         }
         assert!(looks_like_real_icon(&IconPixels { w: 16, h: 16, px: Arc::new(circle) }));
+    }
+
+    #[test]
+    fn overflow_binding_handles_dynamic_tooltips_rects_gaps_and_learned_tips() {
+        use super::super::tray_registry::Registration;
+        let mk_reg = |id: u64, names: &[&str], order: Option<usize>| Registration {
+            id,
+            exe: format!(r"C:\app{id}.exe"),
+            names: names.iter().map(|s| (*s).to_string()).collect(),
+            initial_tip: names.first().map(|s| (*s).to_string()),
+            pids: vec![id as u32],
+            rect: RECT::default(),
+            overflow: true,
+            order,
+            pixels: None,
+            snapshot_hash: None,
+            identity: (0, 0, windows::core::GUID::zeroed()),
+        };
+
+        let r0 = mk_reg(10, &["PixPin"], Some(0));
+        let r1 = mk_reg(20, &["百度网盘", "BaiduNetdiskUnite"], Some(1));
+        let r2 = mk_reg(30, &["蓝牙设备", "Bluetooth Devices"], Some(2));
+        let regs = [&r0, &r1, &r2];
+
+        // 1. 即使 UIA 顺序与 UIOrderList 不一致，全球唯一残差消元仍能将“同步成功”准确绑定到百度网盘
+        let names = ["蓝牙设备", "同步成功", "PixPin"];
+        let rects = [
+            RECT { left: 0, top: 0, right: 24, bottom: 24 },
+            RECT { left: 24, top: 0, right: 48, bottom: 24 },
+            RECT { left: 48, top: 0, right: 72, bottom: 24 },
+        ];
+        let matched = match_overflow_indices(&names, &rects, &regs, &HashMap::new(), &HashMap::new());
+        assert_eq!(matched, vec![Some(2), Some(1), Some(0)]);
+
+        // 2. 多个同时改名的动态提示可通过实时槽位坐标或历史已学提示准确识别
+        let r3 = mk_reg(40, &["Steam"], Some(3));
+        let regs4 = [&r0, &r1, &r2, &r3];
+        let names4 = ["PixPin", "同步成功", "蓝牙设备", "正在下载 50%"];
+        let rects4 = [
+            RECT { left: 0, top: 0, right: 24, bottom: 24 },
+            RECT { left: 24, top: 0, right: 48, bottom: 24 },
+            RECT { left: 48, top: 0, right: 72, bottom: 24 },
+            RECT { left: 72, top: 0, right: 96, bottom: 24 },
+        ];
+        let mut live_rects = HashMap::new();
+        live_rects.insert(20, RECT { left: 25, top: 1, right: 49, bottom: 25 });
+        let matched_rect = match_overflow_indices(&names4, &rects4, &regs4, &live_rects, &HashMap::new());
+        assert_eq!(matched_rect, vec![Some(0), Some(1), Some(2), Some(3)]);
+
+        let mut learned = HashMap::new();
+        learned.insert(20, "同步成功".to_string());
+        let matched_learned = match_overflow_indices(&names4, &rects4, &regs4, &HashMap::new(), &learned);
+        assert_eq!(matched_learned, vec![Some(0), Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn snapshot_apply_drops_superseded_unbound_overflow_phantom() {
+        let mut items = vec![TrayItem {
+            key: tray_key("同步成功", 0),
+            name: "同步成功".into(),
+            native_tip: Some("同步成功".into()),
+            uia_key: Some(tray_key("同步成功", 0)),
+            registration: None,
+            legacy_keys: Vec::new(),
+            overflow: true,
+            app_exe: None,
+            app_hwnds: Vec::new(),
+        }];
+        let mut gen = 1;
+        let bound = TrayItem {
+            key: "tray:2488322188126398822".into(),
+            name: "百度网盘".into(),
+            native_tip: Some("同步成功".into()),
+            uia_key: Some("tray:2488322188126398822".into()),
+            registration: Some(2488322188126398822),
+            legacy_keys: vec![tray_key("同步成功", 0)],
+            overflow: true,
+            app_exe: Some(r"C:\BaiduNetdiskUnite.exe".into()),
+            app_hwnds: Vec::new(),
+        };
+        let snap = TraySnapshot {
+            main: Some(Vec::new()),
+            overflow: None,
+            registered: Some(vec![bound.clone()]),
+            generation: 2,
+            icons_changed: false,
+        };
+        assert!(snap.apply(&mut items, &mut gen));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, bound.key);
     }
 }

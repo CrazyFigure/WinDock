@@ -103,6 +103,9 @@ const M_APP_UNPIN: usize = 105;
 const M_APP_QUIT: usize = 106;
 const M_TRASH_OPEN: usize = 111;
 const M_TRASH_EMPTY: usize = 112;
+const M_FUNC_OPEN: usize = 113;
+const M_FUNC_LOCATION: usize = 114;
+const M_FUNC_UNPIN: usize = 115;
 const M_WINDOW_BASE: usize = 200;
 const M_WINDOW_LAST: usize = M_WINDOW_BASE + 63;
 const M_FG_MIN: usize = 300;
@@ -269,8 +272,71 @@ pub enum MenuCtx {
     #[default]
     None,
     DockEntry(usize),
+    DockFunc(usize),
     Foreground(isize),
     ShelfKey(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropPathKind {
+    App,
+    Folder,
+    PlainFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockDropAction {
+    Reject,
+    MoveToTrash,
+    OpenWithApp(usize),
+    PinToRight,
+    PinAppsOrFolders,
+}
+
+/// 区分外部拖入路径属于应用、文件夹还是普通文件，避免普通文档误触发 Dock 固定。
+fn classify_drop_path(path: &str) -> DropPathKind {
+    if std::path::Path::new(path).is_dir() {
+        return DropPathKind::Folder;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".lnk") || lower.ends_with(".bat") || lower.ends_with(".cmd") {
+        DropPathKind::App
+    } else {
+        DropPathKind::PlainFile
+    }
+}
+
+/// 根据拖放区位置、命中槽位类型与拖入条目类别决定 Dock 外部拖放行为。
+fn plan_dock_drop(
+    in_zone: bool,
+    in_right_zone: bool,
+    hit_is_trash: bool,
+    hit_app_idx: Option<usize>,
+    hit_is_blocked_slot: bool,
+    kinds: &[DropPathKind],
+) -> DockDropAction {
+    if !in_zone || kinds.is_empty() {
+        return DockDropAction::Reject;
+    }
+    if hit_is_trash {
+        return DockDropAction::MoveToTrash;
+    }
+    if kinds.iter().all(|k| *k == DropPathKind::PlainFile) {
+        if let Some(app_idx) = hit_app_idx {
+            if !hit_is_blocked_slot {
+                return DockDropAction::OpenWithApp(app_idx);
+            }
+            return DockDropAction::Reject;
+        }
+        if in_right_zone && !hit_is_blocked_slot {
+            return DockDropAction::PinToRight;
+        }
+        return DockDropAction::Reject;
+    }
+    if hit_is_blocked_slot {
+        return DockDropAction::Reject;
+    }
+    DockDropAction::PinAppsOrFolders
 }
 
 /// entries 结构是否变化（决定是否 relayout）。
@@ -3062,6 +3128,7 @@ impl App {
                 }
                 self.ensure_frame();
             }
+            M_FUNC_OPEN..=M_FUNC_UNPIN => self.dock_func_menu_action(id, ctx),
             M_APP_OPEN..=M_APP_QUIT => self.dock_menu_action(id, ctx),
             M_WINDOW_BASE..=M_WINDOW_LAST => {
                 if let MenuCtx::DockEntry(i) = ctx {
@@ -3379,18 +3446,54 @@ impl App {
                 let n = self.docks[i].entries.apps.len();
                 if h < n {
                     self.dock_app_menu(h);
-                } else if matches!(self.docks[i].func_kind(h), Some(FuncKind::Trash)) {
-                    self.popup(
-                        vec![
-                            MenuItem::normal(M_TRASH_OPEN, "打开回收站"),
-                            MenuItem::danger(M_TRASH_EMPTY, "清空回收站"),
-                        ],
-                        MenuCtx::None,
-                    );
                 } else {
-                    self.run_func(h - n);
+                    match self.docks[i].func_kind(h) {
+                        Some(FuncKind::Trash) => self.popup(
+                            vec![
+                                MenuItem::normal(M_TRASH_OPEN, "打开回收站"),
+                                MenuItem::danger(M_TRASH_EMPTY, "清空回收站"),
+                            ],
+                            MenuCtx::None,
+                        ),
+                        Some(FuncKind::Folder(_)) => self.dock_func_menu(h - n),
+                        _ => self.run_func(h - n),
+                    }
                 }
             }
+        }
+    }
+
+    fn dock_func_menu(&mut self, func_idx: usize) {
+        let Some(FuncKind::Folder(pinned_idx)) =
+            self.docks.first().and_then(|d| d.entries.right.get(func_idx)).map(|f| f.kind.clone())
+        else {
+            return;
+        };
+        if self.pinned_item(pinned_idx).is_none() {
+            return;
+        }
+        self.popup(
+            vec![
+                MenuItem::normal(M_FUNC_OPEN, "打开"),
+                MenuItem::normal(M_FUNC_LOCATION, "打开所在位置"),
+                MenuItem::sep(),
+                MenuItem::danger(M_FUNC_UNPIN, "从 Dock 中移除"),
+            ],
+            MenuCtx::DockFunc(pinned_idx),
+        );
+    }
+
+    fn dock_func_menu_action(&mut self, id: usize, ctx: MenuCtx) {
+        let MenuCtx::DockFunc(pinned_idx) = ctx else { return };
+        let Some(it) = self.pinned_item(pinned_idx) else { return };
+        match id {
+            M_FUNC_OPEN => items::open_folder(&it.target),
+            M_FUNC_LOCATION => items::open_file_location(&it),
+            M_FUNC_UNPIN => {
+                items::remove_pinned(&mut self.dock_items, &it.id);
+                self.after_items_change();
+            }
+            _ => {}
         }
     }
 
@@ -3445,11 +3548,89 @@ impl App {
         self.ensure_frame();
     }
 
-    pub fn dock_external_drag(&mut self, hwnd: HWND, _x: i32, _y: i32, _files: Option<Vec<String>>) {
-        if self.dock_index(hwnd).is_some() {
-            self.mouse_in_dock = true;
+    fn dock_drop_action_at(&self, dock_idx: usize, sx: i32, sy: i32, files: &[String]) -> DockDropAction {
+        let dock = &self.docks[dock_idx];
+        let in_zone = dock.in_drop_zone(sx, sy);
+        if !in_zone || files.is_empty() {
+            return DockDropAction::Reject;
+        }
+        let x = (sx - dock.win_rect.left) as f32;
+        let y = (sy - dock.win_rect.top) as f32;
+        let hit = dock.hit(x, y);
+        let n = dock.entries.apps.len();
+        let hit_app_idx = hit.filter(|&h| h < n);
+        let hit_kind = hit.and_then(|h| dock.func_kind(h));
+        let hit_is_trash = matches!(hit_kind, Some(FuncKind::Trash));
+        let hit_is_blocked_slot = hit_app_idx.is_some_and(|h| dock.entries.apps[h].id == "special:launchpad")
+            || matches!(hit_kind, Some(FuncKind::Settings) | Some(FuncKind::Launchpad));
+        let kinds: Vec<DropPathKind> = files.iter().map(|f| classify_drop_path(f)).collect();
+        plan_dock_drop(
+            in_zone,
+            dock.in_right_drop_zone(sx, sy),
+            hit_is_trash,
+            hit_app_idx,
+            hit_is_blocked_slot,
+            &kinds,
+        )
+    }
+
+    fn open_files_with_entry(&self, entry_idx: usize, files: &[String]) {
+        let Some(e) = self.docks.first().and_then(|d| d.entries.apps.get(entry_idx)).cloned() else {
+            return;
+        };
+        if e.id == "special:launchpad" || files.is_empty() {
+            return;
+        }
+        let item = e.pinned.and_then(|p| self.pinned_item(p));
+        let exe = if let Some(it) = &item {
+            if it.kind == "uwp" {
+                return;
+            }
+            items::resolve_item_exe(it)
+        } else if let Some(key) = &e.running_exe {
+            crate::monitor::running_apps()
+                .into_iter()
+                .find(|a| a.key == *key)
+                .map(|a| a.exe)
+                .unwrap_or_else(|| crate::win32::real_path_case(key))
+        } else {
+            return;
+        };
+        if exe.is_empty() {
+            return;
+        }
+        let params = files
+            .iter()
+            .map(|f| format!("\"{}\"", crate::win32::real_path_case(f)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = crate::win32::open_shell_path("open", &exe, Some(&params));
+    }
+
+    pub fn dock_external_drag(
+        &mut self,
+        hwnd: HWND,
+        sx: i32,
+        sy: i32,
+        files: &[String],
+    ) -> windows::Win32::System::Ole::DROPEFFECT {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+        let Some(i) = self.dock_index(hwnd) else {
+            return DROPEFFECT_NONE;
+        };
+        let action = self.dock_drop_action_at(i, sx, sy, files);
+        // 仅在光标进入可见胶囊拖放区后才置位悬停与阻止自动隐藏，避免上方透明留白误吸拖放。
+        let in_zone = self.docks[i].in_drop_zone(sx, sy);
+        self.mouse_in_dock = in_zone;
+        if in_zone {
             self.hide_at = None;
-            self.ensure_frame();
+        }
+        self.ensure_frame();
+        match action {
+            DockDropAction::Reject => DROPEFFECT_NONE,
+            DockDropAction::MoveToTrash => DROPEFFECT_MOVE,
+            DockDropAction::OpenWithApp(_) => DROPEFFECT_COPY,
+            DockDropAction::PinToRight | DockDropAction::PinAppsOrFolders => DROPEFFECT_LINK | DROPEFFECT_COPY,
         }
     }
 
@@ -3463,31 +3644,59 @@ impl App {
         }
     }
 
-    pub fn dock_external_drop(&mut self, hwnd: HWND, sx: i32, sy: i32, files: Vec<String>) {
+    pub fn dock_external_drop(
+        &mut self,
+        hwnd: HWND,
+        sx: i32,
+        sy: i32,
+        files: Vec<String>,
+    ) -> windows::Win32::System::Ole::DROPEFFECT {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
         self.mouse_in_dock = false;
-        let Some(i) = self.dock_index(hwnd) else { return };
-        let over_trash = {
-            let dock = &self.docks[i];
-            let x = (sx - dock.win_rect.left) as f32;
-            let y = (sy - dock.win_rect.top) as f32;
-            dock.hit(x, y).map(|h| matches!(dock.func_kind(h), Some(FuncKind::Trash))).unwrap_or(false)
+        let Some(i) = self.dock_index(hwnd) else {
+            return DROPEFFECT_NONE;
         };
-        if files.is_empty() {
-            return;
-        }
-        if over_trash {
-            if items::move_to_recycle_bin(&files) {
-                self.trash_full = true;
-            }
-        } else {
-            for f in &files {
-                if let Some(it) = items::item_from_path(f) {
-                    items::add_pinned(&mut self.dock_items, it);
+        let action = self.dock_drop_action_at(i, sx, sy, &files);
+        let effect = match action {
+            DockDropAction::Reject => DROPEFFECT_NONE,
+            DockDropAction::MoveToTrash => {
+                if items::move_to_recycle_bin(&files) {
+                    self.trash_full = true;
                 }
+                DROPEFFECT_MOVE
             }
-            self.after_items_change();
-        }
+            DockDropAction::OpenWithApp(app_idx) => {
+                self.open_files_with_entry(app_idx, &files);
+                DROPEFFECT_COPY
+            }
+            DockDropAction::PinToRight | DockDropAction::PinAppsOrFolders => {
+                let allow_plain = matches!(action, DockDropAction::PinToRight);
+                let mut changed = false;
+                for f in &files {
+                    if !allow_plain && classify_drop_path(f) == DropPathKind::PlainFile {
+                        continue;
+                    }
+                    if let Some(it) = items::item_from_path(f) {
+                        let norm = it.target.to_lowercase();
+                        let duplicate = self
+                            .dock_items
+                            .items
+                            .iter()
+                            .any(|existing| existing.kind == it.kind && existing.target.to_lowercase() == norm);
+                        if !duplicate {
+                            items::add_pinned(&mut self.dock_items, it);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.after_items_change();
+                }
+                if changed { DROPEFFECT_COPY } else { DROPEFFECT_NONE }
+            }
+        };
         self.ensure_frame();
+        effect
     }
 
     fn activate_entry(&mut self, i: usize) {
@@ -4947,13 +5156,19 @@ impl App {
 
     pub fn popover_mouse_move(&mut self, hwnd: HWND, x: i32, y: i32) {
         let Some(bi) = self.popover_owner(hwnd) else { return };
+        let mut sb_dragging = false;
         if let Some(p) = self.topbars[bi].popover.as_mut() {
             if !p.is_open() {
                 return;
             }
             p.on_mouse_move(x, y);
+            sb_dragging = p.sb_drag.is_some();
         }
-        self.update_tray_tip(hwnd, x, y);
+        if sb_dragging {
+            self.tray_tip.clear(self.hwnd);
+        } else {
+            self.update_tray_tip(hwnd, x, y);
+        }
     }
 
     pub fn popover_mouse_leave(&mut self, hwnd: HWND) {
@@ -4989,6 +5204,7 @@ impl App {
             let next = (p.scroll as i32 + step).clamp(0, p.scroll_max() as i32) as usize;
             if next != p.scroll {
                 p.press = None;
+                p.sb_drag = None;
                 p.scroll = next;
                 p.render();
             }
@@ -4999,12 +5215,17 @@ impl App {
         self.tray_tip.clear(self.hwnd);
         self.tray_gate.clear_suppressed();
         let Some(bi) = self.popover_owner(hwnd) else { return };
+        let mut capture_sb = false;
         if let Some(p) = self.topbars[bi].popover.as_mut() {
             if !p.is_open() {
                 return;
             }
-            p.press = p.index_at(x, y);
-            p.render();
+            capture_sb = p.on_lbutton_down(x, y);
+        }
+        if capture_sb {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+            }
         }
     }
 
@@ -5014,17 +5235,32 @@ impl App {
 
     pub fn popover_lbutton_up(&mut self, hwnd: HWND, x: i32, y: i32) {
         let Some(bi) = self.popover_owner(hwnd) else { return };
-        let Some(p) = self.topbars[bi].popover.as_mut() else { return };
-        if !p.is_open() {
-            return;
+        let (toggle_key, had_sb_drag) = {
+            let Some(p) = self.topbars[bi].popover.as_mut() else { return };
+            if !p.is_open() {
+                return;
+            }
+            let was_drag = p.sb_drag.is_some();
+            (p.on_lbutton_up(x, y), was_drag)
+        };
+        if had_sb_drag {
+            unsafe {
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+            }
         }
-        let Some(index) = p.press.take() else { return };
-        // 只在原图标格内完成点击时切换固定状态。
-        if p.index_at(x, y) == Some(index) {
-            let key = p.items[index].key.clone();
+        if let Some(key) = toggle_key {
             self.toggle_tray_pin(&key);
-        } else {
-            p.render();
+        }
+    }
+
+    pub fn popover_capture_lost(&mut self, hwnd: HWND) {
+        let Some(bi) = self.popover_owner(hwnd) else { return };
+        if let Some(p) = self.topbars[bi].popover.as_mut() {
+            if p.is_open() {
+                p.on_capture_lost();
+            }
         }
     }
 
@@ -5551,5 +5787,31 @@ mod tests {
         };
         assert!(cursor_in_bottom_taskbar_zone(POINT { x: -500, y: 984 }, left_monitor));
         assert!(!cursor_in_bottom_taskbar_zone(POINT { x: -500, y: 983 }, left_monitor));
+    }
+
+    #[test]
+    fn dock_drop_planning_prevents_accidental_file_pins() {
+        let plain = [DropPathKind::PlainFile];
+        let app_pkg = [DropPathKind::App];
+        let folder = [DropPathKind::Folder];
+
+        // 胶囊外（如上方透明留白）或受阻图标上拒绝拖放
+        assert_eq!(plan_dock_drop(false, false, false, None, false, &plain), DockDropAction::Reject);
+        assert_eq!(plan_dock_drop(true, false, false, Some(0), true, &plain), DockDropAction::Reject);
+        assert_eq!(plan_dock_drop(true, true, false, None, true, &app_pkg), DockDropAction::Reject);
+
+        // 普通文档落在左侧应用图标上应触发由该应用打开，落在左侧空白/间隙则拒绝固定
+        assert_eq!(plan_dock_drop(true, false, false, Some(2), false, &plain), DockDropAction::OpenWithApp(2));
+        assert_eq!(plan_dock_drop(true, false, false, None, false, &plain), DockDropAction::Reject);
+
+        // 普通文档仅在分隔线右侧有效功能区才允许固定，拖到回收站则移入回收站
+        assert_eq!(plan_dock_drop(true, true, false, None, false, &plain), DockDropAction::PinToRight);
+        assert_eq!(plan_dock_drop(true, true, true, None, false, &plain), DockDropAction::MoveToTrash);
+
+        // 可执行程序/快捷方式与文件夹仍可在胶囊上固定
+        assert_eq!(plan_dock_drop(true, false, false, None, false, &app_pkg), DockDropAction::PinAppsOrFolders);
+        assert_eq!(plan_dock_drop(true, false, false, None, false, &folder), DockDropAction::PinAppsOrFolders);
+        assert_eq!(classify_drop_path("C:\\Demo\\RecipeRopSetpointDO.java"), DropPathKind::PlainFile);
+        assert_eq!(classify_drop_path("C:\\Demo\\idea64.exe"), DropPathKind::App);
     }
 }

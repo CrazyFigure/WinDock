@@ -39,7 +39,8 @@ pub(super) struct Registration {
     pub overflow: bool,
     pub order: Option<usize>,
     pub pixels: Option<IconPixels>,
-    identity: (isize, u32, GUID),
+    pub snapshot_hash: Option<u64>,
+    pub identity: (isize, u32, GUID),
 }
 
 impl Registration {
@@ -61,6 +62,12 @@ impl Registration {
             .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
     }
 
+    /// 实时查询当前图标在 Shell 中的最新屏幕矩形（用于溢出面板展开后按几何坐标精确对齐）。
+    pub fn live_rect(&self) -> Option<RECT> {
+        let (hwnd, uid, guid) = self.identity;
+        active_rect(HWND(hwnd as *mut _), uid, guid)
+    }
+
     /// 点击时直接核对目标的 Shell 坐标与显隐设置，防止使用已经调整过的旧槽位。
     pub fn current_placement(&self) -> Option<(RECT, bool)> {
         let (hwnd, uid, guid) = self.identity;
@@ -70,6 +77,66 @@ impl Registration {
         let overflow = dword(key.0, PCWSTR(child.as_ptr()), w!("IsPromoted")) != Some(1);
         Some((rect, overflow))
     }
+}
+
+/// 映射 Windows 11 系统托盘常见内置 GUID 的本地化/英文显示名称，弥补注册表 InitialTooltip 为空的场景。
+fn known_guid_names(guid: &GUID) -> &'static [&'static str] {
+    match guid.to_u128() {
+        0x6DA68F06_00F1_4E6E_8158_7F1FFD4F9DB9 => &["蓝牙设备", "Bluetooth Devices", "Bluetooth"],
+        0x7820AE78_23E3_4229_82C1_E41CB67D5B9C => &[
+            "安全删除硬件并弹出媒体",
+            "安全删除硬件",
+            "Safely Remove Hardware and Eject Media",
+        ],
+        0x16D5471A_2359_44B0_9585_E95E189DBB3F => &["打印机", "Printers", "正在打印"],
+        0xBA82E2DC_F405_47AD_B032_CF0FAA0E3933 => &["Windows 安全中心", "Windows Security"],
+        0x7820AE81_23E3_4229_82C1_E41CB67D5B9C => &["Windows 更新", "Windows Update"],
+        0x7820AE74_23E3_4229_82C1_E41CB67D5B9C => &["电源", "Power"],
+        0x7820AE73_23E3_4229_82C1_E41CB67D5B9C => &["网络", "Network"],
+        0x7820AE75_23E3_4229_82C1_E41CB67D5B9C => &["音量", "Volume"],
+        0x7820AE76_23E3_4229_82C1_E41CB67D5B9C => &["通知", "Notifications"],
+        _ => &[],
+    }
+}
+
+/// 为内置子模块托盘进程（如百度网盘同步辅助进程）补充主程序友好展示名与匹配别名。
+fn companion_tray_aliases(file_lower: &str) -> &'static [&'static str] {
+    match file_lower {
+        "baidunetdiskunite.exe" => &["百度网盘", "BaiduNetdisk"],
+        _ => &[],
+    }
+}
+
+/// 为注册项组装稳定展示名称与 UIA 匹配候选名列表。
+fn build_registration_names(
+    initial_tip: Option<&str>,
+    guid: Option<&GUID>,
+    exe: &str,
+    file_lower: &str,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_unique = |candidate: String| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !names.iter().any(|existing: &String| existing == trimmed) {
+            names.push(trimmed.to_string());
+        }
+    };
+    if let Some(tip) = initial_tip {
+        push_unique(tip.to_string());
+    }
+    if let Some(guid) = guid {
+        for &alias in known_guid_names(guid) {
+            push_unique(alias.to_string());
+        }
+    }
+    if file_lower != "explorer.exe" {
+        for &alias in companion_tray_aliases(file_lower) {
+            push_unique(alias.to_string());
+        }
+        push_unique(crate::monitor::exe_display_name(exe));
+        push_unique(file_lower.trim_end_matches(".exe").to_string());
+    }
+    names
 }
 
 struct RegistryKey(HKEY);
@@ -303,7 +370,7 @@ fn decode_snapshot(factory: &IWICImagingFactory, data: &[u8]) -> Option<IconPixe
 /// 从 Explorer 的设置读取候选项，再由 Shell 查询实际注册状态，避免把历史图标当成活动项。
 pub(super) fn active_registrations(
     tray: HWND,
-    has_pixels: impl Fn(u64) -> bool,
+    snapshot_unchanged: impl Fn(u64, u64) -> bool,
     canceled: impl Fn() -> bool,
 ) -> Option<Vec<Registration>> {
     if unsafe { IsHungAppWindow(tray).as_bool() } {
@@ -361,11 +428,11 @@ pub(super) fn active_registrations(
             continue;
         }
         let windows = by_exe.get(&exe_key).map(Vec::as_slice).unwrap_or_default();
-        let (rect, pids, identity) = if let Some(guid) = string(key.0, child, w!("IconGuid"))
+        let parsed_guid = string(key.0, child, w!("IconGuid"))
             .as_deref()
             .and_then(parse_guid)
-            .filter(|guid| *guid != GUID::zeroed())
-        {
+            .filter(|guid| *guid != GUID::zeroed());
+        let (rect, pids, identity) = if let Some(guid) = parsed_guid {
             let Some(rect) = active_rect(HWND::default(), 0, guid) else {
                 continue;
             };
@@ -391,22 +458,25 @@ pub(super) fn active_registrations(
             owners.dedup();
             (rect, owners, (hwnd.0 as isize, uid, GUID::zeroed()))
         };
-        let mut names = Vec::new();
         let initial_tip = string(key.0, child, w!("InitialTooltip")).filter(|tip| !tip.trim().is_empty());
-        if let Some(tip) = &initial_tip {
-            names.push(tip.clone());
-        }
-        if file != "explorer.exe" {
-            names.push(crate::monitor::exe_display_name(&exe));
-            names.push(file.trim_end_matches(".exe").to_string());
-        }
-        let pixels = if has_pixels(id) {
-            None
-        } else {
-            factory.as_ref().and_then(|factory| {
-                let data = binary(key.0, child, w!("IconSnapshot"), MAX_ICON_BYTES)?;
-                decode_snapshot(factory, &data)
-            })
+        let names = build_registration_names(
+            initial_tip.as_deref(),
+            parsed_guid.as_ref(),
+            &exe,
+            file,
+        );
+        // 仅当注册表 IconSnapshot 原始字节哈希发生变化时重新解码，兼顾低开销与图标动态刷新
+        let (pixels, snapshot_hash) = match binary(key.0, child, w!("IconSnapshot"), MAX_ICON_BYTES) {
+            Some(data) => {
+                let hash = crate::win32::fnv1a64(&data);
+                if snapshot_unchanged(id, hash) {
+                    (None, Some(hash))
+                } else {
+                    let decoded = factory.as_ref().and_then(|factory| decode_snapshot(factory, &data));
+                    (decoded, Some(hash))
+                }
+            }
+            None => (None, None),
         };
         let overflow = dword(key.0, child, w!("IsPromoted")) != Some(1);
         registered.push(Registration {
@@ -419,6 +489,7 @@ pub(super) fn active_registrations(
             overflow,
             order: order.get(&id).copied(),
             pixels,
+            snapshot_hash,
             identity,
         });
     }
@@ -436,5 +507,26 @@ mod tests {
         let exe = executable_path(raw.into());
         assert!(std::path::Path::new(&exe).is_absolute());
         assert!(exe.ends_with(r"WindowsApps\Example\Tray.exe"));
+    }
+
+    #[test]
+    fn maps_known_system_guids_and_companion_exes_to_friendly_names() {
+        let bt_guid = parse_guid("{6DA68F06-00F1-4E6E-8158-7F1FFD4F9DB9}").unwrap();
+        let bt_names = build_registration_names(None, Some(&bt_guid), r"C:\Windows\explorer.exe", "explorer.exe");
+        assert_eq!(bt_names.first().map(String::as_str), Some("蓝牙设备"));
+        assert!(bt_names.iter().any(|n| n == "Bluetooth Devices"));
+
+        let usb_guid = parse_guid("{7820AE78-23E3-4229-82C1-E41CB67D5B9C}").unwrap();
+        let usb_names = build_registration_names(None, Some(&usb_guid), r"C:\Windows\explorer.exe", "explorer.exe");
+        assert_eq!(usb_names.first().map(String::as_str), Some("安全删除硬件并弹出媒体"));
+
+        let baidu_names = build_registration_names(
+            None,
+            None,
+            r"C:\Users\demo\AppData\Roaming\baidu\BaiduNetdisk\module\BrowserEngine\BaiduNetdiskUnite.exe",
+            "baidunetdiskunite.exe",
+        );
+        assert_eq!(baidu_names.first().map(String::as_str), Some("百度网盘"));
+        assert!(baidu_names.iter().any(|n| n == "BaiduNetdisk"));
     }
 }
