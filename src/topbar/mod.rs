@@ -1,6 +1,7 @@
 //! 顶部菜单栏窗口：多屏 AppBar、命中区域布局、原生菜单调度与焦点归还。
 
 pub mod color_sync;
+pub mod ime;
 pub mod panel;
 pub mod render;
 pub mod status;

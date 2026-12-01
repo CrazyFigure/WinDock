@@ -11,7 +11,6 @@ use windows::Win32::Devices::Display::{
     GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
 };
 use windows::Win32::Foundation::{COLORREF, FreeLibrary, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WPARAM};
-use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SLOCALIZEDDISPLAYNAME};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetMonitorInfoW, AC_SRC_OVER, BLENDFUNCTION, HFONT, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
@@ -44,16 +43,15 @@ use windows::Win32::System::Wmi::{
     WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetConversionStatus, ImmGetDefaultIMEWnd, ImmReleaseContext, IME_CMODE_NATIVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, GetKeyboardLayoutList, ReleaseCapture, SendInput, SetCapture,
-    TrackMouseEvent, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_ESCAPE, VK_LWIN, VK_N,
+    ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LWIN, VK_N,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Appearance;
+use crate::topbar::ime::{self, ImeLayoutItem};
 use crate::ui::*;
 use crate::win32::{dp, get_x_lparam, get_y_lparam, wide, wide_static};
 
@@ -76,14 +74,6 @@ pub enum PanelKind {
     Battery,
     Control,
     Clock,
-}
-
-#[derive(Clone, Debug)]
-pub struct ImeLayoutItem {
-    pub hkl: isize,
-    pub name: String,
-    pub is_chinese: bool,
-    pub active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -528,10 +518,11 @@ impl StatusPanel {
     fn refresh_data(&mut self, main_hwnd: HWND) {
         match self.kind {
             PanelKind::Ime => {
-                let (layouts, native, is_cn) = query_ime_layouts(self.prev_fg);
-                self.ime_layouts = layouts;
-                self.ime_native = native;
-                self.ime_cur_chinese = is_cn;
+                // 打开面板时主动触发一次即时 UIA 采集，避免外部刚按 Ctrl+Shift 后短时状态滞后
+                let st = ime::query_ime_state_fresh(self.prev_fg);
+                self.ime_layouts = st.items;
+                self.ime_native = st.native;
+                self.ime_cur_chinese = st.cur_chinese;
             }
             PanelKind::Network => {
                 self.net_data.loading = true;
@@ -585,13 +576,28 @@ impl StatusPanel {
         }
     }
 
+    /// 当输入法面板处于打开态时，按需同步外部切换后的模式与当前输入法选中状态。
+    pub fn sync_ime_if_open(&mut self) {
+        if !self.is_open() || self.kind != PanelKind::Ime {
+            return;
+        }
+        let st = ime::query_ime_state(self.prev_fg);
+        if st.items != self.ime_layouts || st.native != self.ime_native || st.cur_chinese != self.ime_cur_chinese {
+            self.ime_layouts = st.items;
+            self.ime_native = st.native;
+            self.ime_cur_chinese = st.cur_chinese;
+            self.resize_and_position();
+            self.render();
+        }
+    }
+
     fn resize_and_position(&mut self) {
         let d = self.dpi;
         let (w, card_h) = match self.kind {
             PanelKind::Ime => {
                 let rows = self.ime_layouts.len().clamp(1, 7) as i32;
                 let extra = if self.ime_cur_chinese { dp(40, d) } else { 0 };
-                (dp(260, d), dp(86, d) + extra + rows * dp(34, d))
+                (dp(268, d), dp(86, d) + extra + rows * dp(34, d))
             }
             PanelKind::Network => {
                 let rows = self.net_data.nets.len().min(6) as i32;
@@ -761,14 +767,19 @@ impl StatusPanel {
     fn activate(&mut self, main_hwnd: HWND, hit: PanelHit) -> PanelAction {
         match hit {
             PanelHit::ImeMode(native) => {
-                set_ime_native(self.prev_fg, native);
+                let _ = ime::set_ime_native(self.prev_fg, native);
                 self.ime_native = native;
                 self.render();
                 PanelAction::ImeChanged { close: false }
             }
             PanelHit::ImeLayout(i) => {
-                if let Some(it) = self.ime_layouts.get(i) {
-                    switch_keyboard_layout(self.prev_fg, it.hkl);
+                if let Some(it) = self.ime_layouts.get(i).cloned() {
+                    ime::activate_ime_profile(self.prev_fg, &it);
+                    for item in &mut self.ime_layouts {
+                        item.active = item == &it;
+                    }
+                    self.ime_cur_chinese = it.is_chinese;
+                    self.render();
                 }
                 PanelAction::ImeChanged { close: true }
             }
@@ -952,6 +963,7 @@ impl StatusPanel {
         let bg = if dark { rgb(0x222328, 0.96) } else { rgb(0xF7F8FB, 0.97) };
         let card_bg = if dark { rgb(0x2D2F36, 0.95) } else { rgb(0xFFFFFF, 0.96) };
         let hov_bg = if dark { rgb(0x3B3E48, 0.95) } else { rgb(0xEAEFF7, 0.98) };
+        let press_bg = if dark { rgb(0x474B58, 0.96) } else { rgb(0xDCE4F2, 0.98) };
         let bd = if dark { (1.0, 1.0, 1.0, 0.16) } else { (0.0, 0.0, 0.0, 0.12) };
         let sep = if dark { (1.0, 1.0, 1.0, 0.10) } else { (0.0, 0.0, 0.0, 0.08) };
         let fg = if dark { rgb(0xF5F5F7, 1.0) } else { rgb(0x1D1D1F, 1.0) };
@@ -986,7 +998,14 @@ impl StatusPanel {
                         let active = self.ime_native == *is_nat;
                         let hit = PanelHit::ImeMode(*is_nat);
                         if active {
-                            sf.fill_rrect(&r, 6.0 * s, acc);
+                            let bg_col = if self.pressed == hit && self.hover == hit {
+                                (self.accent.0 * 0.88, self.accent.1 * 0.88, self.accent.2 * 0.88, 1.0)
+                            } else {
+                                acc
+                            };
+                            sf.fill_rrect(&r, 6.0 * s, bg_col);
+                        } else if self.pressed == hit && self.hover == hit {
+                            sf.fill_rrect(&r, 6.0 * s, press_bg);
                         } else if self.hover == hit {
                             sf.fill_rrect(&r, 6.0 * s, hov_bg);
                         }
@@ -996,28 +1015,37 @@ impl StatusPanel {
                     }
                     y += dp(40, d);
                 }
-                for (i, it) in self.ime_layouts.iter().take(7).enumerate() {
+                if self.ime_layouts.is_empty() {
                     let r = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(32, d) };
-                    let hit = PanelHit::ImeLayout(i);
-                    if self.hover == hit {
-                        sf.fill_rrect(&r, 7.0 * s, hov_bg);
-                    } else if it.active {
-                        sf.fill_rrect(&r, 7.0 * s, acc_soft);
+                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, "未检测到可用输入法", self.font_sub, &r, fg_dim, TextAlign::Center, false, s);
+                } else {
+                    for (i, it) in self.ime_layouts.iter().take(7).enumerate() {
+                        let r = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(32, d) };
+                        let hit = PanelHit::ImeLayout(i);
+                        if self.pressed == hit && self.hover == hit {
+                            sf.fill_rrect(&r, 7.0 * s, press_bg);
+                        } else if self.hover == hit {
+                            sf.fill_rrect(&r, 7.0 * s, hov_bg);
+                        } else if it.active {
+                            sf.fill_rrect(&r, 7.0 * s, acc_soft);
+                        }
+                        if it.active {
+                            let cx = r.left as f32 + 14.0 * s;
+                            let cy = (r.top + r.bottom) as f32 * 0.5;
+                            sf.thick_line(cx - 3.0 * s, cy, cx - 0.5 * s, cy + 2.5 * s, 1.6 * s, acc);
+                            sf.thick_line(cx - 0.5 * s, cy + 2.5 * s, cx + 4.0 * s, cy - 2.5 * s, 1.6 * s, acc);
+                        }
+                        let tr = RECT { left: r.left + dp(26, d), top: r.top, right: r.right - dp(8, d), bottom: r.bottom };
+                        draw_transparent_text_aligned(&mut sf, &mut self.scratch, &it.name, self.font, &tr, if it.active { acc } else { fg }, TextAlign::Left, false, s);
+                        self.zones.push((r, hit));
+                        y += dp(34, d);
                     }
-                    if it.active {
-                        let cx = r.left as f32 + 14.0 * s;
-                        let cy = (r.top + r.bottom) as f32 * 0.5;
-                        sf.thick_line(cx - 3.0 * s, cy, cx - 0.5 * s, cy + 2.5 * s, 1.6 * s, acc);
-                        sf.thick_line(cx - 0.5 * s, cy + 2.5 * s, cx + 4.0 * s, cy - 2.5 * s, 1.6 * s, acc);
-                    }
-                    let tr = RECT { left: r.left + dp(26, d), top: r.top, right: r.right - dp(8, d), bottom: r.bottom };
-                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, &it.name, self.font, &tr, if it.active { acc } else { fg }, TextAlign::Left, false, s);
-                    self.zones.push((r, hit));
-                    y += dp(34, d);
                 }
                 let foot = RECT { left: pad, top: card.bottom - dp(32, d), right: w - pad, bottom: card.bottom - dp(8, d) };
                 sf.fill_rect(&RECT { left: pad, top: foot.top - dp(4, d), right: w - pad, bottom: foot.top - dp(3, d) }, sep);
-                if self.hover == PanelHit::ImeSettings {
+                if self.pressed == PanelHit::ImeSettings && self.hover == PanelHit::ImeSettings {
+                    sf.fill_rrect(&foot, 6.0 * s, press_bg);
+                } else if self.hover == PanelHit::ImeSettings {
                     sf.fill_rrect(&foot, 6.0 * s, hov_bg);
                 }
                 draw_transparent_text_aligned(&mut sf, &mut self.scratch, "语言与输入法设置", self.font_sub, &foot, fg_dim, TextAlign::Center, false, s);
@@ -1773,81 +1801,6 @@ pub fn trigger_notification_center() {
     }
 }
 
-fn query_ime_layouts(fg: HWND) -> (Vec<ImeLayoutItem>, bool, bool) {
-    unsafe {
-        let thread = if fg.0.is_null() {
-            windows::Win32::System::Threading::GetCurrentThreadId()
-        } else {
-            GetWindowThreadProcessId(fg, None)
-        };
-        let active_hkl = GetKeyboardLayout(thread);
-        let active_lang = active_hkl.0 as u32 & 0xFFFF;
-        let is_cn = matches!(active_lang, 0x0804 | 0x0404 | 0x0C04 | 0x1004);
-        let mut native = true;
-        if is_cn {
-            let ime = ImmGetDefaultIMEWnd(fg);
-            if !ime.is_invalid() {
-                let ctx = ImmGetContext(ime);
-                if !ctx.is_invalid() {
-                    let mut conv = windows::Win32::UI::Input::Ime::IME_CONVERSION_MODE(0);
-                    if ImmGetConversionStatus(ctx, Some(&mut conv), None).as_bool() {
-                        native = conv.0 & IME_CMODE_NATIVE.0 != 0;
-                    }
-                    let _ = ImmReleaseContext(ime, ctx);
-                }
-            }
-        }
-        let count = GetKeyboardLayoutList(None);
-        let mut list = vec![HKL::default(); count.max(0) as usize];
-        if count > 0 {
-            let _ = GetKeyboardLayoutList(Some(&mut list));
-        }
-        let mut items = Vec::new();
-        for hkl in list {
-            let lang = hkl.0 as u32 & 0xFFFF;
-            let mut buf = [0u16; 96];
-            let n = GetLocaleInfoW(lang, LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut buf));
-            let name = if n > 0 {
-                crate::win32::from_wide(&buf)
-            } else {
-                format!("键盘 ({lang:04X})")
-            };
-            items.push(ImeLayoutItem {
-                hkl: hkl.0 as isize,
-                name,
-                is_chinese: matches!(lang, 0x0804 | 0x0404 | 0x0C04 | 0x1004),
-                active: hkl == active_hkl,
-            });
-        }
-        (items, native, is_cn)
-    }
-}
-
-fn switch_keyboard_layout(fg: HWND, hkl: isize) {
-    if fg.0.is_null() {
-        return;
-    }
-    unsafe {
-        let _ = PostMessageW(fg, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl));
-    }
-}
-
-fn set_ime_native(fg: HWND, native: bool) {
-    if fg.0.is_null() {
-        return;
-    }
-    const WM_IME_CONTROL_MSG: u32 = 0x0283;
-    const IMC_SETCONVERSIONMODE: usize = 0x0002;
-    unsafe {
-        let ime = ImmGetDefaultIMEWnd(fg);
-        if !ime.is_invalid() {
-            let mode = if native { IME_CMODE_NATIVE.0 as isize } else { 0 };
-            let mut res = 0usize;
-            let _ = SendMessageTimeoutW(ime, WM_IME_CONTROL_MSG, WPARAM(IMC_SETCONVERSIONMODE), LPARAM(mode), SMTO_ABORTIFHUNG, 150, Some(&mut res));
-        }
-    }
-}
-
 fn set_system_volume(pct: i32, mute: bool) {
     unsafe {
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
@@ -2400,5 +2353,62 @@ mod tests {
         assert!(!panel.visible);
 
         panel.destroy();
+    }
+
+    #[test]
+    fn ime_panel_lists_profiles_and_toggles_mode() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let edit_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!("ime-panel-test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                160,
+                80,
+                None,
+                None,
+                crate::win32::hinstance(),
+                None,
+            )
+            .expect("create test edit window")
+        };
+        let _ = ime::set_ime_native(edit_hwnd, true);
+
+        let mut panel = StatusPanel::default();
+        let mut app = Appearance::default();
+        app.reduce_motion = true;
+        let anchor_ime = RECT { left: 1620, top: 0, right: 1660, bottom: 30 };
+        panel.open(std::ptr::null_mut(), HWND::default(), PanelKind::Ime, anchor_ime, 96, edit_hwnd, &app);
+
+        assert!(panel.is_open());
+        assert!(!panel.ime_layouts.is_empty(), "应至少列出一个系统输入法");
+        assert!(panel.zones.iter().any(|(_, h)| *h == PanelHit::ImeLayout(0)));
+        assert!(panel.zones.iter().any(|(_, h)| *h == PanelHit::ImeSettings));
+
+        if panel.ime_cur_chinese {
+            let en_rect = panel
+                .zones
+                .iter()
+                .find(|(_, h)| *h == PanelHit::ImeMode(false))
+                .map(|(r, _)| *r)
+                .expect("英文模式分段按钮应存在");
+            let cx = (en_rect.left + en_rect.right) / 2;
+            let cy = (en_rect.top + en_rect.bottom) / 2;
+            let _ = panel.on_lbutton_down(cx, cy);
+            let act = panel.on_lbutton_up(HWND::default(), cx, cy);
+            assert!(matches!(act, PanelAction::ImeChanged { close: false }));
+            assert!(!panel.ime_native);
+            assert_eq!(ime::query_ime_native(edit_hwnd), Some(false));
+        }
+
+        panel.destroy();
+        unsafe {
+            let _ = DestroyWindow(edit_hwnd);
+        }
     }
 }

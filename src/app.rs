@@ -35,6 +35,7 @@ use crate::menu::{ContextMenu, MenuItem};
 use crate::monitor::{self, MonitorState};
 use crate::taskbar::{self, TaskbarController, WM_APP_TASKBAR_RESHOW};
 use crate::topbar::color_sync::{self, Rgb};
+use crate::topbar::ime::{self, WM_APP_IME_SYNC};
 use crate::topbar::panel::{NetworkData, PanelAction, PanelKind, StatusPanel};
 use crate::topbar::status;
 use crate::topbar::tray_mirror::{self, TrayIconCache, TrayInvocation, TrayItem, TrayRefreshRequest, TraySnapshot};
@@ -75,6 +76,10 @@ const TIMER_MONITOR_SETTLE: usize = 7;
 const TIMER_COLOR_RECHECK: usize = 8;
 /// 光标进入顶部栏后二次确认外部窗口离焦的防竞态定时器（规避 Win32 投递消息优先于输入队列的竞争）。
 const TIMER_TOPBAR_LEAVE_SYNC: usize = 9;
+/// 输入法轻量状态同步定时器（捕获未发出 WinEvent 的 Shift 中英切换）。
+const TIMER_IME_SYNC: usize = 10;
+/// 面板操作或输入法切换后一次性复查定时器。
+const TIMER_IME_RECHECK: usize = 11;
 const HK_DOCK: i32 = 7001;
 const HK_TOPBAR: i32 = 7002;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -809,6 +814,7 @@ pub struct App {
     pub last_frame: Instant,
     pub frame_on: bool,
     pub edge_timer_on: bool,
+    pub ime_timer_on: bool,
     pub slow_ticks: u64,
     pub last_clock: String,
     pub last_ime: String,
@@ -957,6 +963,7 @@ pub fn run(open_settings: bool) -> i32 {
         last_frame: Instant::now(),
         frame_on: false,
         edge_timer_on: false,
+        ime_timer_on: false,
         slow_ticks: 0,
         last_clock: String::new(),
         last_ime: String::new(),
@@ -1033,6 +1040,7 @@ impl App {
         }
         monitor::install(self.hwnd);
         taskbar::install_hook(self.hwnd);
+        ime::install(self.hwnd);
         self.snap = monitor::snapshot();
         self.register_hotkeys();
         self.rebuild_bars();
@@ -1046,8 +1054,11 @@ impl App {
         self.sync_shelf_items();
         self.refresh_tray();
         self.sync_edge_timer();
+        self.sync_ime_timer();
         unsafe {
             SetTimer(self.hwnd, TIMER_SLOW, 1000, None);
+            // 启动 300ms 后进行一次输入法状态复查，确保初始前后台与任务栏 UIA 稳定对齐
+            let _ = SetTimer(self.hwnd, TIMER_IME_RECHECK, 300, None);
         }
     }
 
@@ -1138,10 +1149,13 @@ impl App {
             let _ = KillTimer(self.hwnd, TIMER_MONITOR_SETTLE);
             let _ = KillTimer(self.hwnd, TIMER_COLOR_RECHECK);
             let _ = KillTimer(self.hwnd, TIMER_TOPBAR_LEAVE_SYNC);
+            let _ = KillTimer(self.hwnd, TIMER_IME_SYNC);
+            let _ = KillTimer(self.hwnd, TIMER_IME_RECHECK);
         }
         self.topbar_leave_sync = None;
         self.frame_on = false;
         self.edge_timer_on = false;
+        self.ime_timer_on = false;
         uninstall_overlay_hooks();
         self.context_menu.destroy();
         self.status_panel.destroy();
@@ -1168,6 +1182,7 @@ impl App {
         // 撤销 AppBar → 恢复任务栏 → 清除恢复记录
         self.taskbar.restore_all();
         taskbar::uninstall_hook();
+        ime::uninstall();
         monitor::uninstall();
         hotkey::unregister(self.hwnd, HK_DOCK);
         hotkey::unregister(self.hwnd, HK_TOPBAR);
@@ -1315,6 +1330,7 @@ impl App {
         self.sync_shelf_items();
         self.on_state_changed();
         self.sync_edge_timer();
+        self.sync_ime_timer();
         self.ensure_frame();
     }
 
@@ -1446,22 +1462,32 @@ impl App {
             self.close_window_preview();
         }
         let cfg = &self.config.topbar;
+        let fg = self.live_external_foreground();
+        let cur_ime = if cfg.has_status("ime") {
+            status::ime_label(fg)
+        } else {
+            String::new()
+        };
+        let need_tip = cfg.has_status("ime")
+            && (cur_ime != self.last_ime || self.topbars.iter().any(|b| b.status.ime_tip.is_empty()));
+        let cur_ime_tip = if need_tip { Some(status::ime_tooltip(fg)) } else { None };
+        let net_ok = status::network_connected();
         for bar in &mut self.topbars {
             bar.active_app = label.clone();
-            bar.status.ime = if cfg.has_status("ime") {
-                status::ime_label(HWND(self.snap.foreground as *mut _))
-            } else {
-                String::new()
-            };
-            bar.status.network = status::network_connected();
+            bar.status.ime = cur_ime.clone();
+            if let Some(tip) = &cur_ime_tip {
+                bar.status.ime_tip = tip.clone();
+            } else if !cfg.has_status("ime") {
+                bar.status.ime_tip.clear();
+            }
+            bar.status.network = net_ok;
             bar.set_fullscreen_hidden(fullscreen);
             bar.layout(&self.config.topbar);
             invalidate(bar.hwnd);
         }
-        if let Some(first) = self.topbars.first() {
-            self.last_ime = first.status.ime.clone();
-        }
+        self.last_ime = cur_ime;
         self.sync_edge_timer();
+        self.sync_ime_timer();
 
         // 最大化窗口自动取色融合（按显示器独立跟踪最上层可见最大化窗口，点击顶部栏或切出浮窗不失真）
         let cfg = &self.config.topbar;
@@ -1746,28 +1772,30 @@ impl App {
 
     fn refresh_status(&mut self, full: bool) {
         let cfg = &self.config.topbar;
-        let fg = HWND(self.snap.foreground as *mut _);
+        let fg = self.live_external_foreground();
         {
-            let mut new_clock = String::new();
+            let base = status::snapshot(
+                &cfg.clock_format,
+                fg,
+                cfg.has_status("ime"),
+                cfg.has_status("network"),
+                full && cfg.has_status("volume"),
+                cfg.has_status("battery"),
+            );
+            let new_clock = base.clock.clone();
+            let new_ime = base.ime.clone();
             for bar in &mut self.topbars {
-                let mut st = status::snapshot(
-                    &cfg.clock_format,
-                    fg,
-                    cfg.has_status("ime"),
-                    cfg.has_status("network"),
-                    full && cfg.has_status("volume"),
-                    cfg.has_status("battery"),
-                );
+                let mut st = base.clone();
                 if !full {
                     st.volume = bar.status.volume;
                     st.battery = bar.status.battery;
                 }
-                new_clock = st.clock.clone();
                 bar.status = st;
                 bar.layout(&self.config.topbar);
                 invalidate(bar.hwnd);
             }
             self.last_clock = new_clock;
+            self.last_ime = new_ime;
         }
     }
 
@@ -2139,6 +2167,7 @@ impl App {
             self.close_panel_immediate();
         }
         self.sync_topbar_visibility();
+        self.sync_ime_timer();
     }
 
     fn sync_topbar_visibility(&mut self) {
@@ -2147,6 +2176,63 @@ impl App {
             bar.apply_wanted();
             invalidate(bar.hwnd);
         }
+    }
+
+    /// 仅当顶部栏可见且展示输入法项时启用 200ms 轻量校对，实时响应 Shift 等内部切换。
+    fn sync_ime_timer(&mut self) {
+        let need = !self.exiting
+            && self.topbar_visible
+            && self.config.topbar.enabled
+            && !self.topbars.is_empty()
+            && self.config.topbar.has_status("ime")
+            && !self.snap.fullscreen;
+        if need && !self.ime_timer_on {
+            self.ime_timer_on = true;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_IME_SYNC, 200, None);
+            }
+        } else if !need && self.ime_timer_on {
+            self.ime_timer_on = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_IME_SYNC);
+            }
+        }
+    }
+
+    /// 同步外部或面板操作后的输入法徽章、提示详情及已打开的输入法面板。
+    fn sync_ime_status(&mut self, refresh_tip: bool) {
+        if self.exiting || !self.config.topbar.has_status("ime") || self.topbars.is_empty() {
+            return;
+        }
+        if !refresh_tip {
+            ime::request_uia_refresh_throttled(250);
+        }
+        let uia_dirty = ime::poll_uia_dirty();
+        let fg = self.live_external_foreground();
+        let cur_ime = status::ime_label(fg);
+        let label_changed = cur_ime != self.last_ime;
+        if label_changed || refresh_tip || uia_dirty {
+            let tip = status::ime_tooltip(fg);
+            self.last_ime = cur_ime.clone();
+            let mut tip_changed = false;
+            for bar in &mut self.topbars {
+                if bar.status.ime != cur_ime {
+                    bar.status.ime = cur_ime.clone();
+                    bar.status.ime_tip = tip.clone();
+                    bar.layout(&self.config.topbar);
+                    invalidate(bar.hwnd);
+                } else if bar.status.ime_tip != tip {
+                    bar.status.ime_tip = tip.clone();
+                    tip_changed = true;
+                }
+            }
+            if (label_changed || tip_changed)
+                && self.tray_tip.target_id().is_some_and(|(_, k)| k == "__status_ime__")
+            {
+                self.refresh_tray_tip();
+            }
+        }
+        self.status_panel.sync_ime_if_open();
     }
 
     /// 仅当存在隐藏模式 Dock 时才启动 80ms 边缘轮询，否则关闭以保持零唤醒空闲。
@@ -2622,7 +2708,7 @@ impl App {
         // 时钟按分钟刷新；每 1 秒轻量校对输入法，每 3 秒轻量校对音量/电量
         let clock = status::clock_string(&self.config.topbar.clock_format);
         let cur_ime = if self.config.topbar.has_status("ime") {
-            status::ime_label(HWND(self.snap.foreground as *mut _))
+            status::ime_label(self.live_external_foreground())
         } else {
             String::new()
         };
@@ -2630,12 +2716,7 @@ impl App {
             self.refresh_status(true);
             self.last_ime = cur_ime;
         } else if cur_ime != self.last_ime {
-            self.last_ime = cur_ime.clone();
-            for bar in &mut self.topbars {
-                bar.status.ime = cur_ime.clone();
-                bar.layout(&self.config.topbar);
-                invalidate(bar.hwnd);
-            }
+            self.sync_ime_status(true);
         }
         if self.slow_ticks % 5 == 0 {
             let full = items::recycle_bin_full();
@@ -2834,6 +2915,7 @@ impl App {
             }
         }
         self.sync_edge_timer();
+        self.sync_ime_timer();
         self.ensure_frame();
     }
 
@@ -3025,6 +3107,15 @@ impl App {
             }
             TIMER_TOPBAR_LEAVE_SYNC => {
                 self.confirm_external_mouse_leave_for_topbar();
+            }
+            TIMER_IME_SYNC => {
+                self.sync_ime_status(false);
+            }
+            TIMER_IME_RECHECK => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_IME_RECHECK);
+                }
+                self.sync_ime_status(true);
             }
             _ => {}
         }
@@ -4213,6 +4304,19 @@ impl App {
                         })
                     }
                 }
+                Some(Hit::Ime) if bar.press_icon.is_none() && bar.drag.is_none() && !bar.status.ime_tip.is_empty() => {
+                    hovered_key = Some("__status_ime__".into());
+                    bar.rect_of(&Hit::Ime)
+                        .and_then(|rect| tray_anchor(hwnd, rect))
+                        .map(|anchor| TipTarget {
+                            owner: hwnd,
+                            key: "__status_ime__".into(),
+                            anchor,
+                            dpi: bar.dpi,
+                            text: bar.status.ime_tip.clone(),
+                            hidden_icon: false,
+                        })
+                }
                 _ => None,
             }
         } else {
@@ -4312,8 +4416,13 @@ impl App {
     fn update_tray_tip(&mut self, hwnd: HWND, x: i32, y: i32) {
         // 每次悬停更新前即时检查外部右键菜单是否已关闭，避免等待轮询定时器造成恢复延迟
         self.track_tray_context();
-        let (target, from_popover, hidden_icon, hovered_key) =
+        let (mut target, from_popover, hidden_icon, hovered_key) =
             Self::resolve_tray_tip_target(&self.topbars, &self.tray_gate, hwnd, x, y);
+        if self.status_panel.is_open()
+            && target.as_ref().is_some_and(|t| t.key == "__status_ime__")
+        {
+            target = None;
+        }
         self.tray_gate.update_hover(hwnd, hovered_key.as_deref());
         // 收纳格内直接触发托盘溢出详情刷新；右键菜单打开期间跳过溢出刷新以免惊动 Explorer 关掉当前菜单
         if from_popover
@@ -5154,12 +5263,10 @@ impl App {
                 }
             }
             PanelAction::ImeChanged { close } => {
-                let cur = status::ime_label(self.live_external_foreground());
-                self.last_ime = cur.clone();
-                for bar in &mut self.topbars {
-                    bar.status.ime = cur.clone();
-                    bar.layout(&self.config.topbar);
-                    invalidate(bar.hwnd);
+                self.sync_ime_status(true);
+                unsafe {
+                    // 外部窗口异步处理输入法切换后，65ms 二次校准确保顶部栏与输入法真实状态一致
+                    let _ = SetTimer(self.hwnd, TIMER_IME_RECHECK, 65, None);
                 }
                 if close {
                     self.close_panel();
@@ -5615,6 +5722,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         crate::dock::icons::WM_APP_ICON => app.on_icon(lparam.0),
         crate::monitor::WM_APP_MONITOR => app.on_monitor_event(),
         WM_APP_TASKBAR_RESHOW => app.taskbar.run_rehide(),
+        WM_APP_IME_SYNC => app.sync_ime_status(true),
         crate::topbar::status::WM_APP_STATUS => {}
         crate::topbar::tray_mirror::WM_APP_TRAY_ITEMS => {
             if lparam.0 != 0 {
@@ -6347,6 +6455,7 @@ mod tests {
             last_frame: Instant::now(),
             frame_on: false,
             edge_timer_on: false,
+            ime_timer_on: false,
             slow_ticks: 0,
             last_clock: String::new(),
             last_ime: String::new(),
@@ -6382,6 +6491,8 @@ mod tests {
                 unsafe {
                     let _ = KillTimer(self.0.hwnd, TIMER_FRAME);
                     let _ = KillTimer(self.0.hwnd, TIMER_EDGE);
+                    let _ = KillTimer(self.0.hwnd, TIMER_IME_SYNC);
+                    let _ = KillTimer(self.0.hwnd, TIMER_IME_RECHECK);
                 }
                 uninstall_overlay_hooks();
                 self.0.window_preview.destroy();

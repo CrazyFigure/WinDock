@@ -1,17 +1,12 @@
 //! 顶部栏系统状态项：时钟、输入法、网络、音量、电量（事件驱动 + 低频校对）。
 
 use windows::Win32::Foundation::{HWND, LPARAM, SYSTEMTIME, WPARAM};
-use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SLANGUAGE};
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::Ime::{
-    ImmGetContext, ImmGetConversionStatus, ImmGetDefaultIMEWnd, ImmReleaseContext, IME_CMODE_NATIVE,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, HKL};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_STATUS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 30;
 
@@ -19,6 +14,8 @@ pub const WM_APP_STATUS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP +
 pub struct StatusSnapshot {
     pub clock: String,
     pub ime: String,
+    /// 输入法悬停提示详情（含当前活跃输入法名与模式）。
+    pub ime_tip: String,
     pub network: bool,
     /// (音量 0..100, 静音)
     pub volume: Option<(i32, bool)>,
@@ -118,56 +115,14 @@ pub fn current_second() -> i32 {
     now_local().5
 }
 
-fn language_name(lang_id: u32) -> String {
-    unsafe {
-        let mut buf = [0u16; 64];
-        if GetLocaleInfoW(lang_id, LOCALE_SLANGUAGE, Some(&mut buf)) > 0 {
-            let s = crate::win32::from_wide(&buf);
-            if !s.is_empty() {
-                return s;
-            }
-        }
-    }
-    format!("{lang_id:04X}")
-}
-
-fn language_tag(lang_id: u32) -> String {
-    match lang_id & 0xFFFF {
-        0x0804 | 0x0404 | 0x0C04 | 0x1004 => "中".into(),
-        0x0409 => "英".into(),
-        0x0411 => "日".into(),
-        0x0412 => "한".into(),
-        id => language_name(id),
-    }
-}
-
 /// 输入法指示：中文布局时按转换模式显示「中/英」，其他显示语言标签。
 pub fn ime_label(foreground: HWND) -> String {
-    unsafe {
-        let thread = if foreground.0.is_null() {
-            windows::Win32::System::Threading::GetCurrentThreadId()
-        } else {
-            GetWindowThreadProcessId(foreground, None)
-        };
-        let hkl: HKL = GetKeyboardLayout(thread);
-        let lang = hkl.0 as u32 & 0xFFFF;
-        if matches!(lang, 0x0804 | 0x0404 | 0x0C04 | 0x1004) {
-            let ime = ImmGetDefaultIMEWnd(foreground);
-            if !ime.is_invalid() {
-                let ctx = ImmGetContext(ime);
-                if !ctx.is_invalid() {
-                    let mut conv = windows::Win32::UI::Input::Ime::IME_CONVERSION_MODE(0);
-                    let ok = ImmGetConversionStatus(ctx, Some(&mut conv), None).as_bool();
-                    let _ = ImmReleaseContext(ime, ctx);
-                    if ok {
-                        return if conv.0 & IME_CMODE_NATIVE.0 != 0 { "中".into() } else { "英".into() };
-                    }
-                }
-            }
-            return "中".into();
-        }
-        language_tag(lang)
-    }
+    crate::topbar::ime::ime_label(foreground)
+}
+
+/// 输入法悬停提示详情。
+pub fn ime_tooltip(foreground: HWND) -> String {
+    crate::topbar::ime::ime_tooltip_text(foreground)
 }
 
 pub fn network_connected() -> bool {
@@ -206,6 +161,7 @@ pub fn snapshot(fmt: &str, foreground: HWND, ime: bool, net: bool, vol: bool, ba
     StatusSnapshot {
         clock: clock_string(fmt),
         ime: if ime { ime_label(foreground) } else { String::new() },
+        ime_tip: if ime { ime_tooltip(foreground) } else { String::new() },
         network: if net { network_connected() } else { true },
         volume: if vol { volume() } else { None },
         battery: if bat { battery() } else { None },
