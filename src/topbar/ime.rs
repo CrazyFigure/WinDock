@@ -20,7 +20,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, SetWinEventHook,
-    TreeScope_Children, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
     UIA_ControlTypePropertyId, UnhookWinEvent, HWINEVENTHOOK,
 };
 use windows::Win32::UI::Input::Ime::{
@@ -34,7 +34,7 @@ use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, GUID_TFCAT_TIP_KEYBOARD,
     ITfInputProcessorProfileActivationSink, ITfInputProcessorProfileActivationSink_Impl,
     ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, ITfSource, ITfThreadMgr,
-    TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ENABLED,
+    TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ACTIVE, TF_IPP_FLAG_ENABLED,
     TF_IPP_FLAG_SUBSTITUTEDBYINPUTPROCESSOR, TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
     TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR,
     TF_PROFILETYPE_KEYBOARDLAYOUT,
@@ -90,6 +90,19 @@ struct ActiveTipCache {
     is_tip: bool,
 }
 
+impl ActiveTipCache {
+    /// 同语言的多个输入法可能共用 HKL，必须同时核对文本服务和档案 GUID。
+    fn matches(self, item: &ImeLayoutItem) -> bool {
+        self.langid == item.langid
+            && self.is_tip == item.is_tip
+            && if self.is_tip {
+                self.clsid == item.clsid && self.guid_profile == item.guid_profile
+            } else {
+                self.hkl == item.hkl
+            }
+    }
+}
+
 /// 任务栏输入法模式指示器解析结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum UiaImeMode {
@@ -112,6 +125,7 @@ struct UiaImeSnapshot {
     raw: UiaRawState,
     mode: UiaImeMode,
     updated_at: Option<Instant>,
+    session_profile: Option<ActiveTipCache>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +133,7 @@ struct ManualProfileSwitch {
     cache: ActiveTipCache,
     at: Instant,
     uia_at_switch: String,
+    session_at_switch: Option<ActiveTipCache>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -415,8 +430,15 @@ fn read_element_text(uia: &IUIAutomation, el: &IUIAutomationElement) -> Option<S
     unsafe {
         let name = el.CurrentName().ok()?.to_string();
         let help = el.CurrentHelpText().ok().map(|b| b.to_string()).unwrap_or_default();
+        let full_desc = el
+            .cast::<windows::Win32::UI::Accessibility::IUIAutomationElement6>()
+            .ok()
+            .and_then(|e6| e6.CurrentFullDescription().ok())
+            .map(|b| b.to_string())
+            .unwrap_or_default();
         let name_trim = name.trim();
         let help_trim = help.trim();
+        let full_trim = full_desc.trim();
         let mut combined = if help_trim.is_empty() || name_trim.contains(help_trim) {
             name_trim.to_string()
         } else if name_trim.is_empty() {
@@ -424,10 +446,16 @@ fn read_element_text(uia: &IUIAutomation, el: &IUIAutomationElement) -> Option<S
         } else {
             format!("{name_trim}\n{help_trim}")
         };
-        // 若主元素仅暴露极短图标字符，补充读取直接子节点的名称（兼容不同 Win10/11 XAML 模板）
-        if combined.chars().count() <= 4 {
+        if !full_trim.is_empty() && !combined.contains(full_trim) {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(full_trim);
+        }
+        // 若主元素仅暴露极短文本且尚未包含多行详情，补充读取后代节点名称（兼容紧凑任务栏 XAML 模板）
+        if combined.chars().count() <= 8 && !combined.contains('\n') {
             if let Ok(cond) = uia.CreateTrueCondition() {
-                if let Ok(children) = el.FindAll(TreeScope_Children, &cond) {
+                if let Ok(children) = el.FindAll(TreeScope_Descendants, &cond) {
                     if let Ok(len) = children.Length() {
                         for i in 0..len {
                             let Ok(ch) = children.GetElement(i) else { continue };
@@ -579,6 +607,36 @@ fn read_uia_state(uia: &IUIAutomation, cache: &mut CachedUiaHandles) -> UiaImeSn
         },
         mode,
         updated_at: Some(Instant::now()),
+        session_profile: None,
+    }
+}
+
+/// 在未激活 TSF ThreadMgr 的后台线程读取系统会话档案。
+/// 界面线程已激活本地 TSF，会读到本线程的档案，可能漏掉外部窗口的 Ctrl+Shift 切换。
+fn read_session_profile() -> Option<ActiveTipCache> {
+    unsafe {
+        let mgr: ITfInputProcessorProfileMgr =
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut profile = TF_INPUTPROCESSORPROFILE::default();
+        mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut profile).ok()?;
+        if profile.dwFlags & TF_IPP_FLAG_ACTIVE == 0 {
+            return None;
+        }
+        let hkl = profile.hkl.0 as isize;
+        // 无有效档案标识时保留为空，让调用方继续用任务栏等来源判断。
+        let has_tip_id = profile.clsid != GUID::zeroed() && profile.guidProfile != GUID::zeroed();
+        let is_tip = match profile.dwProfileType {
+            TF_PROFILETYPE_INPUTPROCESSOR if has_tip_id => true,
+            TF_PROFILETYPE_KEYBOARDLAYOUT if hkl != 0 => false,
+            _ => return None,
+        };
+        Some(ActiveTipCache {
+            langid: profile.langid,
+            clsid: profile.clsid,
+            guid_profile: profile.guidProfile,
+            hkl: if is_tip { 0 } else { hkl },
+            is_tip,
+        })
     }
 }
 
@@ -635,14 +693,17 @@ fn start_uia_worker() {
                     st.requested_seq
                 };
 
-                let snap = match uia.as_ref() {
+                let mut snap = match uia.as_ref() {
                     Some(client) => read_uia_state(client, &mut cached),
                     None => UiaImeSnapshot::default(),
                 };
+                snap.session_profile = read_session_profile();
 
                 let changed = {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let is_changed = snap.raw.valid && snap.raw != st.snapshot.raw;
+                    // 同语言档案切换时，任务栏文字和中英标记都可能保持原样。
+                    let is_changed = snap.session_profile != st.snapshot.session_profile
+                        || (snap.raw.valid && snap.raw != st.snapshot.raw);
                     st.snapshot = snap;
                     st.completed_seq = target_seq;
                     if is_changed {
@@ -1171,6 +1232,21 @@ pub fn query_ime_native(fg: HWND) -> Option<bool> {
     query_native_with_uia(fg, &uia)
 }
 
+/// 桌面等无文本焦点时，使用会话档案的语言，避免取到 WinDock 线程的布局。
+fn resolve_cur_chinese(non_text: bool, lang: u16, uia: &UiaImeSnapshot) -> bool {
+    if non_text {
+        if let Some(profile) = uia.session_profile {
+            return is_chinese_lang(profile.langid);
+        }
+        if uia.raw.valid {
+            if let Some(chinese) = parse_uia_switcher_chinese(&uia.raw.switcher_name) {
+                return chinese;
+            }
+        }
+    }
+    is_chinese_lang(lang)
+}
+
 /// 顶部栏输入法徽章短标签：中文布局按实时转换状态返回「中/英」，其他语言返回简标。
 pub fn ime_label(fg: HWND) -> String {
     let uia = get_uia_snapshot(100, false);
@@ -1178,22 +1254,22 @@ pub fn ime_label(fg: HWND) -> String {
     let hkl = unsafe { GetKeyboardLayout(tid) };
     let lang = (hkl.0 as u32 & 0xFFFF) as u16;
     let non_text = is_non_text_window(fg);
-    let cur_chinese = if non_text && uia.raw.valid {
-        parse_uia_switcher_chinese(&uia.raw.switcher_name)
-            .unwrap_or_else(|| is_chinese_lang(lang))
-    } else {
-        is_chinese_lang(lang)
-    };
+    let cur_chinese = resolve_cur_chinese(non_text, lang, &uia);
     if cur_chinese {
         return match query_native_with_uia(fg, &uia) {
             Some(false) => "英".into(),
             Some(true) | None => "中".into(),
         };
     }
-    if non_text && is_chinese_lang(lang) {
+    let label_lang = if non_text {
+        uia.session_profile.map_or(lang, |profile| profile.langid)
+    } else {
+        lang
+    };
+    if non_text && is_chinese_lang(label_lang) {
         return "英".into();
     }
-    language_tag(lang as u32)
+    language_tag(label_lang as u32)
 }
 
 /// 顶部栏输入法悬停提示与状态文本（如「微信输入法 · 中文模式」）。
@@ -1676,12 +1752,7 @@ fn query_ime_state_inner(fg: HWND, refresh_uia: bool) -> ImeStateSnapshot {
     let active_hkl = unsafe { GetKeyboardLayout(focus_tid) };
     let active_lang = (active_hkl.0 as u32 & 0xFFFF) as u16;
     let non_text = is_non_text_window(fg);
-    let mut cur_chinese = if non_text && uia.raw.valid {
-        parse_uia_switcher_chinese(&uia.raw.switcher_name)
-            .unwrap_or_else(|| is_chinese_lang(active_lang))
-    } else {
-        is_chinese_lang(active_lang)
-    };
+    let mut cur_chinese = resolve_cur_chinese(non_text, active_lang, &uia);
     let mut native = if cur_chinese {
         query_native_with_uia(fg, &uia).unwrap_or(true)
     } else {
@@ -1834,7 +1905,7 @@ fn query_ime_state_inner(fg: HWND, refresh_uia: bool) -> ImeStateSnapshot {
             false
         };
 
-        // 判定当前活跃项：短时面板手动切换宽限 -> 任务栏 UIA InputSwitcher -> 注册表汇编变更检测 -> TSF GetActiveProfile -> 会话缓存 -> CTF Assemblies -> InputMethodOverride -> HKL
+        // 注册表记录变化时，清除本地 TSF 事件缓存。
         let cur_asm = read_ctf_assembly_active(active_lang);
         if let Some(asm_val) = cur_asm {
             if let Ok(mut seen) = LAST_SEEN_ASSEMBLY.lock() {
@@ -1849,6 +1920,7 @@ fn query_ime_state_inner(fg: HWND, refresh_uia: bool) -> ImeStateSnapshot {
             }
         }
 
+        // 优先采用短时手动操作反馈和后台会话档案，再使用任务栏文字及旧系统的回退来源。
         let mut matched_active = false;
         if let Ok(mut mg) = LAST_MANUAL_PROFILE.lock() {
             if let Some(manual) = mg.clone() {
@@ -1856,25 +1928,26 @@ fn query_ime_state_inner(fg: HWND, refresh_uia: bool) -> ImeStateSnapshot {
                 let uia_moved = uia.raw.valid
                     && !uia.raw.switcher_name.is_empty()
                     && uia.raw.switcher_name != manual.uia_at_switch;
-                if expired || uia_moved {
+                // 系统已确认一次变化后结束宽限，随后外部切回也能立即跟随。
+                let session_moved = uia.session_profile.is_some()
+                    && uia.session_profile != manual.session_at_switch;
+                if expired || uia_moved || session_moved {
                     *mg = None;
-                } else {
-                    for it in &mut items {
-                        let matched = if manual.cache.is_tip {
-                            it.is_tip
-                                && it.langid == manual.cache.langid
-                                && it.clsid == manual.cache.clsid
-                                && it.guid_profile == manual.cache.guid_profile
-                        } else {
-                            !it.is_tip
-                                && (it.hkl == manual.cache.hkl || it.langid == manual.cache.langid)
-                        };
-                        if matched {
-                            it.active = true;
-                            matched_active = true;
-                            break;
-                        }
-                    }
+                } else if let Some(item) = items.iter_mut().find(|item| manual.cache.matches(item)) {
+                    item.active = true;
+                    matched_active = true;
+                }
+            }
+        }
+
+        if !matched_active {
+            if let Some(profile) = uia
+                .session_profile
+                .filter(|profile| non_text || profile.langid == active_lang)
+            {
+                if let Some(item) = items.iter_mut().find(|item| profile.matches(item)) {
+                    item.active = true;
+                    matched_active = true;
                 }
             }
         }
@@ -2026,7 +2099,8 @@ fn find_hkl_for_lang(langid: u16, hint: isize) -> isize {
 /// 切换系统会话与目标前景窗口的输入法（支持微信输入法 / 微软拼音等 TSF TIP 及键盘布局）。
 pub fn activate_ime_profile(fg: HWND, item: &ImeLayoutItem) {
     ensure_tsf_thread(false);
-    let uia_before = get_uia_snapshot(0, false).raw.switcher_name;
+    // 保存切换前的同一帧快照，用来判断系统何时确认手动切换。
+    let before = get_uia_snapshot(0, false);
     let effective_fg = if !fg.0.is_null() && unsafe { IsWindow(fg).as_bool() } {
         fg
     } else {
@@ -2049,7 +2123,8 @@ pub fn activate_ime_profile(fg: HWND, item: &ImeLayoutItem) {
         *guard = Some(ManualProfileSwitch {
             cache,
             at: Instant::now(),
-            uia_at_switch: uia_before,
+            uia_at_switch: before.raw.switcher_name,
+            session_at_switch: before.session_profile,
         });
     }
 
@@ -2293,6 +2368,35 @@ mod tests {
             Some(2)
         );
         assert_eq!(match_profile_by_uia_name(&items, "输入指示"), None);
+    }
+
+    #[test]
+    fn session_profile_distinguishes_tips_with_the_same_keyboard_layout() {
+        let session = ActiveTipCache {
+            is_tip: true,
+            langid: 0x0804,
+            clsid: GUID::from_u128(1),
+            guid_profile: GUID::from_u128(2),
+            hkl: 0,
+        };
+        let mut item = ImeLayoutItem {
+            is_tip: true,
+            langid: session.langid,
+            clsid: session.clsid,
+            guid_profile: session.guid_profile,
+            hkl: 0x08040804,
+            name: String::new(),
+            is_chinese: true,
+            active: false,
+        };
+
+        // TSF 会话档案和列表条目的 HKL 可以不同，同一服务下的其他档案仍须排除。
+        assert!(session.matches(&item));
+        item.guid_profile = GUID::from_u128(3);
+        assert!(!session.matches(&item));
+        item.guid_profile = session.guid_profile;
+        item.clsid = GUID::from_u128(4);
+        assert!(!session.matches(&item));
     }
 
     #[test]
