@@ -114,7 +114,7 @@ fn unique_best<T>(candidates: impl Iterator<Item = (T, (bool, usize))>) -> Optio
     best
 }
 
-/// 合并运行中应用和实际托盘按钮，保留已保存的应用固定键。
+/// 合并应用窗口与原生托盘按钮，让同一应用在窗口关闭后仍使用原来的固定键。
 pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayItem]) -> Vec<TrayItem> {
     let mut items: Vec<_> = apps.iter().filter(|app| !app.key.is_empty()).map(|app| TrayItem {
         key: format!("app:{}", app.key),
@@ -128,15 +128,31 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
         app_hwnds: app.windows.iter().map(|w| w.hwnd.0 as isize).collect(),
     }).collect();
     let app_count = items.len();
-    for tray in uia_items {
+    // 每个可执行文件只选一个注册图标承接应用键。按注册 ID 选择，避免随托盘扫描顺序切换。
+    let mut primary_icons = HashMap::<String, u64>::new();
+    let owners: Vec<_> = uia_items.iter().map(|tray| {
+        let id = tray.registration?;
+        let exe = canonical_exe_lower(tray.app_exe.as_deref()?);
+        if exe.is_empty() {
+            return None;
+        }
+        primary_icons.entry(exe.clone()).and_modify(|primary| *primary = (*primary).min(id)).or_insert(id);
+        Some(exe)
+    }).collect();
+    let app_paths: Vec<_> = apps.iter().filter(|app| !app.key.is_empty())
+        .map(|app| canonical_exe_lower(&app.exe)).collect();
+
+    for (tray, owner) in uia_items.iter().zip(&owners) {
+        let primary_owner = owner.as_deref().filter(|exe| primary_icons.get(*exe) == tray.registration.as_ref());
         // 已注册的图标按实际进程路径归属，避免动态提示文字把图标分配给其他应用。
-        let match_index = if let Some(exe) = &tray.app_exe {
-            let exe_norm = canonical_exe_lower(exe);
-            items[..app_count].iter().position(|app| {
-                app.app_exe.as_ref().is_some_and(|path| canonical_exe_lower(path) == exe_norm)
-            })
+        let match_index = if let Some(exe) = primary_owner {
+            app_paths.iter().position(|path| path == exe)
         } else if tray.registration.is_none() {
             unique_best(items[..app_count].iter().enumerate().filter_map(|(index, app)| {
+                // 已有明确归属的原生图标时，提示文字匹配不能抢占应用入口。
+                if primary_icons.contains_key(&app_paths[index]) {
+                    return None;
+                }
                 name_match(&tray.name, &app.name).map(|rank| (index, rank))
             }))
         } else {
@@ -148,11 +164,43 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
             app.registration = tray.registration;
             app.legacy_keys.clone_from(&tray.legacy_keys);
             app.overflow = tray.overflow;
+            if let Some(exe) = primary_owner {
+                // 注册表路径和窗口路径可能有不同前缀，两种状态统一使用归一化后的应用键。
+                app.key = format!("app:{exe}");
+                app.legacy_keys.push(tray.key.clone());
+            }
         } else {
-            items.push(tray.clone());
+            let mut item = tray.clone();
+            if let Some(exe) = primary_owner {
+                // 后台图标沿用应用键，点击、菜单和像素采样仍通过原生标识定位。
+                item.legacy_keys.push(item.key);
+                item.key = format!("app:{exe}");
+            }
+            items.push(item);
         }
     }
     items
+}
+
+/// 按保存顺序迁移能唯一匹配的旧键，同一图标出现多次时保留首次固定的位置。
+pub fn resolve_pinned_keys(saved_keys: &[String], items: &[TrayItem]) -> Vec<String> {
+    let mut pins = Vec::new();
+    for saved in saved_keys {
+        let mut matches = items.iter().filter(|item| item.legacy_keys.contains(saved));
+        let key = if items.iter().any(|item| &item.key == saved) {
+            saved
+        } else {
+            // 旧版窗口键也可能使用未归一化的进程路径，只迁移当前可确认的入口。
+            let normalized = saved.strip_prefix("app:").map(|exe| format!("app:{}", canonical_exe_lower(exe)));
+            items.iter().find(|item| normalized.as_ref() == Some(&item.key))
+                .or_else(|| matches.next().filter(|_| matches.next().is_none()))
+                .map_or(saved, |item| &item.key)
+        };
+        if !pins.contains(key) {
+            pins.push(key.clone());
+        }
+    }
+    pins
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -2109,7 +2157,7 @@ fn normalize_square(px: &IconPixels, size: u32) -> Option<IconPixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::RuntimeApp;
+    use crate::monitor::{RuntimeApp, WinInfo};
 
     fn tray_item(tooltip: &str, overflow: bool) -> TrayItem {
         let key = tray_key(tooltip, 0);
@@ -2123,6 +2171,18 @@ mod tests {
             overflow,
             app_exe: None,
             app_hwnds: Vec::new(),
+        }
+    }
+
+    /// 构造带独立原生标识的系统托盘按钮。
+    fn registered_tray_item(exe: &str, id: u64) -> TrayItem {
+        let key = format!("tray:{id}");
+        TrayItem {
+            key: key.clone(),
+            uia_key: Some(key),
+            registration: Some(id),
+            app_exe: Some(exe.into()),
+            ..tray_item("微信", true)
         }
     }
 
@@ -2201,6 +2261,65 @@ mod tests {
         assert_eq!(shelf.len(), 2);
         assert_eq!(shelf[0].registration, Some(42));
         assert_eq!(shelf[1].registration, None);
+    }
+
+    #[test]
+    fn registered_pin_keeps_its_dragged_position_when_window_closes_and_reopens() {
+        let exe = r"C:\Software\Weixin\Weixin.exe";
+        let app_key = r"app:c:\software\weixin\weixin.exe";
+        let app = RuntimeApp {
+            key: exe.to_lowercase(),
+            label: "微信".into(),
+            exe: exe.into(),
+            windows: vec![WinInfo {
+                hwnd: HWND(1 as *mut _),
+                pid: 1,
+                title: "微信".into(),
+                exe: exe.to_lowercase(),
+                exe_raw: exe.into(),
+                display_name: "微信".into(),
+                minimized: false,
+            }],
+        };
+        let tray = registered_tray_item(exe, 42);
+        let neighbor = tray_item("其他托盘图标", false);
+        let raw = [tray.clone(), neighbor.clone()];
+        let legacy = [app_key.into(), neighbor.key.clone(), tray.key.clone()];
+        let legacy_window_key = format!(r"app:\\?\{}", exe.to_lowercase());
+        let expected = [app_key.to_string(), neighbor.key];
+        let mut pins = legacy.to_vec();
+
+        // 用两种旧版键分别模拟首位，确保回到窗口态后仍是同一个可点击入口。
+        for running in [std::slice::from_ref(&app), &[], std::slice::from_ref(&app)] {
+            let shelf = build_shelf_items(running, &raw);
+            assert_eq!(shelf.len(), 2);
+            let icon = shelf.iter().find(|item| item.key == app_key).unwrap();
+            assert_eq!(icon.registration, Some(42));
+            assert_eq!(icon.uia_key, tray.uia_key);
+            assert_eq!(icon.app_hwnds.is_empty(), running.is_empty());
+            assert_eq!(resolve_pinned_keys(&legacy, &shelf), expected);
+            assert_eq!(resolve_pinned_keys(&[legacy_window_key.clone(), expected[1].clone()], &shelf), expected);
+            assert_eq!(resolve_pinned_keys(&[tray.key.clone(), expected[1].clone()], &shelf), expected);
+            pins = resolve_pinned_keys(&pins, &shelf);
+            assert_eq!(pins, expected);
+        }
+    }
+
+    #[test]
+    fn same_process_tray_icons_keep_separate_slots_when_scan_order_changes() {
+        let exe = r"C:\Software\Weixin\Weixin.exe";
+        let primary = registered_tray_item(exe, 42);
+        let secondary = registered_tray_item(exe, 99);
+        let legacy = [secondary.key.clone(), primary.key.clone()];
+        let expected = [secondary.key.clone(), r"app:c:\software\weixin\weixin.exe".into()];
+
+        // 同一进程的多个注册项仍有各自的固定位置，扫描顺序不决定应用入口。
+        for raw in [[primary.clone(), secondary.clone()], [secondary.clone(), primary.clone()]] {
+            let shelf = build_shelf_items(&[], &raw);
+            assert_eq!(shelf.len(), 2);
+            assert_eq!(resolve_pinned_keys(&legacy, &shelf), expected);
+            assert_eq!(shelf.iter().find(|item| item.key == expected[1]).unwrap().registration, Some(42));
+        }
     }
 
     #[test]

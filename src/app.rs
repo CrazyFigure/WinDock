@@ -2057,19 +2057,8 @@ impl App {
         for exe in items.iter().filter_map(|item| item.app_exe.as_deref()).filter(|exe| !exe.is_empty()) {
             self.icon_worker.request(exe, DOCK_ICON_SRC_SIZE);
         }
-        // 旧版保存在提示文字下的固定项，在其注册身份唯一时迁移到稳定键。
-        let mut pins = Vec::new();
-        for saved in &self.config.topbar.pinned_tray_keys {
-            let mut matches = items.iter().filter(|item| item.legacy_keys.contains(saved));
-            let key = if items.iter().any(|item| &item.key == saved) {
-                saved
-            } else {
-                matches.next().filter(|_| matches.next().is_none()).map_or(saved, |item| &item.key)
-            };
-            if !pins.contains(key) {
-                pins.push(key.clone());
-            }
-        }
+        // 兼容旧版按托盘注册 ID 或提示文字保存的固定项，保留已有排序。
+        let pins = tray_mirror::resolve_pinned_keys(&self.config.topbar.pinned_tray_keys, &items);
         if pins != self.config.topbar.pinned_tray_keys {
             self.config.topbar.pinned_tray_keys = pins.clone();
             let _ = self.store.save_config(&self.config);
