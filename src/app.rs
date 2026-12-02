@@ -9,6 +9,7 @@ use std::os::windows::io::IntoRawHandle;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
@@ -811,6 +812,8 @@ pub struct App {
     pub edge_since: Option<Instant>,
     pub hide_at: Option<Instant>,
     pub trash_full: bool,
+    /// 清空及状态回读期间只允许一个回收站工作线程。
+    trash_empty_worker: Option<JoinHandle<bool>>,
     pub last_frame: Instant,
     pub frame_on: bool,
     pub edge_timer_on: bool,
@@ -960,6 +963,7 @@ pub fn run(open_settings: bool) -> i32 {
         edge_since: None,
         hide_at: None,
         trash_full: false,
+        trash_empty_worker: None,
         last_frame: Instant::now(),
         frame_on: false,
         edge_timer_on: false,
@@ -2718,15 +2722,20 @@ impl App {
         } else if cur_ime != self.last_ime {
             self.sync_ime_status(true);
         }
-        if self.slow_ticks % 5 == 0 {
-            let full = items::recycle_bin_full();
-            if full != self.trash_full {
-                self.trash_full = full;
-                for d in &mut self.docks {
-                    d.dirty = true;
-                }
-                self.ensure_frame();
+        // 只回收已完成的线程。清空期间跳过定期查询，避免主线程等待同一个 Shell 操作。
+        let trash_full = if self.trash_empty_worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+            self.trash_empty_worker.take().and_then(|worker| worker.join().ok())
+        } else if self.trash_empty_worker.is_none() && self.slow_ticks % 5 == 0 {
+            Some(items::recycle_bin_full())
+        } else {
+            None
+        };
+        if let Some(full) = trash_full.filter(|&full| full != self.trash_full) {
+            self.trash_full = full;
+            for d in &mut self.docks {
+                d.dirty = true;
             }
+            self.ensure_frame();
         }
         // 跟随鼠标屏
         if self.config.dock.display_mode == "cursor" {
@@ -3445,12 +3454,13 @@ impl App {
             M_STARTUP => self.toggle_startup(),
             M_TRASH_OPEN => items::open_recycle_bin(),
             M_TRASH_EMPTY => {
-                items::empty_recycle_bin();
-                self.trash_full = items::recycle_bin_full();
-                for d in &mut self.docks {
-                    d.dirty = true;
+                // 多屏 Dock 共用同一清空操作，避免重复启动系统对话框。
+                if self.trash_empty_worker.is_none() {
+                    match items::spawn_empty_recycle_bin() {
+                        Ok(worker) => self.trash_empty_worker = Some(worker),
+                        Err(e) => crate::log::log(&format!("无法启动回收站清空线程: {e}")),
+                    }
                 }
-                self.ensure_frame();
             }
             M_FUNC_OPEN..=M_FUNC_UNPIN => self.dock_func_menu_action(id, ctx),
             M_APP_OPEN..=M_APP_QUIT => self.dock_menu_action(id, ctx),
@@ -6452,6 +6462,7 @@ mod tests {
             edge_since: None,
             hide_at: None,
             trash_full: false,
+            trash_empty_worker: None,
             last_frame: Instant::now(),
             frame_on: false,
             edge_timer_on: false,

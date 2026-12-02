@@ -1,6 +1,7 @@
 //! 固定项/运行项归并、启动/激活、拖放添加、文件夹堆栈、回收站交互。
 
 use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -572,10 +573,16 @@ pub fn open_recycle_bin() {
     let _ = open_shell_path("open", "explorer.exe", Some("shell:RecycleBinFolder"));
 }
 
-pub fn empty_recycle_bin() {
-    unsafe {
-        let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(windows::Win32::Foundation::HWND::default(), PCWSTR::null(), 0);
-    }
+/// 在独立的 Shell 线程上执行清空，保留系统确认和进度界面，结束后读取实际状态。
+pub fn spawn_empty_recycle_bin() -> std::io::Result<JoinHandle<bool>> {
+    thread::Builder::new().name("recycle-bin-empty".into()).spawn(|| {
+        let _com = crate::win32::ComGuard::enter();
+        // 原生调用会等待用户确认和删除结束，取消或部分删除后也要重新读取状态。
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(HWND::default(), PCWSTR::null(), 0);
+        }
+        recycle_bin_full()
+    })
 }
 
 /// 清洗注册表 `DisplayIcon` / `Uninstall` 值中的引号与 `,0` 图标索引后缀。
