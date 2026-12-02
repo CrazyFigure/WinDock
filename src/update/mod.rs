@@ -5,23 +5,23 @@
 
 pub mod apply;
 pub mod http;
+pub mod prompt;
 
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 use crate::win32::data_dir;
 
-pub const WM_APP_UPDATE: u32 = WM_APP + 50;
-pub const WM_APP_UPDATE_PROGRESS: u32 = WM_APP + 51;
+pub const WM_APP_UPDATE_REQUEST: u32 = WM_APP + 53;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PUBLIC_KEY: &str = include_str!("../../assets/update-public-key.hex");
@@ -102,6 +102,12 @@ pub enum CheckResult {
     Latest,
     Available(Box<UpdateBundle>),
     Failed(String),
+}
+
+/// 后台线程通过同一通道按顺序交付进度和最终结果。
+pub enum WorkerEvent {
+    Progress(usize),
+    Finished(CheckResult),
 }
 
 /// 内置更新日志（关于页展示）。
@@ -250,9 +256,9 @@ pub fn check() -> Result<(Option<UpdateBundle>, Channel), String> {
     }
 }
 
-/// 后台检测更新，结果通过 WM_APP_UPDATE（lParam = Box<CheckResult>）投递。
-pub fn spawn_check(hwnd: HWND) {
-    let target = hwnd.0 as isize;
+/// 在后台检测更新，主窗口通过通道接收结果。
+pub fn spawn_check() -> std::io::Result<Receiver<WorkerEvent>> {
+    let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("update-check".into())
         .spawn(move || {
@@ -261,12 +267,9 @@ pub fn spawn_check(hwnd: HWND) {
                 Ok((None, _)) => CheckResult::Latest,
                 Err(e) => CheckResult::Failed(e),
             };
-            let boxed = Box::new(result);
-            unsafe {
-                let _ = PostMessageW(HWND(target as *mut _), WM_APP_UPDATE, WPARAM(0), LPARAM(Box::into_raw(boxed) as isize));
-            }
-        })
-        .ok();
+            let _ = sender.send(WorkerEvent::Finished(result));
+        })?;
+    Ok(receiver)
 }
 
 /// 解析公钥（64 字符 hex）。
@@ -315,7 +318,7 @@ pub fn download(
     result
 }
 
-fn download_inner(version: &str, channel: Channel, mut on_progress: impl Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
+fn download_inner(version: &str, channel: Channel, on_progress: impl Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
     let name = asset_name(version);
     let dir = staging_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新暂存目录：{e}"))?;
@@ -362,10 +365,9 @@ pub struct Downloaded {
     pub version: String,
 }
 
-/// 后台流式下载；进度通过 WM_APP_UPDATE_PROGRESS（wParam = 万分比 0..=10000，失败为 usize::MAX）投递，
-/// 完成后通过 WM_APP_UPDATE（lParam = Box<CheckResult>）投递 Available（含本地安装包路径）。
-pub fn spawn_download(hwnd: HWND, mut bundle: UpdateBundle) {
-    let target = hwnd.0 as isize;
+/// 后台流式下载；进度单位为万分比，验签成功后返回本地安装包路径。
+pub fn spawn_download(mut bundle: UpdateBundle) -> std::io::Result<Receiver<WorkerEvent>> {
+    let (sender, receiver) = mpsc::channel();
     let version = bundle.version.clone();
     let channel = bundle.channel;
     std::thread::Builder::new()
@@ -376,30 +378,17 @@ pub fn spawn_download(hwnd: HWND, mut bundle: UpdateBundle) {
                     Some(t) if t > 0 => ((received as u128 * 10_000) / t as u128).min(10_000) as usize,
                     _ => 0,
                 };
-                unsafe {
-                    let _ = PostMessageW(HWND(target as *mut _), WM_APP_UPDATE_PROGRESS, WPARAM(permille), LPARAM(0));
-                }
+                let _ = sender.send(WorkerEvent::Progress(permille));
             }) {
                 Ok(path) => {
-                    unsafe {
-                        let _ = PostMessageW(HWND(target as *mut _), WM_APP_UPDATE_PROGRESS, WPARAM(10_000), LPARAM(0));
-                    }
                     bundle.local_path = Some(path);
                     CheckResult::Available(Box::new(bundle))
                 }
-                Err(e) => {
-                    unsafe {
-                        let _ = PostMessageW(HWND(target as *mut _), WM_APP_UPDATE_PROGRESS, WPARAM(usize::MAX), LPARAM(0));
-                    }
-                    CheckResult::Failed(e)
-                }
+                Err(e) => CheckResult::Failed(e),
             };
-            let boxed = Box::new(result);
-            unsafe {
-                let _ = PostMessageW(HWND(target as *mut _), WM_APP_UPDATE, WPARAM(0), LPARAM(Box::into_raw(boxed) as isize));
-            }
-        })
-        .ok();
+            let _ = sender.send(WorkerEvent::Finished(result));
+        })?;
+    Ok(receiver)
 }
 
 /// 把自身复制到临时目录并以 `--apply-update` 启动原生更新协调器（零 PowerShell 依赖）。

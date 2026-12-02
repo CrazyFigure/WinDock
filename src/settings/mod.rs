@@ -39,7 +39,7 @@ use crate::ui::{
     scrollbar_thumb_rect, BtnStyle, ColorTextRenderer, DibTarget, Glyph, Palette, Rgba, Surface,
     TextAlign,
 };
-use crate::update::{self, CheckResult, UpdateBundle};
+use crate::update;
 use crate::win32::{
     error_string, get_wheel_delta, get_x_lparam, get_y_lparam, hiword, loword, open_shell_path,
     pick_files, wide_static, window_dpi,
@@ -162,13 +162,7 @@ enum Hit {
 // ---------- 状态 ----------
 
 #[derive(Default)]
-struct UpdateState {
-    status: String,
-    failed: bool,
-    busy: bool,
-    /// 万分比 0..=10000
-    progress: Option<u32>,
-    bundle: Option<UpdateBundle>,
+struct ChangelogState {
     expanded: HashSet<String>,
     scroll: i32,
     scroll_f: f32,
@@ -351,7 +345,7 @@ struct Dlg {
     dock_scroll: usize,
     tray_scroll: usize,
     exclude_scroll: usize,
-    update: UpdateState,
+    update: ChangelogState,
 }
 
 /// 右侧内容区布局（行、卡片、滚动条与关于页专用区域）。
@@ -550,34 +544,6 @@ impl Settings {
         self.invalidate();
     }
 
-    /// 更新结果；返回 true 表示已启动安装，需要主进程立即退出。
-    pub fn on_update_result(&mut self, result: CheckResult) -> bool {
-        if !self.is_open() {
-            return false;
-        }
-        let restart = unsafe { (*self.dlg).on_update_result(result) };
-        self.invalidate();
-        restart
-    }
-
-    pub fn on_update_progress(&mut self, progress: usize) {
-        if !self.is_open() {
-            return;
-        }
-        unsafe {
-            let u = &mut (*self.dlg).update;
-            if progress == usize::MAX {
-                u.busy = false;
-                u.progress = None;
-                u.failed = true;
-                u.status = "下载失败，可稍后重试".into();
-            } else {
-                u.progress = Some(progress as u32);
-            }
-        }
-        self.invalidate();
-    }
-
     pub fn invalidate(&self) {
         if self.is_open() {
             unsafe {
@@ -656,8 +622,7 @@ fn enable_rounded(hwnd: HWND, dark: bool, zoomed: bool) {
 
 impl Dlg {
     fn new(app: *mut App, scale: f32, cfg: &Config) -> Self {
-        let mut update = UpdateState::default();
-        update.status = "检测可用的正式版本".into();
+        let mut update = ChangelogState::default();
         update.expanded.insert(update::VERSION.to_string());
         let dark = cfg.appearance.is_dark();
         Self {
@@ -1926,7 +1891,10 @@ impl Dlg {
                     self.commit(app, false, true);
                 }
             }
-            Hit::UpdateBtn => self.start_update(app),
+            Hit::UpdateBtn => unsafe {
+                // 交由主窗口处理，安装退出时可安全销毁当前设置窗口。
+                let _ = PostMessageW(app.hwnd, update::WM_APP_UPDATE_REQUEST, WPARAM(0), LPARAM(0));
+            },
             Hit::UpdateToggle => {
                 let v = !app.config.general.auto_check_update;
                 Field::AutoCheckUpdate.set_bool(&mut app.config, v);
@@ -1997,78 +1965,6 @@ impl Dlg {
             app.sync_taskbar_setting();
         }
         self.commit(app, before != snapshot(&app.config), true);
-    }
-
-    fn start_update(&mut self, app: &mut App) {
-        if self.update.busy {
-            return;
-        }
-        if let Some(path) = self.update.bundle.as_ref().and_then(|b| b.local_path.clone()) {
-            match update::start_installation(&path) {
-                Ok(()) => {
-                    self.update.status = "正在安装更新并重启".into();
-                    self.update.busy = true;
-                    app.quit();
-                }
-                Err(e) => {
-                    crate::log::log(&format!("启动更新失败: {e}"));
-                    self.update.status = "更新启动失败，可稍后重试".into();
-                    self.update.failed = true;
-                }
-            }
-            return;
-        }
-        self.update.failed = false;
-        self.update.busy = true;
-        if let Some(b) = self.update.bundle.clone() {
-            self.update.progress = Some(0);
-            self.update.status = "正在下载并验证签名".into();
-            update::spawn_download(app.hwnd, b);
-        } else {
-            self.update.status = "正在检测新版本".into();
-            app.check_update_manual();
-        }
-    }
-
-    fn on_update_result(&mut self, result: CheckResult) -> bool {
-        let u = &mut self.update;
-        u.busy = false;
-        match result {
-            CheckResult::Latest => {
-                u.status = "当前已是最新版本".into();
-                u.failed = false;
-                u.bundle = None;
-                u.progress = None;
-            }
-            CheckResult::Available(b) => match &b.local_path {
-                Some(path) => match update::start_installation(path) {
-                    Ok(()) => {
-                        u.status = "正在安装更新并重启".into();
-                        u.busy = true;
-                        return true;
-                    }
-                    Err(e) => {
-                        crate::log::log(&format!("启动更新失败: {e}"));
-                        u.status = "更新启动失败，可稍后重试".into();
-                        u.failed = true;
-                        u.progress = None;
-                    }
-                },
-                None => {
-                    u.status = format!("发现新版本 v{} · {}", b.version, b.channel.name());
-                    u.failed = false;
-                    u.bundle = Some(*b);
-                    u.progress = None;
-                }
-            },
-            CheckResult::Failed(e) => {
-                crate::log::log(&format!("检查更新失败: {e}"));
-                u.status = "检测失败，请检查网络后重试".into();
-                u.failed = true;
-                u.progress = None;
-            }
-        }
-        false
     }
 
     /// 根据鼠标 x 设置滑块值（实时预览，不落盘）。
@@ -2782,7 +2678,7 @@ fn paint_about(dlg: &mut Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC) 
     let pal = dlg.pal;
     let p = &pal;
     let a = &l.about;
-    let u = &dlg.update;
+    let u = &app.update;
     let px = |v: f32| (v * s).round() as i32;
     let left = |v: i32, top: i32, bottom: i32, right: i32| rc(v, top, right, bottom);
 
@@ -2799,12 +2695,12 @@ fn paint_about(dlg: &mut Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC) 
     draw_card(sf, &a.update, s, p);
     draw_text(dc, "软件更新", dlg.font_section, &rc(a.update.left + px(16.0), a.update.top + px(12.0), a.btn.left - px(12.0), a.update.top + px(34.0)), p.text, TextAlign::Left, true, false);
     let status = match u.progress {
-        Some(pr) if u.busy => format!("正在下载 {}%", pr / 100),
+        Some(pr) if u.busy() => format!("正在下载 {}%", pr / 100),
         _ => u.status.clone(),
     };
     let scol = if u.failed { rgb(0xDC2626, 1.0) } else { p.text_secondary };
     draw_text(dc, &status, dlg.font_body, &rc(a.update.left + px(16.0), a.update.top + px(36.0), a.btn.left - px(12.0), a.update.top + px(58.0)), scol, TextAlign::Left, true, false);
-    if u.busy {
+    if u.busy() {
         sf.fill_rrect(&a.btn, 8.0 * s, p.control_bg);
         draw_text(dc, "处理中", dlg.font_btn, &a.btn, p.text_secondary, TextAlign::Center, true, false);
     } else {

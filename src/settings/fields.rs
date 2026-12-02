@@ -192,7 +192,7 @@ impl Field {
         match self {
             Field::HideTaskbar => "启动后隐藏任务栏；退出或异常时由守护进程自动恢复。",
             Field::TaskbarAutohide => "消除最大化窗口底部 48px 空白，退出时还原原始状态。",
-            Field::AutoCheckUpdate => "启动 30 秒后低频检测一次正式版本。",
+            Field::AutoCheckUpdate => "启动约 30 秒后检查，此后每 4 小时检查一次。发现新版本时弹窗提醒。",
             Field::HotkeyDock => "点击后按下新组合键（需含 Ctrl/Alt/Win）；Esc 取消，Backspace 恢复默认。",
             Field::HotkeyTopbar => "点击后按下新组合键（需含 Ctrl/Alt/Win）；Esc 取消，Backspace 恢复默认。",
             Field::HotkeyRestore => "由守护进程监听，主进程卡死或崩溃时也能呼出任务栏。",

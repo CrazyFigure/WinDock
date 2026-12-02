@@ -24,6 +24,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIIF_INFO, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod updates;
+
 use crate::config::{Config, DockItem, DockItems, Store};
 use crate::dock::icons::{IconCache, IconResult, IconWorker, DOCK_ICON_SRC_SIZE};
 use crate::dock::items::{self, FuncKind};
@@ -54,7 +56,6 @@ pub const WM_APP_IPC: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_COLOR: u32 = WM_APP + 32;
 pub const WM_APP_DOCK_COLOR: u32 = WM_APP + 33;
-pub const WM_APP_UPDATE: u32 = WM_APP + 50;
 pub const WM_APP_OVERLAY_DISMISS: u32 = WM_APP + 60;
 pub const WM_APP_OVERLAY_WHEEL: u32 = WM_APP + 61;
 pub const WM_APP_OVERLAY_KEY: u32 = WM_APP + 62;
@@ -851,7 +852,7 @@ pub struct App {
     pub dock_color_busy: bool,
     pub last_beat: Instant,
     pub menu_ctx: MenuCtx,
-    pub update_checked: bool,
+    pub update: updates::UpdateState,
     pub exiting: bool,
 }
 
@@ -997,7 +998,7 @@ pub fn run(open_settings: bool) -> i32 {
         dock_color_busy: false,
         last_beat: Instant::now(),
         menu_ctx: MenuCtx::None,
-        update_checked: false,
+        update: updates::UpdateState::new(Instant::now()),
         exiting: false,
     });
     let ptr = Box::into_raw(app);
@@ -1169,6 +1170,7 @@ impl App {
         self.context_menu.destroy();
         self.status_panel.destroy();
         self.window_preview.destroy();
+        self.update.close_prompt();
         if let Some(s) = self.settings.as_mut() {
             s.destroy();
         }
@@ -2843,11 +2845,8 @@ impl App {
             let gen = crate::dock::icons::current_generation();
             self.icons.trim_to(crate::dock::icons::ICON_BUDGET_BYTES / 2, gen);
         }
-        // 低频自动检测更新（启动 30 秒后一次）
-        if !self.update_checked && self.slow_ticks >= 30 && self.config.general.auto_check_update {
-            self.update_checked = true;
-            crate::update::spawn_check(self.hwnd);
-        }
+        // 处理更新进度、弹窗操作及到期的自动检查。
+        self.poll_updates();
     }
 
     fn memory_bytes() -> u64 {
@@ -2899,6 +2898,7 @@ impl App {
 
     /// 设置页实时预览：应用当前配置（不落盘）。`rebuild` 表示显示器集合或启用状态变化需重建双栏。
     pub fn apply_config(&mut self, rebuild: bool) {
+        self.update.sync_prompt(&self.config);
         if rebuild {
             self.rebuild_bars();
             return;
@@ -2945,11 +2945,6 @@ impl App {
         self.dock_items = items;
         let _ = self.store.save_dock_items(&self.dock_items);
         self.refresh_entries();
-    }
-
-    pub fn check_update_manual(&mut self) {
-        self.update_checked = true;
-        crate::update::spawn_check(self.hwnd);
     }
 
     // ---------- 设置辅助 ----------
@@ -3378,30 +3373,6 @@ impl App {
         // 安排 200ms 尾随状态复查，确保 Win+D 还原动画结束后前台与最大化态完整同步
         unsafe {
             let _ = SetTimer(self.hwnd, TIMER_MONITOR_SETTLE, 200, None);
-        }
-    }
-
-    pub fn on_update(&mut self, lparam: isize) {
-        let result = *unsafe { Box::from_raw(lparam as *mut crate::update::CheckResult) };
-        // 设置窗口打开时由「关于与更新」页接管结果；返回 true 表示需要立即退出以应用更新
-        if let Some(s) = self.settings.as_mut().filter(|s| s.is_open()) {
-            if s.on_update_result(result) {
-                self.quit();
-            }
-            return;
-        }
-        match result {
-            crate::update::CheckResult::Available(b) => {
-                self.notify_tray(&format!("新版本 {} 可用，打开「关于与更新」一键升级。", b.version));
-            }
-            crate::update::CheckResult::Failed(e) => crate::log::log(&format!("自动检查更新失败: {e}")),
-            crate::update::CheckResult::Latest => {}
-        }
-    }
-
-    fn on_update_progress(&mut self, progress: usize) {
-        if let Some(s) = self.settings.as_mut().filter(|s| s.is_open()) {
-            s.on_update_progress(progress);
         }
     }
 
@@ -5788,8 +5759,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             crate::win32::get_y_lparam(lparam.0),
         ),
         crate::topbar::WM_APP_APPBAR => {}
-        WM_APP_UPDATE => app.on_update(lparam.0),
-        crate::update::WM_APP_UPDATE_PROGRESS => app.on_update_progress(wparam.0),
+        crate::update::WM_APP_UPDATE_REQUEST => app.request_update(),
+        crate::update::prompt::WM_APP_UPDATE_PROMPT => app.handle_update_prompt(),
         WM_HOTKEY => app.on_hotkey(wparam.0 as i32),
         WM_TIMER => app.on_timer(wparam.0),
         WM_DISPLAYCHANGE => {
@@ -6514,7 +6485,7 @@ mod tests {
             dock_color_busy: false,
             last_beat: Instant::now(),
             menu_ctx: MenuCtx::None,
-            update_checked: false,
+            update: updates::UpdateState::new(Instant::now()),
             exiting: false,
         };
 
