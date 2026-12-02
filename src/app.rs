@@ -71,6 +71,10 @@ const TIMER_SLOW: usize = 2;
 const TIMER_EDGE: usize = 3;
 const TIMER_TRAY_CONTEXT: usize = 4;
 const TIMER_TRAY_FLASH: usize = 6;
+/// 以采样结束为起点安排空闲复查，避免等待整秒慢定时器的下一拍。
+const TRAY_FLASH_IDLE_MS: u32 = 1000;
+/// 有已确认的闪烁时提前复查原生画面，给两次任务栏借用之间留出空档。
+const TRAY_FLASH_RECHECK_DELAY: Duration = Duration::from_millis(450);
 /// Win+D 切换桌面或窗口还原动画结束后的状态复查定时器。
 const TIMER_MONITOR_SETTLE: usize = 7;
 /// 最大化窗口取色二次校验定时器（覆盖还原动画滞后导致首次采到壁纸残影的场景）。
@@ -1150,6 +1154,7 @@ impl App {
             let _ = KillTimer(self.hwnd, TIMER_FRAME);
             let _ = KillTimer(self.hwnd, TIMER_SLOW);
             let _ = KillTimer(self.hwnd, TIMER_EDGE);
+            let _ = KillTimer(self.hwnd, TIMER_TRAY_FLASH);
             let _ = KillTimer(self.hwnd, TIMER_MONITOR_SETTLE);
             let _ = KillTimer(self.hwnd, TIMER_COLOR_RECHECK);
             let _ = KillTimer(self.hwnd, TIMER_TOPBAR_LEAVE_SYNC);
@@ -1998,9 +2003,13 @@ impl App {
         // 从采样完成时刻重新计算冷却周期，防止连续采样长时间占用底部遮罩。
         self.last_tray_refresh = Some(Instant::now());
         self.apply_tray_snapshot(snapshot);
-        let (active, _) = self.tray_icons.advance_flash_frames();
+        let (active, changed) = self.tray_icons.advance_flash_frames();
         if active {
             unsafe { let _ = SetTimer(self.hwnd, TIMER_TRAY_FLASH, 85, None); }
+        } else if self.tracks_pinned_tray_notifications() {
+            unsafe { let _ = SetTimer(self.hwnd, TIMER_TRAY_FLASH, TRAY_FLASH_IDLE_MS, None); }
+        }
+        if changed {
             self.repaint_tray_frames();
         }
         if let Some(click) = queued_click {
@@ -2010,7 +2019,17 @@ impl App {
         }
     }
 
-    fn repaint_tray_frames(&mut self) {
+    /// 仅为顶部栏中固定的主托盘图标安排通知采样。
+    fn tracks_pinned_tray_notifications(&self) -> bool {
+        self.topbar_visible && !self.snap.fullscreen && self.topbars.first().is_some_and(|bar| {
+            bar.tray_items.iter().any(|item| {
+                !item.overflow && item.uia_key.is_some() && bar.pinned.contains(&item.key)
+            })
+        })
+    }
+
+    /// 闪烁帧变化只需重绘顶部栏，应用列表与布局沿用现有快照。
+    fn repaint_tray_frames(&self) {
         for bar in &self.topbars {
             if !bar.pinned.is_empty() {
                 invalidate(bar.hwnd);
@@ -2797,10 +2816,9 @@ impl App {
             }
             // 顶部固定的图标与收纳面板中的图标也需要跟随原生状态更新。
             let tracks_visible_icons = popover_open || !self.config.topbar.pinned_tray_keys.is_empty();
-            let samples_notifications = self.topbars.first().is_some_and(|bar| bar.tray_items.iter().any(|item| {
-                !item.overflow && item.uia_key.is_some() && bar.pinned.contains(&item.key)
-            }));
-            let poll_seconds = if taskbar_open { 2 } else if samples_notifications { 3 } else { 6 };
+            // 首次固定图标时先靠常规定时器发现，之后由闪烁定时器安排下一轮采样。
+            let samples_notifications = self.tracks_pinned_tray_notifications();
+            let poll_seconds = if samples_notifications { 1 } else if taskbar_open { 2 } else { 6 };
             let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= Duration::from_secs(poll_seconds));
             if (tracks_visible_icons || taskbar_open) && due && !foreground_has_menu()
                 && (taskbar_open || !self.dock_busy_for_tray_reveal())
@@ -3077,11 +3095,25 @@ impl App {
             }
             TIMER_TRAY_FLASH => {
                 let (active, changed) = self.tray_icons.advance_flash_frames();
+                let tracking = self.tracks_pinned_tray_notifications();
                 if !active {
-                    unsafe { let _ = KillTimer(self.hwnd, TIMER_TRAY_FLASH); }
+                    if !tracking {
+                        unsafe { let _ = KillTimer(self.hwnd, TIMER_TRAY_FLASH); }
+                    } else if changed {
+                        // 无法继续确认原生闪烁时，结束重放并回到空闲检查频率。
+                        unsafe { let _ = SetTimer(self.hwnd, TIMER_TRAY_FLASH, TRAY_FLASH_IDLE_MS, None); }
+                    }
                 }
-                if changed || !active {
+                if changed {
                     self.repaint_tray_frames();
+                }
+                // 活跃闪烁可以提前复查，后台采样仍让 Dock 交互和原生菜单优先。
+                let due = !active || self.last_tray_refresh.is_some_and(|last| last.elapsed() >= TRAY_FLASH_RECHECK_DELAY);
+                if tracking && due && self.tray_work.is_none()
+                    && !foreground_has_menu()
+                    && (!self.taskbar.active() || self.taskbar.temporary_show() || !self.dock_busy_for_tray_reveal())
+                {
+                    self.refresh_tray();
                 }
             }
             TIMER_MONITOR_SETTLE => {
@@ -5739,6 +5771,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
         }
         WM_APP_TRAY_COVER_ZORDER => app.raise_dock_above_tray_cover(),
+        crate::topbar::tray_mirror::WM_APP_TRAY_FLASH_CHANGED => app.repaint_tray_frames(),
         crate::topbar::tray_mirror::WM_APP_LIVE_ICON_CHANGED => app.redraw_shelf_views(),
         crate::topbar::panel::WM_APP_PANEL_DATA => app.on_panel_data(lparam.0),
         WM_APP_OVERLAY_DISMISS => app.on_overlay_dismiss(wparam.0),
