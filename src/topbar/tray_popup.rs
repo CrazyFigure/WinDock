@@ -1878,21 +1878,25 @@ mod tests {
     #[test]
     fn own_exclusion_and_external_occlusion_checks_work_together() {
         unsafe {
+            // 将两个测试窗口放到虚拟屏幕左侧并预留一个窗口宽度，避免桌面上的应用干扰遮挡判断。
+            let (width, height) = (200, 120);
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN) - 2 * width;
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let bounds = RECT {
-                left: 1600,
-                top: 860,
-                right: 1860,
-                bottom: 1020,
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
             };
             let target = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("Static"),
                 w!(""),
                 WS_POPUP | WS_VISIBLE,
-                1620,
-                880,
-                200,
-                120,
+                left,
+                top,
+                width,
+                height,
                 None,
                 None,
                 crate::win32::hinstance(),
@@ -1904,17 +1908,19 @@ mod tests {
                 w!("Static"),
                 w!(""),
                 WS_POPUP | WS_VISIBLE,
-                1610,
-                870,
-                220,
-                140,
+                left,
+                top,
+                width,
+                height,
                 None,
                 None,
                 crate::win32::hinstance(),
                 None,
             )
             .unwrap();
-            let _ = SetWindowPos(cover, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // 确保遮罩在目标上方，实际覆盖同进程置顶窗口应被跳过的场景。
+            SetWindowPos(cover, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            assert!(is_cover_above_any_visible(cover, &[target.0 as isize]));
 
             let mut aff_cover = 0u32;
             {
@@ -1922,7 +1928,7 @@ mod tests {
                 GetWindowDisplayAffinity(cover, &mut aff_cover).unwrap();
                 assert_eq!(aff_cover, WDA_EXCLUDEFROMCAPTURE.0);
                 // 自身进程创建的遮罩不应被判定为“外部窗口遮挡”
-                assert!(!is_occluded_by_external_window(target, RECT { left: 1640, top: 900, right: 1680, bottom: 940 }));
+                assert!(!is_occluded_by_external_window(target, bounds));
             }
             GetWindowDisplayAffinity(cover, &mut aff_cover).unwrap();
             assert_eq!(aff_cover, WDA_NONE.0);
