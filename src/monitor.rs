@@ -1093,10 +1093,17 @@ pub fn dock_backdrop_windows(cap_screen: RECT) -> Vec<HWND> {
 
 /// 判断窗口是否为可切换的普通顶层应用窗口（复用已获取的类名避免重复查询）。
 fn is_app_window_with_class(hwnd: HWND, class: &str) -> bool {
+    (unsafe { IsWindowVisible(hwnd).as_bool() }) && is_app_window_kind(hwnd, class)
+}
+
+/// 已确认的应用窗口可在隐藏时恢复。菜单、提示和辅助窗不参与恢复。
+pub(crate) fn is_restorable_app_window(hwnd: HWND) -> bool {
+    (unsafe { IsWindow(hwnd).as_bool() && GetAncestor(hwnd, GA_ROOT) == hwnd })
+        && is_app_window_kind(hwnd, &class_name(hwnd))
+}
+
+fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return false;
-        }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if ex & WS_EX_TOOLWINDOW.0 != 0 || ex & WS_EX_NOACTIVATE.0 != 0 {
             return false;

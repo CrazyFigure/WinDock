@@ -14,8 +14,10 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, GetDC, GdiFlush, MonitorFromRect, ReleaseDC, CAPTUREBLT, MONITOR_DEFAULTTONEAREST,
     SRCCOPY,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::taskbar::{canonical_exe_lower, is_explorer_window, process_image, window_pid};
@@ -33,11 +35,23 @@ pub(crate) fn cover_active() -> bool {
     ACTIVE_COVERS.load(Ordering::Acquire) > 0
 }
 
+fn last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    unsafe { GetLastInputInfo(&mut info).as_bool() }.then_some(info.dwTime)
+}
+
+/// 后台借用只在用户暂停输入后开始，键盘、滚轮和触控共用 Windows 的会话输入时间。
+pub(crate) fn input_idle_for(milliseconds: u32) -> bool {
+    last_input_tick().is_none_or(|tick| unsafe { GetTickCount() }.wrapping_sub(tick) >= milliseconds)
+}
+
 /// 可立即唤醒等待线程的轻量取消信号，确保 Dock 交互或鼠标移入底部时毫秒级中断后台托盘采样。
 pub(crate) struct CancelSignal {
     canceled: AtomicBool,
     lock: Mutex<bool>,
     cv: Condvar,
+    input_tick: Option<u32>,
+    foreground: Option<isize>,
 }
 
 impl CancelSignal {
@@ -46,7 +60,14 @@ impl CancelSignal {
             canceled: AtomicBool::new(false),
             lock: Mutex::new(false),
             cv: Condvar::new(),
+            input_tick: None,
+            foreground: None,
         }
+    }
+
+    /// 采样中的新输入会使屏幕截图过时，不安装额外的全局键盘钩子。
+    pub fn for_background_capture() -> Self {
+        Self { input_tick: last_input_tick(), foreground: external_foreground(unsafe { GetForegroundWindow() }), ..Self::new() }
     }
 
     pub fn cancel(&self) {
@@ -59,23 +80,44 @@ impl CancelSignal {
 
     pub fn is_canceled(&self) -> bool {
         self.canceled.load(Ordering::Acquire)
+            || self.input_tick.is_some_and(|start| last_input_tick().is_some_and(|current| start != current))
+            || self.foreground.is_some_and(|start| {
+                // 在采样线程检测切窗，避免等待主线程重新枚举整个桌面。
+                let current = unsafe { GetForegroundWindow() };
+                current.0 as isize != start && external_foreground(current).is_some()
+            })
     }
 
     /// 挂起至超时或收到取消信号，返回当前是否已被取消。
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        if self.is_canceled() {
-            return true;
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *guard || self.is_canceled() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let interval = if self.input_tick.is_some() || self.foreground.is_some() {
+                remaining.min(Duration::from_millis(12))
+            } else {
+                remaining
+            };
+            (guard, _) = self.cv.wait_timeout(guard, interval).unwrap_or_else(|e| e.into_inner());
         }
-        if timeout.is_zero() {
-            return false;
-        }
-        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard {
-            return true;
-        }
-        let (guard, _) = self.cv.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
-        *guard || self.is_canceled()
     }
+}
+
+/// Explorer 的原生托盘和 WinDock 自己的浮层不会改变原先截图所属的应用。
+fn external_foreground(hwnd: HWND) -> Option<isize> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let class = class_name(hwnd);
+    (!crate::monitor::is_our_window(&class) && !crate::monitor::is_transient_tray_or_popup_class(&class))
+        .then_some(hwnd.0 as isize)
 }
 
 /// 托盘遮罩需要协同保护的底部浮窗上下文（截屏时排除、显示期间始终置于遮罩上方）。
@@ -91,7 +133,11 @@ pub(crate) struct CoverContext {
 pub(super) struct DesktopCover {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+    cancel_cleanup: Arc<Mutex<Option<CancelCleanup>>>,
 }
+
+/// 已借用的窗口只由当前交互负责收回。返回值表示撤掉遮罩前是否还需要等原生窗口隐藏。
+type CancelCleanup = Box<dyn FnOnce() -> bool + Send>;
 
 // 只在遮罩线程内处理，唤出与 Z 序同步请求不会派发给任何其他窗口。
 const WM_WAKE_TRAY: u32 = WM_APP + 1;
@@ -107,10 +153,13 @@ impl DesktopCover {
     ) -> Option<Self> {
         let owner = owner.0 as isize;
         let (ready, status) = mpsc::channel();
+        let cancel_cleanup: Arc<Mutex<Option<CancelCleanup>>> = Arc::new(Mutex::new(None));
+        let cleanup = cancel_cleanup.clone();
         let thread = thread::Builder::new()
             .name("tray-cover".into())
             .spawn(move || {
-                let Some(window) = CoverWindow::new(HWND(owner as *mut _), bounds, pass_through, ctx, cancel) else {
+                let owner = HWND(owner as *mut _);
+                let Some(window) = CoverWindow::new(owner, bounds, pass_through, ctx, cancel.clone()) else {
                     return;
                 };
                 unsafe {
@@ -120,6 +169,8 @@ impl DesktopCover {
                     let mut msg = MSG::default();
                     let mut wake = None;
                     let mut wake_timer = 0;
+                    let mut cancel_timer = cancel.as_ref().map_or(0, |_| SetTimer(None, 0, 15, None));
+                    let mut wait_owner_hidden = None;
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         match msg.message {
                             WM_WAKE_TRAY if wake.is_none() => {
@@ -131,6 +182,19 @@ impl DesktopCover {
                             }
                             WM_SYNC_ZORDER => {
                                 window.enforce_zorder();
+                            }
+                            WM_TIMER if cancel_timer != 0 && msg.wParam.0 == cancel_timer => {
+                                if wait_owner_hidden.is_none() && cancel.as_ref().is_some_and(|signal| signal.is_canceled()) {
+                                    let action = cleanup.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                    wait_owner_hidden = action.map(|hide| hide());
+                                }
+                                if wait_owner_hidden.is_some_and(|wait| !wait || !crate::taskbar::is_visible(owner)) {
+                                    // UIA 或截图工作线程可能还在等 Windows，遮罩线程先结束已借用的画面。
+                                    let _ = DwmFlush();
+                                    let _ = ShowWindow(window.hwnd, SW_HIDE);
+                                    let _ = KillTimer(None, cancel_timer);
+                                    cancel_timer = 0;
+                                }
                             }
                             WM_TIMER if wake_timer != 0 && msg.wParam.0 == wake_timer => {
                                 let _ = KillTimer(None, wake_timer);
@@ -147,6 +211,9 @@ impl DesktopCover {
                     if wake_timer != 0 {
                         let _ = KillTimer(None, wake_timer);
                     }
+                    if cancel_timer != 0 {
+                        let _ = KillTimer(None, cancel_timer);
+                    }
                 }
             })
             .ok()?;
@@ -154,7 +221,13 @@ impl DesktopCover {
         Some(Self {
             thread_id,
             thread: Some(thread),
+            cancel_cleanup,
         })
+    }
+
+    /// 原生窗口的显示请求已发出后才启用收回动作，取消时不会留下晚到的显示请求。
+    pub fn hide_borrowed_on_cancel(&self, hide: impl FnOnce() -> bool + Send + 'static) {
+        *self.cancel_cleanup.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hide));
     }
 
     /// 用 WinDock 自己的临时任务栏按钮请求展开，不激活 Explorer 或移动光标。
@@ -747,6 +820,25 @@ pub(super) fn taskbar_cover(
     DesktopCover::new(tray, revealed_bounds(bounds, screen), pass_through, ctx, cancel)
 }
 
+/// Explorer 展开溢出面板时可能重新对齐托盘箭头。预留一个槽位的移动范围，遮住首次合成帧。
+pub(super) fn overflow_cover(
+    window: HWND,
+    pass_through: bool,
+    ctx: CoverContext,
+    cancel: Option<Arc<CancelSignal>>,
+) -> Option<DesktopCover> {
+    let mut bounds = RECT::default();
+    unsafe { GetWindowRect(window, &mut bounds).ok()? };
+    let screen = monitor_of_window(window)?.rect;
+    let mut bounds = revealed_bounds(bounds, screen);
+    let margin = crate::win32::dp(48, crate::win32::window_dpi(window));
+    bounds.left = (bounds.left - margin).max(screen.left);
+    bounds.right = (bounds.right + margin).min(screen.right);
+    bounds.top = (bounds.top - margin).max(screen.top);
+    bounds.bottom = (bounds.bottom + margin).min(screen.bottom);
+    DesktopCover::new(window, bounds, pass_through, ctx, cancel)
+}
+
 fn revealed_bounds(bounds: RECT, screen: RECT) -> RECT {
     let width = (bounds.right - bounds.left).min(screen.right - screen.left);
     let height = (bounds.bottom - bounds.top).min(screen.bottom - screen.top);
@@ -1007,6 +1099,26 @@ fn align_menu_to_anchor(hwnd: HWND, anchor: RECT) -> Option<(RECT, bool)> {
 /// 在异步布局稳定期内持续将自定义菜单约束在顶部栏锚点下方，防止应用首帧重算坐标将其拖回底部。
 pub(crate) fn keep_menu_at_anchor(hwnd: HWND, anchor: RECT) {
     let _ = align_menu_to_anchor(hwnd, anchor);
+}
+
+/// 顶栏左键结束已追踪的菜单循环，避免下一次激活落到旧菜单。
+pub(crate) fn dismiss_tray_menu(hwnd: HWND) {
+    if window_popup_kind(hwnd).is_none() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return;
+    }
+    unsafe {
+        // 原生菜单由其线程中的菜单宿主接收 WM_CANCELMODE。
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok() && !info.hwndMenuOwner.0.is_null() {
+            let _ = PostMessageW(info.hwndMenuOwner, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
+        let _ = PostMessageW(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        // Qt 等自绘菜单支持 Escape。定向发送，避免把按键交给正在切换的其他应用。
+        let esc = WPARAM(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as usize);
+        let _ = PostMessageW(hwnd, WM_KEYDOWN, esc, LPARAM(1));
+        let _ = PostMessageW(hwnd, WM_KEYUP, esc, LPARAM(0xc000_0001u32 as isize));
+    }
 }
 
 pub(super) struct MenuPlacement {

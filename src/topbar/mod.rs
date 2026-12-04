@@ -1100,6 +1100,7 @@ mod tests {
             native_tip: None,
             uia_key: None,
             registration: None,
+            legacy_slot: None,
             legacy_keys: Vec::new(),
             overflow: false,
             app_exe: None,

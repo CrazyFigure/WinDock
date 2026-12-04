@@ -51,6 +51,14 @@ impl Registration {
         format!("tray:{}", self.id)
     }
 
+    /// 旧式 UID 图标同时保留 Windows 的设置键和当前回调的实例键，供顶部固定位置恢复。
+    pub fn legacy_slot(&self) -> Option<(u64, u64)> {
+        let (hwnd, _, guid) = self.identity;
+        let pid = self.owner_pid?;
+        (hwnd != 0 && guid == GUID::zeroed())
+            .then(|| (self.settings_id, legacy_instance_id(self.settings_id, (hwnd, pid))))
+    }
+
     pub fn title(&self) -> &str {
         self.names
             .first()
@@ -525,6 +533,11 @@ fn legacy_icon_id(id: u64, primary: (isize, u32), owner: (isize, u32)) -> u64 {
     if owner == primary {
         return id;
     }
+    legacy_instance_id(id, owner)
+}
+
+/// 同一回调即使成为当前唯一的 UID 图标，也能认领之前保存的实例键。
+fn legacy_instance_id(id: u64, owner: (isize, u32)) -> u64 {
     crate::win32::fnv1a64(format!("tray-callback:{id}:{}:{}", owner.0, owner.1).as_bytes())
 }
 

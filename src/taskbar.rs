@@ -21,8 +21,9 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, ABS_AUTOHIDE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, ShowWindowAsync,
-    SW_HIDE, SW_SHOWNA, EVENT_OBJECT_SHOW,
+    FindWindowW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
+    ShowWindowAsync, EVENT_OBJECT_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
 };
 
 use crate::config::Store;
@@ -540,10 +541,15 @@ impl TrayPeek {
             return false;
         }
         if visible {
-            show_window(self.hwnd());
-        } else {
-            hide_window(self.hwnd());
+            // 托盘采样借用窗口时沿用 Explorer 当前 Z 序，避免把它的跟随遮罩抬到 Dock 上方。
+            return unsafe {
+                SetWindowPos(
+                    self.hwnd(), None, 0, 0, 0, 0,
+                    SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                ).is_ok()
+            };
         }
+        hide_window(self.hwnd());
         true
     }
 }
