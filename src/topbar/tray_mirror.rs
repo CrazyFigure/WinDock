@@ -278,6 +278,10 @@ pub struct TraySnapshot {
     registered: Option<Vec<TrayItem>>,
     generation: u64,
     icons_changed: bool,
+    /// 本轮刷新是否因取消信号提前中止。
+    pub(crate) canceled: bool,
+    /// 本轮是否完成过溢出面板的稳定抓图。
+    pub(crate) overflow_captured: bool,
 }
 
 impl TraySnapshot {
@@ -445,16 +449,16 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             let Some(tray) = primary_taskbar() else { return TraySnapshot::default() };
             let registered = read_registrations(tray, &cache, generation, stop);
             if stop() {
-                return TraySnapshot::default();
+                return TraySnapshot { canceled: true, ..Default::default() };
             }
             let reveal = if let Some(peek) = peek {
                 // 后台采样遮罩不启用鼠标透传，并绑定取消信号以在鼠标移入底部时瞬间退出。
                 let Some(reveal) = TrayReveal::start(peek, true, false, cover_ctx.clone(), Some(cancel.clone())) else {
-                    return TraySnapshot::default();
+                    return TraySnapshot { canceled: stop(), ..Default::default() };
                 };
                 wait_until_cancel(&cancel, || unsafe { IsWindowVisible(tray).as_bool() });
                 if stop() {
-                    return TraySnapshot::default();
+                    return TraySnapshot { canceled: true, ..Default::default() };
                 }
                 if let Some(cover) = reveal.cover.as_ref() {
                     cover.sync_zorder();
@@ -465,7 +469,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             };
             let (mut main, mut overflow) = scan_buttons(uia, tray);
             if stop() {
-                return TraySnapshot::default();
+                return TraySnapshot { canceled: true, ..Default::default() };
             }
             if main.as_ref().is_none_or(Vec::is_empty) {
                 if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
@@ -481,7 +485,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                 }
             }
             if stop() {
-                return TraySnapshot::default();
+                return TraySnapshot { canceled: true, ..Default::default() };
             }
             if let Some(registered) = registered.as_deref() {
                 let overflow_win = overflow_window(tray, true);
@@ -493,7 +497,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                 }
             }
             if stop() {
-                return TraySnapshot::default();
+                return TraySnapshot { canceled: true, ..Default::default() };
             }
             let covered = reveal.is_some();
             let overflow_win = overflow.as_ref().and_then(|_| overflow_window(tray, true));
@@ -510,10 +514,11 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             );
             let mut hidden = None;
             if (read_overflow || watch_overflow) && overflow.as_ref().is_none_or(Vec::is_empty) && !stop() {
-                if let Some((popup, buttons, live_changed)) = read_hidden_overflow(
+                if let Some((popup, buttons, overflow_captured, live_changed)) = read_hidden_overflow(
                     uia, tray, registered.as_deref(), &cache, generation, cover_ctx, &cancel, read_overflow,
                 )
                 {
+                    snapshot.overflow_captured |= overflow_captured;
                     snapshot.icons_changed |= live_changed;
                     snapshot.overflow = Some(buttons.iter().map(|button| button.item.clone()).collect());
                     hidden = Some(popup);
@@ -527,8 +532,11 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                     &pinned, &cache, &cancel, generation,
                 );
             }
+            if stop() {
+                snapshot.canceled = true;
+            }
             snapshot
-        }).unwrap_or_default();
+        }).unwrap_or_else(|| TraySnapshot { canceled: stop(), ..Default::default() });
         IN_FLIGHT.store(false, Ordering::SeqCst);
         post_result(HWND(target as *mut _), WM_APP_TRAY_ITEMS, snapshot);
     });
@@ -874,7 +882,7 @@ fn read_hidden_overflow(
     cover_ctx: CoverContext,
     cancel: &Arc<CancelSignal>,
     explicit: bool,
-) -> Option<(HiddenOverflow, Vec<NativeButton>, bool)> {
+) -> Option<(HiddenOverflow, Vec<NativeButton>, bool, bool)> {
     let expected = registered.map_or(1, |entries| entries.iter().filter(|entry| entry.overflow).count().max(1));
     let open = |activate| {
         let popup = HiddenOverflow::open(uia, tray, cover_ctx.clone(), Some(cancel.clone()), activate)?;
@@ -902,12 +910,16 @@ fn read_hidden_overflow(
         }
         Some((popup, buttons))
     };
-    // 已初始化的面板延续前台焦点。Explorer 释放面板后，只在低频补抓时重新初始化。
+    // 已初始化的面板延续前台焦点。Explorer 释放面板后，只在低频补抓时重新初始化，被取消时不记入冷却。
     let (popup, mut buttons) = open(false).or_else(|| {
-        if cancel.is_canceled() || (!explicit && (!tray_popup::input_idle_for(900) || !cache.allow_overflow_initialization())) {
+        if cancel.is_canceled() || (!explicit && (!tray_popup::input_idle_for(900) || !cache.can_initialize_overflow())) {
             return None;
         }
-        open(true).or_else(|| (!cancel.is_canceled()).then(|| open(true)).flatten())
+        let opened = open(true).or_else(|| (!cancel.is_canceled()).then(|| open(true)).flatten());
+        if !cancel.is_canceled() {
+            cache.mark_overflow_initialized();
+        }
+        opened
     })?;
     popup.restore_foreground();
     let live_rects = registered
@@ -918,9 +930,14 @@ fn read_hidden_overflow(
         associate_buttons(None, Some(&mut buttons), registered, &live_rects, &tips);
         cache.record_learned_tips(&buttons);
     }
-    // 主动刷新稳定采一张全图。后台复查的静态图和通知帧由同一次采样更新。
-    let live_changed = explicit && capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel), None);
-    Some((popup, buttons, live_changed))
+    // 主动刷新稳定采一张全图；后台通知采样路径则先刷新一次最新图片坐标避免滑入动画坐标偏移。
+    let (overflow_captured, live_changed) = if explicit {
+        capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel), None)
+    } else {
+        refresh_button_image_rects(uia, &mut buttons);
+        (false, false)
+    };
+    Some((popup, buttons, overflow_captured, live_changed))
 }
 
 /// 悬停读取隐藏区时用遮罩挡住系统面板，并在 Explorer 接管焦点后归还给原窗口。
@@ -1354,6 +1371,7 @@ fn wait_cancelable(cancel: Option<&CancelSignal>, ms: u64) -> bool {
 }
 
 /// 截取溢出区原生图标像素并更新为 `Live` 缓存：通过排除 WinDock 自有遮罩窗口零闪烁直采屏幕上的真实 XAML 图标。
+/// 返回 `(captured_stable_frame, icons_changed)`。
 fn capture_overflow_buttons(
     uia: &IUIAutomation,
     overflow_hwnd: HWND,
@@ -1362,30 +1380,30 @@ fn capture_overflow_buttons(
     generation: u64,
     cancel: Option<&CancelSignal>,
     sampled_keys: Option<&HashSet<String>>,
-) -> bool {
+) -> (bool, bool) {
     if buttons.is_empty() || overflow_hwnd.0.is_null() {
-        return false;
+        return (false, false);
     }
     if cancel.is_some_and(|sig| sig.is_canceled()) {
-        return false;
+        return (false, false);
     }
     let mut bounds = RECT::default();
     if unsafe { GetWindowRect(overflow_hwnd, &mut bounds).is_err() }
         || bounds.right <= bounds.left
         || bounds.bottom <= bounds.top
     {
-        return false;
+        return (false, false);
     }
 
-    // 等待溢出面板稳定。采样失效或画面一直变化时保留上一张完整图标。
-    if wait_cancelable(cancel, 110) {
-        return false;
+    // 短暂缓冲后连续比对两帧画面，确保溢出区已过淡入动画且不拖延首屏同步。
+    if wait_cancelable(cancel, 35) {
+        return (false, false);
     }
     let mut captured = None;
     let mut prev_hash = None;
-    for step in 0..4 {
+    for step in 0..6 {
         if cancel.is_some_and(|sig| sig.is_canceled()) || !surface_on_screen(overflow_hwnd) {
-            return false;
+            return (false, false);
         }
         refresh_button_image_rects(uia, buttons);
         if unsafe { GetWindowRect(overflow_hwnd, &mut bounds).is_ok() }
@@ -1402,17 +1420,19 @@ fn capture_overflow_buttons(
                 prev_hash = Some(hash);
             }
         }
-        if step < 3 && wait_cancelable(cancel, 40) {
-            return false;
+        if step < 5 && wait_cancelable(cancel, 35) {
+            return (false, false);
         }
     }
     let Some((bounds, dib)) = captured else {
-        return false;
+        return (false, false);
     };
 
     let mut icons_changed = false;
+    let mut completed = true;
     for button in buttons.iter() {
         if cancel.is_some_and(|sig| sig.is_canceled()) {
+            completed = false;
             break;
         }
         if sampled_keys.is_some_and(|keys| keys.contains(&button.item.key)) {
@@ -1437,7 +1457,7 @@ fn capture_overflow_buttons(
             icons_changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
         }
     }
-    icons_changed
+    (completed, icons_changed)
 }
 
 /// 图像与一像素背景边界必须完整落在面板内，UIA 返回滑动中的半截图像时跳过采样。
@@ -1481,11 +1501,22 @@ fn collect_snapshot(
             })
             .collect()
     });
+    let mut overflow_captured = false;
     if let (Some(buttons), Some(hwnd)) = (overflow.as_deref_mut(), overflow_win) {
-        icons_changed |= capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None, sampled_keys);
+        let (captured, changed) = capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None, sampled_keys);
+        overflow_captured |= captured;
+        icons_changed |= changed;
     }
     let overflow = overflow.map(|buttons| buttons.iter().map(|b| b.item.clone()).collect());
-    TraySnapshot { main, overflow, registered: registrations_as_items(registered), generation, icons_changed }
+    TraySnapshot {
+        main,
+        overflow,
+        registered: registrations_as_items(registered),
+        generation,
+        icons_changed,
+        canceled: false,
+        overflow_captured,
+    }
 }
 
 fn capture_button(button: &NativeButton, covered: bool, printed: &mut Option<Option<(RECT, DibTarget)>>) -> Option<IconPixels> {
@@ -1621,6 +1652,8 @@ struct FlashSample {
     latest: Option<FlashFrame>,
     pattern: Option<FlashPattern>,
     last_visible: Option<IconPixels>,
+    /// 连续两拍出现同一有效非空帧时的像素哈希，用于提前升级 Live 缓存。
+    stable_visible_hash: Option<u64>,
 }
 
 impl FlashSample {
@@ -1628,8 +1661,14 @@ impl FlashSample {
     fn observe(&mut self, pixels: IconPixels, blank: bool, since: Instant) -> Option<&FlashPattern> {
         let hash = fnv1a64(&pixels.px);
         if self.latest.as_ref().is_some_and(|last| last.hash == hash) {
+            if !blank && self.latest.as_ref().is_some_and(|last| !last.blank) {
+                self.stable_visible_hash = Some(hash);
+            } else {
+                self.stable_visible_hash = None;
+            }
             return None;
         }
+        self.stable_visible_hash = None;
         if !blank {
             self.last_visible = Some(pixels.clone());
         }
@@ -1642,6 +1681,11 @@ impl FlashSample {
             });
         self.previous = self.latest.replace(frame);
         self.pattern.as_ref()
+    }
+
+    /// 判断当前是否已连续两拍稳定观测到同一有效非空图标。
+    fn is_stable_visible(&self) -> bool {
+        self.stable_visible_hash.is_some()
     }
 
     /// 当前画面持续超过预期切换时刻时，说明本轮看到的动画已停下。
@@ -1688,7 +1732,9 @@ fn sample_flashing(
                         if !surface_on_screen(window) || unsafe { GetWindowRect(window, &mut bounds).is_err() } {
                             return None;
                         }
-                        tray_popup::capture_screen_excluding_own(bounds).map(|dib| (bounds, dib))
+                        tray_popup::capture_screen_excluding_own(bounds)
+                            .map(|dib| (bounds, dib))
+                            .or_else(|| print_surface(window))
                     }).as_ref()?;
                     let area = complete_overflow_icon_area(button.image_rect, button.button_rect, *bounds)?;
                     if tray_popup::is_occluded_by_external_window(window, area) {
@@ -1713,8 +1759,15 @@ fn sample_flashing(
                 }
                 Some(_) => continue,
             };
-            if let Some(pattern) = sample.observe(pixels, is_blank, Instant::now()) {
+            let pattern_updated = if let Some(pattern) = sample.observe(pixels.clone(), is_blank, Instant::now()) {
                 changed |= cache.update_flash_pattern(&button.item.key, pattern);
+                true
+            } else {
+                false
+            };
+            if !pattern_updated && !is_blank && sample.is_stable_visible() && !cache.is_live(&button.item.key) {
+                // 连续两拍有效画面一致且尚未拥有实时图时立即升级为 Live，避免等待整轮结束或中途取消丢失
+                changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
             }
         }
         if changed {
@@ -2207,14 +2260,16 @@ impl Default for TrayIconCache {
 }
 
 impl TrayIconCache {
-    /// 原生面板被 Explorer 重新创建时按需初始化，同时限制后台借用焦点的频率。
-    fn allow_overflow_initialization(&self) -> bool {
+    /// 判断溢出面板是否已过冷却期，允许后台按需初始化（不提前写入冷却时间）。
+    pub(crate) fn can_initialize_overflow(&self) -> bool {
+        let last = self.last_overflow_initialization.lock().unwrap_or_else(|error| error.into_inner());
+        last.is_none_or(|time| time.elapsed() >= Duration::from_secs(8))
+    }
+
+    /// 记录一次未被取消的溢出面板初始化尝试，限制后续后台借用焦点的频率。
+    pub(crate) fn mark_overflow_initialized(&self) {
         let mut last = self.last_overflow_initialization.lock().unwrap_or_else(|error| error.into_inner());
-        if last.is_some_and(|time| time.elapsed() < Duration::from_secs(8)) {
-            return false;
-        }
         *last = Some(Instant::now());
-        true
     }
 
     pub(crate) fn remember_invoked_window(&self, id: u64, handle: isize, pid: u32) {
@@ -3077,6 +3132,7 @@ mod tests {
             registered: Some(vec![bound.clone()]),
             generation: 2,
             icons_changed: false,
+            ..Default::default()
         };
         assert!(snap.apply(&mut items, &mut gen));
         assert_eq!(items.len(), 1);
@@ -3120,5 +3176,42 @@ mod tests {
         assert!(!cache.is_live(key));
         assert!(cache.insert_if_changed(key, gray_px.clone(), 5));
         assert_eq!(cache.get(key).unwrap().px.as_slice(), gray_px.px.as_slice());
+    }
+
+    #[test]
+    fn flash_sample_marks_two_consecutive_visible_frames_as_stable_without_triggering_on_blank() {
+        let start = Instant::now();
+        let mut sample = FlashSample::default();
+        let blank = flash_pixels(0);
+        let icon_a = flash_pixels(10);
+        let icon_b = flash_pixels(20);
+
+        // 连续两帧空帧不触发稳定有效图标判定
+        assert!(sample.observe(blank.clone(), true, start).is_none());
+        assert!(!sample.is_stable_visible());
+        assert!(sample.observe(blank, true, start + Duration::from_millis(125)).is_none());
+        assert!(!sample.is_stable_visible());
+
+        // 单帧有效画面尚未稳定，连续两拍相同有效画面立即判定稳定
+        assert!(sample.observe(icon_a.clone(), false, start + Duration::from_millis(250)).is_none());
+        assert!(!sample.is_stable_visible());
+        assert!(sample.observe(icon_a.clone(), false, start + Duration::from_millis(375)).is_none());
+        assert!(sample.is_stable_visible());
+
+        // 图标切换到另一帧（闪烁或状态变更）时清除稳定标记，直到新画面连续两拍稳定
+        assert!(sample.observe(icon_b.clone(), false, start + Duration::from_millis(500)).is_none());
+        assert!(!sample.is_stable_visible());
+        assert!(sample.observe(icon_b, false, start + Duration::from_millis(625)).is_none());
+        assert!(sample.is_stable_visible());
+    }
+
+    #[test]
+    fn overflow_initialization_cooldown_only_activates_after_explicit_mark() {
+        let cache = TrayIconCache::default();
+        assert!(cache.can_initialize_overflow());
+        // 仅检查状态不会进入冷却（模拟被取消的初始化尝试）
+        assert!(cache.can_initialize_overflow());
+        cache.mark_overflow_initialized();
+        assert!(!cache.can_initialize_overflow());
     }
 }

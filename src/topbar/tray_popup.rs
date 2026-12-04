@@ -70,6 +70,14 @@ impl CancelSignal {
         Self { input_tick: last_input_tick(), foreground: external_foreground(unsafe { GetForegroundWindow() }), ..Self::new() }
     }
 
+    /// 主动或首屏补采只监听显式取消、鼠标移入遮罩区与外部切窗，避免正常移动鼠标轻抖即中断首次抓图。
+    pub fn for_explicit_capture() -> Self {
+        Self {
+            foreground: external_foreground(unsafe { GetForegroundWindow() }),
+            ..Self::new()
+        }
+    }
+
     pub fn cancel(&self) {
         if !self.canceled.swap(true, Ordering::SeqCst) {
             let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
