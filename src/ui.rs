@@ -70,13 +70,19 @@ pub fn is_dark_monochrome_icon(icon: &IconPixels) -> bool {
     if total == 0 || icon.px.len() < total * 4 {
         return false;
     }
-    // 对高分辨率图标按步长采样，单次检测仅数百像素、微秒级开销
+    // 对高分辨率图标按步长采样，同步统计全可见像素与高不透明主干像素以兼容含半透明抗锯齿边的细线稿
     let step = (total / 512).max(1);
     let mut trans = 0usize;
     let mut sampled = 0usize;
     let mut vis_w = 0.0f32;
     let mut luma_sum = 0.0f32;
-    let mut bright_or_color = 0.0f32;
+    let mut bright_w = 0.0f32;
+    let mut color_w = 0.0f32;
+    let mut core_w = 0.0f32;
+    let mut core_luma_sum = 0.0f32;
+    let mut core_bright_w = 0.0f32;
+    let mut core_very_bright_w = 0.0f32;
+    let mut core_color_w = 0.0f32;
     let px = icon.px.as_slice();
     let mut idx = 0usize;
     while idx < total {
@@ -95,8 +101,24 @@ pub fn is_dark_monochrome_icon(icon: &IconPixels) -> bool {
             let w = af / 255.0;
             vis_w += w;
             luma_sum += luma * w;
-            if luma > 0.42 || sat > 0.24 {
-                bright_or_color += w;
+            if luma > 0.45 {
+                bright_w += w;
+            }
+            if sat > 0.24 {
+                color_w += w;
+            }
+            if a >= 150 {
+                core_w += w;
+                core_luma_sum += luma * w;
+                if luma > 0.42 {
+                    core_bright_w += w;
+                }
+                if luma > 0.72 {
+                    core_very_bright_w += w;
+                }
+                if sat > 0.22 {
+                    core_color_w += w;
+                }
             }
         }
         idx += step;
@@ -106,8 +128,92 @@ pub fn is_dark_monochrome_icon(icon: &IconPixels) -> bool {
     }
     let trans_ratio = trans as f32 / sampled as f32;
     let avg_luma = luma_sum / vis_w;
-    let bright_ratio = bright_or_color / vis_w;
-    trans_ratio > 0.12 && avg_luma < 0.34 && bright_ratio < 0.18
+    let bright_ratio = bright_w / vis_w;
+    let color_ratio = color_w / vis_w;
+    let core_frac = core_w / vis_w;
+    let core_avg_luma = if core_w > 0.0 { core_luma_sum / core_w } else { 1.0 };
+    let core_bright_ratio = if core_w > 0.0 { core_bright_w / core_w } else { 1.0 };
+    let core_very_bright_ratio = if core_w > 0.0 { core_very_bright_w / core_w } else { 0.0 };
+    let core_color_ratio = if core_w > 0.0 { core_color_w / core_w } else { 1.0 };
+
+    trans_ratio > 0.10
+        && color_ratio < 0.16
+        && (core_w <= 0.5 || core_color_ratio < 0.12)
+        && core_very_bright_ratio < 0.16
+        && ((avg_luma < 0.36 && bright_ratio < 0.22)
+            || (core_frac >= 0.25 && core_avg_luma < 0.30 && core_bright_ratio < 0.16 && avg_luma < 0.48))
+}
+
+/// 判断彩色/混合透明图标的外轮廓是否主要为极暗色（如 QQ 企鹅黑轮廓、暗边剪影），
+/// 在深色顶栏下需绕暗色轮廓补充柔和浅色微光以保证辨识度，同时保留彩色主体。
+pub fn needs_dark_bg_rim_glow(icon: &IconPixels) -> bool {
+    let iw = icon.w as usize;
+    let ih = icon.h as usize;
+    let total = iw.saturating_mul(ih);
+    if total == 0 || icon.px.len() < total * 4 {
+        return false;
+    }
+    let step = (iw.max(ih) / 32).max(1);
+    let gw = (iw + step - 1) / step;
+    let gh = (ih + step - 1) / step;
+    let px = icon.px.as_slice();
+    let alpha_at = |gx: usize, gy: usize| -> u8 {
+        let x = (gx * step).min(iw - 1);
+        let y = (gy * step).min(ih - 1);
+        px[(y * iw + x) * 4 + 3]
+    };
+
+    let mut sampled = 0usize;
+    let mut trans = 0usize;
+    let mut edge_w = 0usize;
+    let mut dark_edge_w = 0usize;
+    for gy in 0..gh {
+        let y = (gy * step).min(ih - 1);
+        for gx in 0..gw {
+            let x = (gx * step).min(iw - 1);
+            let off = (y * iw + x) * 4;
+            let a = px[off + 3];
+            sampled += 1;
+            if a <= 20 {
+                trans += 1;
+                continue;
+            }
+            if a < 140 {
+                continue;
+            }
+            let mut is_outer_edge = gx == 0 || gx + 1 == gw || gy == 0 || gy + 1 == gh;
+            if !is_outer_edge {
+                'nbr: for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        if alpha_at((gx as i32 + dx) as usize, (gy as i32 + dy) as usize) < 70 {
+                            is_outer_edge = true;
+                            break 'nbr;
+                        }
+                    }
+                }
+            }
+            if is_outer_edge {
+                edge_w += 1;
+                let af = a as f32;
+                let b = (px[off] as f32 / af).clamp(0.0, 1.0);
+                let g = (px[off + 1] as f32 / af).clamp(0.0, 1.0);
+                let r = (px[off + 2] as f32 / af).clamp(0.0, 1.0);
+                let luma = 0.114 * b + 0.587 * g + 0.299 * r;
+                let sat = b.max(g).max(r) - b.min(g).min(r);
+                if luma < 0.22 && sat < 0.32 {
+                    dark_edge_w += 1;
+                }
+            }
+        }
+    }
+
+    sampled > 0
+        && (trans as f32 / sampled as f32) > 0.08
+        && edge_w >= 6
+        && dark_edge_w * 100 >= edge_w * 35
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1139,10 +1245,11 @@ impl Surface {
 
     /// 高质量缩放并绘制预乘 BGRA 图标：缩小时使用精确像素足迹区域平均消除锯齿，放大时使用预乘双线性插值。
     pub fn draw_icon_bilinear(&mut self, icon: &IconPixels, cx: f32, cy: f32, target_size: f32, with_shadow: bool, shadow_offset: f32) {
-        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, false);
+        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, false, false);
     }
 
-    /// 自适应背景深浅的高质量图标绘制：深色背景上遇到纯暗色透明图标（如 ChatGPT / Seer）时自动提亮保证清晰可读。
+    /// 自适应背景深浅的高质量图标绘制：
+    /// 深色背景上遇到纯暗色透明图标（如 ChatGPT / Seer）时自动提亮；遇到含黑轮廓的彩色图标（如 QQ）时补充柔和外轮廓微光。
     pub fn draw_icon_adaptive(
         &mut self,
         icon: &IconPixels,
@@ -1154,10 +1261,135 @@ impl Surface {
         shadow_offset: f32,
     ) {
         let lift_dark = dark_bg && is_dark_monochrome_icon(icon);
-        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, lift_dark);
+        let rim_glow = dark_bg && !lift_dark && needs_dark_bg_rim_glow(icon);
+        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, lift_dark, rim_glow);
     }
 
-    /// 核心图标缩放渲染实现（全预乘空间，支持区域盒滤缩小、柔和双线性投影与暗色图标提亮）。
+    /// 绕深色不透明外轮廓绘制克制的柔和冷白微光，避免黑轮廓图标（如 QQ）在深色背景中沉没。
+    fn draw_dark_outline_halo(&mut self, icon: &IconPixels, dx0: i32, dy0: i32, dw: i32, dh: i32, target_size: f32) {
+        if dw <= 0 || dh <= 0 {
+            return;
+        }
+        let iw = icon.w as i32;
+        let ih = icon.h as i32;
+        let src = icon.px.as_slice();
+        let inv_x = iw as f32 / dw as f32;
+        let inv_y = ih as f32 / dh as f32;
+        let mut dark_mask = vec![0.0f32; (dw as usize) * (dh as usize)];
+
+        for ly in 0..dh {
+            for lx in 0..dw {
+                let (sb, sg, sr, sa) = if inv_x > 1.05 || inv_y > 1.05 {
+                    let sy0 = (ly as f32 * inv_y).clamp(0.0, ih as f32);
+                    let sy1 = ((ly + 1) as f32 * inv_y).clamp(0.0, ih as f32);
+                    let iy0 = (sy0.floor() as i32).clamp(0, ih - 1);
+                    let iy1 = ((sy1 - 1e-4).floor() as i32).clamp(0, ih - 1);
+                    let sx0 = (lx as f32 * inv_x).clamp(0.0, iw as f32);
+                    let sx1 = ((lx + 1) as f32 * inv_x).clamp(0.0, iw as f32);
+                    let ix0 = (sx0.floor() as i32).clamp(0, iw - 1);
+                    let ix1 = ((sx1 - 1e-4).floor() as i32).clamp(0, iw - 1);
+                    let (mut ab, mut ag, mut ar, mut aa, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    for iy in iy0..=iy1 {
+                        let wy = ((iy as f32 + 1.0).min(sy1) - (iy as f32).max(sy0)).max(0.0);
+                        let row = (iy as usize * icon.w as usize) * 4;
+                        for ix in ix0..=ix1 {
+                            let w = wy * ((ix as f32 + 1.0).min(sx1) - (ix as f32).max(sx0)).max(0.0);
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let idx = row + ix as usize * 4;
+                            ab += src[idx] as f32 * w;
+                            ag += src[idx + 1] as f32 * w;
+                            ar += src[idx + 2] as f32 * w;
+                            aa += src[idx + 3] as f32 * w;
+                            wsum += w;
+                        }
+                    }
+                    if wsum <= 1e-6 {
+                        continue;
+                    }
+                    let inv = 1.0 / wsum;
+                    (ab * inv, ag * inv, ar * inv, aa * inv)
+                } else {
+                    let fy = (ly as f32 + 0.5) * inv_y - 0.5;
+                    let y0 = (fy.floor() as i32).clamp(0, ih - 1);
+                    let y1 = (y0 + 1).min(ih - 1);
+                    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+                    let fx = (lx as f32 + 0.5) * inv_x - 0.5;
+                    let x0 = (fx.floor() as i32).clamp(0, iw - 1);
+                    let x1 = (x0 + 1).min(iw - 1);
+                    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+                    let row0 = (y0 as usize * icon.w as usize) * 4;
+                    let row1 = (y1 as usize * icon.w as usize) * 4;
+                    let i00 = row0 + x0 as usize * 4;
+                    let i10 = row0 + x1 as usize * 4;
+                    let i01 = row1 + x0 as usize * 4;
+                    let i11 = row1 + x1 as usize * 4;
+                    let w00 = (1.0 - tx) * (1.0 - ty);
+                    let w10 = tx * (1.0 - ty);
+                    let w01 = (1.0 - tx) * ty;
+                    let w11 = tx * ty;
+                    (
+                        src[i00] as f32 * w00 + src[i10] as f32 * w10 + src[i01] as f32 * w01 + src[i11] as f32 * w11,
+                        src[i00 + 1] as f32 * w00 + src[i10 + 1] as f32 * w10 + src[i01 + 1] as f32 * w01 + src[i11 + 1] as f32 * w11,
+                        src[i00 + 2] as f32 * w00 + src[i10 + 2] as f32 * w10 + src[i01 + 2] as f32 * w01 + src[i11 + 2] as f32 * w11,
+                        src[i00 + 3] as f32 * w00 + src[i10 + 3] as f32 * w10 + src[i01 + 3] as f32 * w01 + src[i11 + 3] as f32 * w11,
+                    )
+                };
+
+                if sa > 32.0 {
+                    let b = (sb / sa).clamp(0.0, 1.0);
+                    let g = (sg / sa).clamp(0.0, 1.0);
+                    let r = (sr / sa).clamp(0.0, 1.0);
+                    let luma = 0.114 * b + 0.587 * g + 0.299 * r;
+                    let sat = b.max(g).max(r) - b.min(g).min(r);
+                    if luma < 0.26 && sat < 0.35 {
+                        dark_mask[ly as usize * dw as usize + lx as usize] =
+                            ((0.26 - luma) / 0.26) * (sa / 255.0).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+
+        let rad = (target_size * 0.125).clamp(1.6, 2.5);
+        let pad = rad.ceil() as i32;
+        let (hx0, hy0, hx1, hy1) = self.clamp_bounds(dx0 - pad, dy0 - pad, dx0 + dw + pad, dy0 + dh + pad);
+        for y in hy0..hy1 {
+            for x in hx0..hx1 {
+                let mut best = 0.0f32;
+                for oy in -pad..=pad {
+                    let ly = y + oy - dy0;
+                    if ly < 0 || ly >= dh {
+                        continue;
+                    }
+                    let row = ly as usize * dw as usize;
+                    for ox in -pad..=pad {
+                        let lx = x + ox - dx0;
+                        if lx < 0 || lx >= dw {
+                            continue;
+                        }
+                        let m = dark_mask[row + lx as usize];
+                        if m <= 0.01 {
+                            continue;
+                        }
+                        let dist = ((ox * ox + oy * oy) as f32).sqrt();
+                        if dist >= rad {
+                            continue;
+                        }
+                        let g = m * (1.0 - dist / rad).powf(1.25);
+                        if g > best {
+                            best = g;
+                        }
+                    }
+                }
+                if best > 0.01 {
+                    self.blend(x, y, (0.90, 0.94, 1.0, (best * 0.65).clamp(0.0, 0.65)));
+                }
+            }
+        }
+    }
+
+    /// 核心图标缩放渲染实现（全预乘空间，支持区域盒滤缩小、柔和双线性投影、暗色图标提亮与深色轮廓微光）。
     fn draw_icon_resampled(
         &mut self,
         icon: &IconPixels,
@@ -1167,6 +1399,7 @@ impl Surface {
         with_shadow: bool,
         shadow_offset: f32,
         lift_dark: bool,
+        rim_glow: bool,
     ) {
         if icon.w == 0 || icon.h == 0 || target_size <= 1.0 {
             return;
@@ -1221,6 +1454,11 @@ impl Surface {
             }
         }
 
+        // 深色背景下为黑轮廓彩色图标（如 QQ）在本体下方预绘一圈克制的冷白轮廓微光
+        if rim_glow {
+            self.draw_dark_outline_halo(icon, dx0, dy0, dw, dh, target_size);
+        }
+
         let (bx0, by0, bx1, by1) = self.clamp_bounds(dx0, dy0, dx0 + dw, dy0 + dh);
         if bx0 >= bx1 || by0 >= by1 {
             return;
@@ -1268,14 +1506,16 @@ impl Surface {
                         continue;
                     }
                     let (b, g, r) = if lift_dark {
-                        // 将深色单色透明图标提亮为柔和浅白，保留完整抗锯齿边缘
+                        // 将深色单色透明图标统一提亮为纯净柔和浅白，消除残余蓝紫/暖黄偏色并保留完整抗锯齿边缘
                         let af = a as f32;
                         let lb = ((sb * inv_w) / af).clamp(0.0, 1.0);
                         let lg = ((sg * inv_w) / af).clamp(0.0, 1.0);
                         let lr = ((sr * inv_w) / af).clamp(0.0, 1.0);
-                        let nb = ((0.96 - 0.45 * lb) * af).round().clamp(0.0, af) as u32;
-                        let ng = ((0.95 - 0.45 * lg) * af).round().clamp(0.0, af) as u32;
-                        let nr = ((0.95 - 0.45 * lr) * af).round().clamp(0.0, af) as u32;
+                        let luma = 0.114 * lb + 0.587 * lg + 0.299 * lr;
+                        let v = (0.96 - 0.32 * luma).clamp(0.62, 0.97);
+                        let nb = (v * af).round().clamp(0.0, af) as u32;
+                        let ng = (v * 0.99 * af).round().clamp(0.0, af) as u32;
+                        let nr = (v * 0.99 * af).round().clamp(0.0, af) as u32;
                         (nb, ng, nr)
                     } else {
                         (
@@ -1327,9 +1567,14 @@ impl Surface {
                 let raw_r = ((src[i00 + 2] as u32 * w00 + src[i10 + 2] as u32 * w10 + src[i01 + 2] as u32 * w01 + src[i11 + 2] as u32 * w11 + 128) >> 8).min(a);
                 let (b, g, r) = if lift_dark {
                     let af = a as f32;
-                    let nb = ((0.96 - 0.45 * (raw_b as f32 / af)) * af).round().clamp(0.0, af) as u32;
-                    let ng = ((0.95 - 0.45 * (raw_g as f32 / af)) * af).round().clamp(0.0, af) as u32;
-                    let nr = ((0.95 - 0.45 * (raw_r as f32 / af)) * af).round().clamp(0.0, af) as u32;
+                    let lb = (raw_b as f32 / af).clamp(0.0, 1.0);
+                    let lg = (raw_g as f32 / af).clamp(0.0, 1.0);
+                    let lr = (raw_r as f32 / af).clamp(0.0, 1.0);
+                    let luma = 0.114 * lb + 0.587 * lg + 0.299 * lr;
+                    let v = (0.96 - 0.32 * luma).clamp(0.62, 0.97);
+                    let nb = (v * af).round().clamp(0.0, af) as u32;
+                    let ng = (v * 0.99 * af).round().clamp(0.0, af) as u32;
+                    let nr = (v * 0.99 * af).round().clamp(0.0, af) as u32;
                     (nb, ng, nr)
                 } else {
                     (raw_b, raw_g, raw_r)
@@ -3552,5 +3797,138 @@ mod tests {
         // 拖出轨道边界时应稳健夹紧在 0..=max_off
         assert_eq!(scrollbar_offset_from_y(&track, 1000, 250, -50, 25.0, 1.0).unwrap().0, 0);
         assert_eq!(scrollbar_offset_from_y(&track, 1000, 250, 500, 25.0, 1.0).unwrap().0, 750);
+    }
+
+    fn make_mock_qq_icon(sz: u32) -> IconPixels {
+        let mut px = vec![0u8; (sz * sz * 4) as usize];
+        let c = (sz as f32 - 1.0) * 0.5;
+        for y in 0..sz {
+            for x in 0..sz {
+                let dx = (x as f32 - c) / (sz as f32 * 0.34);
+                let dy = (y as f32 - c) / (sz as f32 * 0.42);
+                if dx * dx + dy * dy <= 1.0 {
+                    let i = ((y * sz + x) * 4) as usize;
+                    if y >= sz * 42 / 100 && y <= sz * 54 / 100 {
+                        // 红围巾
+                        px[i..i + 4].copy_from_slice(&[36, 36, 228, 255]);
+                    } else if y > sz * 54 / 100 && dx.abs() <= 0.55 && dy <= 0.72 {
+                        // 白肚皮
+                        px[i..i + 4].copy_from_slice(&[250, 250, 250, 255]);
+                    } else {
+                        // 纯黑头部与双翅轮廓
+                        px[i..i + 4].copy_from_slice(&[14, 14, 16, 255]);
+                    }
+                }
+            }
+        }
+        IconPixels { w: sz, h: sz, px: std::sync::Arc::new(px) }
+    }
+
+    #[test]
+    fn dark_monochrome_detects_seer_with_antialiased_halo_and_rejects_colorful_or_white_card() {
+        let sz = 32u32;
+        // 1. Seer 细黑线稿 + 半透明浅灰抗锯齿光晕
+        let mut seer_px = vec![0u8; (sz * sz * 4) as usize];
+        for y in 0..sz {
+            for x in 0..sz {
+                let on_box = ((x == 6 || x == 25) && (6..=25).contains(&y))
+                    || ((y == 6 || y == 25) && (6..=25).contains(&x));
+                let on_dot = (14..=17).contains(&x) && (14..=17).contains(&y);
+                let on_halo = ((x == 5 || x == 26 || x == 7 || x == 24) && (6..=25).contains(&y))
+                    || ((y == 5 || y == 26 || y == 7 || y == 24) && (6..=25).contains(&x));
+                let i = ((y * sz + x) * 4) as usize;
+                if on_box || on_dot {
+                    seer_px[i..i + 4].copy_from_slice(&[16, 16, 18, 255]);
+                } else if on_halo {
+                    // 半透明灰边（预乘）
+                    seer_px[i..i + 4].copy_from_slice(&[100, 100, 102, 128]);
+                }
+            }
+        }
+        let seer = IconPixels { w: sz, h: sz, px: std::sync::Arc::new(seer_px) };
+        assert!(is_dark_monochrome_icon(&seer), "带抗锯齿灰边的 Seer 线稿应被识别为深色单色图标");
+
+        // 2. QQ 含红围巾与白肚皮，不得被误判为单色图标
+        let qq = make_mock_qq_icon(32);
+        assert!(!is_dark_monochrome_icon(&qq), "QQ 彩色图标不应被整体提亮为单色白图标");
+
+        // 3. 白底卡片图标（如喜鹊）不得被误判为暗色单色图标
+        let mut magpie_px = vec![0u8; (sz * sz * 4) as usize];
+        for y in 4..28 {
+            for x in 4..28 {
+                let i = ((y * sz + x) * 4) as usize;
+                if (11..=20).contains(&x) && (11..=20).contains(&y) {
+                    magpie_px[i..i + 4].copy_from_slice(&[20, 20, 22, 255]);
+                } else {
+                    magpie_px[i..i + 4].copy_from_slice(&[248, 248, 250, 255]);
+                }
+            }
+        }
+        assert!(!is_dark_monochrome_icon(&IconPixels { w: sz, h: sz, px: std::sync::Arc::new(magpie_px) }));
+
+        // 4. 微信绿底白气泡不得被误判为暗色单色图标
+        let mut wechat_px = vec![0u8; (sz * sz * 4) as usize];
+        for y in 4..28 {
+            for x in 4..28 {
+                let i = ((y * sz + x) * 4) as usize;
+                if (10..=18).contains(&x) && (10..=18).contains(&y) {
+                    wechat_px[i..i + 4].copy_from_slice(&[252, 252, 252, 255]);
+                } else {
+                    wechat_px[i..i + 4].copy_from_slice(&[90, 210, 12, 255]);
+                }
+            }
+        }
+        assert!(!is_dark_monochrome_icon(&IconPixels { w: sz, h: sz, px: std::sync::Arc::new(wechat_px) }));
+    }
+
+    #[test]
+    fn dark_outline_colorful_icon_gets_rim_glow_only_on_dark_bg() {
+        let qq = make_mock_qq_icon(32);
+        assert!(needs_dark_bg_rim_glow(&qq), "QQ 黑轮廓彩色图标应触发深色背景轮廓微光");
+
+        // 绿色方框微信不应触发深色轮廓微光
+        let mut wechat_px = vec![0u8; (32 * 32 * 4) as usize];
+        for y in 4..28 {
+            for x in 4..28 {
+                let i = ((y * 32 + x) * 4) as usize;
+                wechat_px[i..i + 4].copy_from_slice(&[90, 210, 12, 255]);
+            }
+        }
+        assert!(!needs_dark_bg_rim_glow(&IconPixels { w: 32, h: 32, px: std::sync::Arc::new(wechat_px) }));
+
+        // 准备 32x32 画布，中心绘制 16x16 QQ
+        let mut dark_dib = DibTarget::default();
+        assert!(dark_dib.ensure(32, 32));
+        let mut sf_dark = dark_dib.surface().unwrap();
+        sf_dark.clear(rgb(0x222040, 1.0));
+        sf_dark.draw_icon_adaptive(&qq, 16.0, 16.0, 16.0, true, false, 0.0);
+
+        let dark_buf = unsafe { std::slice::from_raw_parts(dark_dib.ptr as *const u32, 32 * 32) };
+        let bg_px = dark_buf[0];
+        let luma = |p: u32| -> u32 {
+            let r = (p >> 16) & 0xFF;
+            let g = (p >> 8) & 0xFF;
+            let b = p & 0xFF;
+            (r * 299 + g * 587 + b * 114) / 1000
+        };
+        let bg_luma = luma(bg_px);
+        // 黑头顶部外沿 1px 处应出现明显但克制的浅色轮廓微光
+        let top_halo = luma(dark_buf[8 * 32 + 16]);
+        assert!(top_halo > bg_luma + 20 && top_halo < 220, "黑头外沿应有柔和微光: bg={bg_luma}, halo={top_halo}");
+        // 红围巾正外侧紧贴边界应保持背景原色，不乱发光
+        let scarf_outer = dark_buf[15 * 32 + 9];
+        assert_eq!(scarf_outer, bg_px, "红色围巾外侧不应添加轮廓微光");
+        // 企鹅黑头内部依然深黑，白肚皮依然纯白
+        assert!(luma(dark_buf[12 * 32 + 16]) < 40);
+        assert!(luma(dark_buf[18 * 32 + 16]) > 235);
+
+        // 浅色背景下不产生微光
+        let mut light_dib = DibTarget::default();
+        assert!(light_dib.ensure(32, 32));
+        let mut sf_light = light_dib.surface().unwrap();
+        sf_light.clear(rgb(0xFAFAFA, 1.0));
+        sf_light.draw_icon_adaptive(&qq, 16.0, 16.0, 16.0, false, false, 0.0);
+        let light_buf = unsafe { std::slice::from_raw_parts(light_dib.ptr as *const u32, 32 * 32) };
+        assert_eq!(light_buf[8 * 32 + 16], light_buf[0], "浅色背景不应绘制轮廓微光");
     }
 }

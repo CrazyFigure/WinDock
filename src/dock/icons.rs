@@ -887,32 +887,347 @@ fn sample_perimeter_background(px: &[u8], w: usize, h: usize) -> Option<(u8, u8,
     Some((kb, kg, kr, spread))
 }
 
-/// 将不透明的原生托盘截图转为带透明背景的预乘图标像素（支持中位数色键、羽化抗锯齿与背景去杂边）。
-pub fn key_out_icon_background(mut px: Vec<u8>, w: i32, h: i32) -> Option<IconPixels> {
-    let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
-    let (kb, kg, kr, spread) = sample_perimeter_background(&px, wu, hu)?;
-    let low = (spread + 12).clamp(14, 34);
-    let high = (low + 26).min(68);
-    let span = (high - low) as f32;
-    let total = wu.checked_mul(hu)?;
-    for pixel in px.chunks_exact_mut(4).take(total) {
-        let distance = pixel[0].abs_diff(kb) as u16 + pixel[1].abs_diff(kg) as u16 + pixel[2].abs_diff(kr) as u16;
-        if distance <= low {
-            pixel.fill(0);
-        } else if distance >= high {
-            pixel[3] = 255;
-        } else {
-            // 过渡带按比例剥离背景色并做预乘钳位，消除浅色/深色任务栏抓图边缘灰圈
-            let t = (distance - low) as f32 / span;
-            let a = (t * 255.0).round().clamp(1.0, 255.0);
-            let inv = 1.0 - t;
-            pixel[0] = (pixel[0] as f32 - inv * kb as f32).round().clamp(0.0, a) as u8;
-            pixel[1] = (pixel[1] as f32 - inv * kg as f32).round().clamp(0.0, a) as u8;
-            pixel[2] = (pixel[2] as f32 - inv * kr as f32).round().clamp(0.0, a) as u8;
-            pixel[3] = a as u8;
+/// 计算像素到背景参考色的曼哈顿色差。
+#[inline]
+fn bg_manhattan_dist(px: &[u8], idx: usize, kb: u8, kg: u8, kr: u8) -> u16 {
+    let off = idx * 4;
+    px[off].abs_diff(kb) as u16 + px[off + 1].abs_diff(kg) as u16 + px[off + 2].abs_diff(kr) as u16
+}
+
+/// 阶段 A：从外圈 1px 边界向内执行 4-连通泛洪，仅标记与外部相连的托盘背景，避免误抠前景内部白色/深色区域。
+fn flood_outer_tray_background(
+    px: &[u8],
+    wu: usize,
+    hu: usize,
+    kb: u8,
+    kg: u8,
+    kr: u8,
+    outer_tol: u16,
+) -> (Vec<u8>, bool) {
+    let total = wu * hu;
+    let mut state = vec![0u8; total];
+    let mut queue = VecDeque::new();
+    let mut any_outer = false;
+
+    for y in 0..hu {
+        for x in 0..wu {
+            if y == 0 || y + 1 == hu || x == 0 || x + 1 == wu {
+                let idx = y * wu + x;
+                if bg_manhattan_dist(px, idx, kb, kg, kr) <= outer_tol {
+                    state[idx] = 1;
+                    queue.push_back(idx);
+                    any_outer = true;
+                }
+            }
         }
     }
-    Some(IconPixels { w: w as u32, h: h as u32, px: Arc::new(px) })
+
+    let step_tol = outer_tol + 8;
+    while let Some(cur) = queue.pop_front() {
+        let cx = cur % wu;
+        let cy = cur / wu;
+        let co = cur * 4;
+        let neighbors = [
+            (cx > 0).then(|| cur - 1),
+            (cx + 1 < wu).then(|| cur + 1),
+            (cy > 0).then(|| cur - wu),
+            (cy + 1 < hu).then(|| cur + wu),
+        ];
+        for n_opt in neighbors {
+            let Some(n) = n_opt else { continue };
+            if state[n] != 0 || bg_manhattan_dist(px, n, kb, kg, kr) > outer_tol {
+                continue;
+            }
+            let no = n * 4;
+            let step_diff = px[co].abs_diff(px[no]) as u16
+                + px[co + 1].abs_diff(px[no + 1]) as u16
+                + px[co + 2].abs_diff(px[no + 2]) as u16;
+            if step_diff <= step_tol {
+                state[n] = 1;
+                queue.push_back(n);
+            }
+        }
+    }
+
+    (state, any_outer)
+}
+
+/// 阶段 B：仅针对无彩色单色线稿图标（如 Seer / PixPin），抠除被封闭线稿围住且均值高度吻合外围背景的透明空洞。
+fn clear_monochrome_enclosed_holes(
+    px: &[u8],
+    wu: usize,
+    hu: usize,
+    kb: u8,
+    kg: u8,
+    kr: u8,
+    spread: u16,
+    edge_tol: u16,
+    state: &mut [u8],
+) {
+    let total = wu * hu;
+    let mut fg_cnt = 0usize;
+    let mut color_cnt = 0usize;
+    for i in 0..total {
+        if state[i] == 0 && bg_manhattan_dist(px, i, kb, kg, kr) > edge_tol {
+            fg_cnt += 1;
+            let off = i * 4;
+            let sat = px[off].max(px[off + 1]).max(px[off + 2]) - px[off].min(px[off + 1]).min(px[off + 2]);
+            if sat >= 48 {
+                color_cnt += 1;
+            }
+        }
+    }
+    // 彩色图标（微信、QQ、9宫格等）一律跳过内部空洞检测，确保内部白色/浅色图案完整保留
+    if fg_cnt == 0 || color_cnt * 100 >= fg_cnt * 8 {
+        return;
+    }
+
+    let hole_tol = (spread + 8).clamp(10, 20);
+    let hole_mean_tol = (spread + 6).clamp(8, 16);
+    let mut visited = vec![false; total];
+    let mut queue = VecDeque::new();
+    let mut comp = Vec::new();
+
+    for start in 0..total {
+        if state[start] != 0 || visited[start] || bg_manhattan_dist(px, start, kb, kg, kr) > hole_tol {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        comp.clear();
+        queue.push_back(start);
+
+        let mut touches_canvas_edge = false;
+        let mut touches_outer_bg = false;
+        let mut sum_b = 0u64;
+        let mut sum_g = 0u64;
+        let mut sum_r = 0u64;
+        let mut border_total = 0usize;
+        let mut border_strong_fg = 0usize;
+
+        while let Some(cur) = queue.pop_front() {
+            comp.push(cur);
+            let cx = cur % wu;
+            let cy = cur / wu;
+            if cx == 0 || cx + 1 == wu || cy == 0 || cy + 1 == hu {
+                touches_canvas_edge = true;
+            }
+            let co = cur * 4;
+            sum_b += px[co] as u64;
+            sum_g += px[co + 1] as u64;
+            sum_r += px[co + 2] as u64;
+
+            let neighbors = [
+                (cx > 0).then(|| cur - 1),
+                (cx + 1 < wu).then(|| cur + 1),
+                (cy > 0).then(|| cur - wu),
+                (cy + 1 < hu).then(|| cur + wu),
+            ];
+            for n_opt in neighbors {
+                let Some(n) = n_opt else { continue };
+                if state[n] == 1 {
+                    touches_outer_bg = true;
+                    border_total += 1;
+                    continue;
+                }
+                let nd = bg_manhattan_dist(px, n, kb, kg, kr);
+                if nd <= hole_tol {
+                    if !visited[n] {
+                        visited[n] = true;
+                        queue.push_back(n);
+                    }
+                } else {
+                    border_total += 1;
+                    if nd > edge_tol {
+                        border_strong_fg += 1;
+                    }
+                }
+            }
+        }
+
+        if touches_canvas_edge || touches_outer_bg || comp.is_empty() || border_total == 0 {
+            continue;
+        }
+        let len = comp.len() as u64;
+        let mb = (sum_b / len) as u8;
+        let mg = (sum_g / len) as u8;
+        let mr = (sum_r / len) as u8;
+        let mean_dist = mb.abs_diff(kb) as u16 + mg.abs_diff(kg) as u16 + mr.abs_diff(kr) as u16;
+        if mean_dist <= hole_mean_tol && border_strong_fg * 100 >= border_total * 70 {
+            for idx in &comp {
+                state[*idx] = 1;
+            }
+        }
+    }
+}
+
+/// 阶段 C：基于前景/背景状态图执行颜色线反混合抗锯齿并生成预乘 BGRA 像素。
+fn compose_keyed_icon(
+    px: &[u8],
+    wu: usize,
+    hu: usize,
+    kb: u8,
+    kg: u8,
+    kr: u8,
+    outer_tol: u16,
+    edge_tol: u16,
+    state: &[u8],
+) -> Vec<u8> {
+    let total = wu * hu;
+    let has_bg_neighbor = |idx: usize| -> bool {
+        let cx = idx % wu;
+        let cy = idx / wu;
+        for dy in -1i32..=1 {
+            let ny = cy as i32 + dy;
+            if ny < 0 || ny >= hu as i32 {
+                continue;
+            }
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = cx as i32 + dx;
+                if nx < 0 || nx >= wu as i32 {
+                    continue;
+                }
+                if state[ny as usize * wu + nx as usize] == 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    // 预标记每个前景像素是否为不接触任何背景像素的“纯内部前景”，供边界颜色线优先参考
+    let pure_inner: Vec<bool> = (0..total)
+        .map(|i| state[i] == 0 && !has_bg_neighbor(i))
+        .collect();
+
+    let mut out = vec![0u8; total * 4];
+    let bg_f = [kb as f32, kg as f32, kr as f32];
+    let ramp_span = (edge_tol.saturating_sub(outer_tol)).max(1) as f32;
+
+    for i in 0..total {
+        let off = i * 4;
+        if state[i] == 1 {
+            continue;
+        }
+        if pure_inner[i] {
+            out[off] = px[off];
+            out[off + 1] = px[off + 1];
+            out[off + 2] = px[off + 2];
+            out[off + 3] = 255;
+            continue;
+        }
+
+        // 边缘前景像素：从 8-邻域寻找最优纯前景参考色做颜色线反混合，彻底剥离浅灰/蓝紫亚克力杂边
+        let cx = i % wu;
+        let cy = i / wu;
+        let mut best_pure: Option<(u16, [f32; 3])> = None;
+        let mut best_any: Option<(u16, [f32; 3])> = None;
+        for dy in -1i32..=1 {
+            let ny = cy as i32 + dy;
+            if ny < 0 || ny >= hu as i32 {
+                continue;
+            }
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = cx as i32 + dx;
+                if nx < 0 || nx >= wu as i32 {
+                    continue;
+                }
+                let ni = ny as usize * wu + nx as usize;
+                if state[ni] != 0 {
+                    continue;
+                }
+                let dist = bg_manhattan_dist(px, ni, kb, kg, kr);
+                let no = ni * 4;
+                let col = [px[no] as f32, px[no + 1] as f32, px[no + 2] as f32];
+                if pure_inner[ni] {
+                    if best_pure.is_none_or(|(bd, _)| dist > bd) {
+                        best_pure = Some((dist, col));
+                    }
+                } else if best_any.is_none_or(|(bd, _)| dist > bd) {
+                    best_any = Some((dist, col));
+                }
+            }
+        }
+
+        let mut handled = false;
+        if let Some((_, f_ref)) = best_pure.or(best_any) {
+            let v = [f_ref[0] - bg_f[0], f_ref[1] - bg_f[1], f_ref[2] - bg_f[2]];
+            let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if len2 >= 36.0 * 36.0 {
+                let u = [
+                    px[off] as f32 - bg_f[0],
+                    px[off + 1] as f32 - bg_f[1],
+                    px[off + 2] as f32 - bg_f[2],
+                ];
+                let t = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / len2;
+                if t > 0.04 && t < 0.96 {
+                    let perp = (px[off] as f32 - (bg_f[0] + t * v[0])).abs()
+                        .max((px[off + 1] as f32 - (bg_f[1] + t * v[1])).abs())
+                        .max((px[off + 2] as f32 - (bg_f[2] + t * v[2])).abs());
+                    if perp <= 22.0 {
+                        let a = (t * 255.0).round().clamp(1.0, 255.0);
+                        out[off] = (f_ref[0] * t).round().clamp(0.0, a) as u8;
+                        out[off + 1] = (f_ref[1] * t).round().clamp(0.0, a) as u8;
+                        out[off + 2] = (f_ref[2] * t).round().clamp(0.0, a) as u8;
+                        out[off + 3] = a as u8;
+                        handled = true;
+                    }
+                }
+            }
+        }
+
+        if handled {
+            continue;
+        }
+
+        let dist = bg_manhattan_dist(px, i, kb, kg, kr);
+        if dist < edge_tol {
+            let t = (dist.saturating_sub(outer_tol) as f32 / ramp_span).clamp(0.0, 1.0);
+            let a = (t * 255.0).round().clamp(1.0, 255.0);
+            let inv = 1.0 - t;
+            out[off] = (px[off] as f32 - inv * bg_f[0]).round().clamp(0.0, a) as u8;
+            out[off + 1] = (px[off + 1] as f32 - inv * bg_f[1]).round().clamp(0.0, a) as u8;
+            out[off + 2] = (px[off + 2] as f32 - inv * bg_f[2]).round().clamp(0.0, a) as u8;
+            out[off + 3] = a as u8;
+        } else {
+            out[off] = px[off];
+            out[off + 1] = px[off + 1];
+            out[off + 2] = px[off + 2];
+            out[off + 3] = 255;
+        }
+    }
+
+    out
+}
+
+/// 将不透明的原生托盘截图转为带透明背景的预乘图标像素（外围连通泛洪抠图、单色封闭空洞清理与颜色线抗锯齿反混合）。
+pub fn key_out_icon_background(mut px: Vec<u8>, w: i32, h: i32) -> Option<IconPixels> {
+    let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    let total = wu.checked_mul(hu)?;
+    if px.len() < total.checked_mul(4)? {
+        return None;
+    }
+    let (kb, kg, kr, spread) = sample_perimeter_background(&px, wu, hu)?;
+    let outer_tol = (spread + 10).clamp(12, 26);
+    let edge_tol = (outer_tol + 24).min(56);
+
+    let (mut state, any_outer) = flood_outer_tray_background(&px, wu, hu, kb, kg, kr, outer_tol);
+    if !any_outer {
+        for pixel in px.chunks_exact_mut(4).take(total) {
+            pixel[3] = 255;
+        }
+        return Some(IconPixels { w: w as u32, h: h as u32, px: Arc::new(px) });
+    }
+
+    clear_monochrome_enclosed_holes(&px, wu, hu, kb, kg, kr, spread, edge_tol, &mut state);
+    let out = compose_keyed_icon(&px, wu, hu, kb, kg, kr, outer_tol, edge_tol, &state);
+    Some(IconPixels { w: w as u32, h: h as u32, px: Arc::new(out) })
 }
 
 /// 检测 32bpp BGRA 像素缓冲是否为未预乘（straight alpha）。
@@ -1946,5 +2261,161 @@ mod tests {
         for p in px.chunks_exact(4) {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
         }
+    }
+
+    #[test]
+    fn key_out_preserves_enclosed_white_on_light_background() {
+        // 1. 浅色任务栏背景 (244, 244, 246) 下的微信：绿色主体 + 50% 边缘抗锯齿 + 内部纯白气泡
+        let (w, h) = (22i32, 22i32);
+        let bg = [246u8, 244, 244, 255]; // BGRA
+        let green = [96u8, 214, 10, 255];
+        let mut wechat = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (3..=18).contains(&x) && (3..=18).contains(&y) {
+                    if x == 3 || x == 18 || y == 3 || y == 18 {
+                        // 50% 与浅色背景混合的抗锯齿绿边
+                        wechat.extend_from_slice(&[
+                            ((bg[0] as u16 + green[0] as u16) / 2) as u8,
+                            ((bg[1] as u16 + green[1] as u16) / 2) as u8,
+                            ((bg[2] as u16 + green[2] as u16) / 2) as u8,
+                            255,
+                        ]);
+                    } else if (8..=13).contains(&x) && (8..=13).contains(&y) {
+                        // 内部纯白聊天气泡
+                        wechat.extend_from_slice(&[255, 255, 255, 255]);
+                    } else {
+                        wechat.extend_from_slice(&green);
+                    }
+                } else {
+                    wechat.extend_from_slice(&bg);
+                }
+            }
+        }
+        let keyed_wc = key_out_icon_background(wechat, w, h).expect("应成功抠出浅色背景微信");
+        let wpx = keyed_wc.px.as_slice();
+        assert_eq!(wpx[3], 0, "外围浅色背景应完全透明");
+        let bubble = ((10 * w + 10) * 4) as usize;
+        assert_eq!(wpx[bubble + 3], 255, "微信内部白色气泡不得被浅色色键抠穿");
+        assert!(wpx[bubble] > 245 && wpx[bubble + 1] > 245 && wpx[bubble + 2] > 245);
+        // 50% 边缘像素应反混合为纯绿半透明（无明显发白杂边）
+        let edge = ((3 * w + 10) * 4) as usize;
+        assert!(wpx[edge + 3] > 90 && wpx[edge + 3] < 180);
+        assert!(wpx[edge + 2] < 20, "边缘红色分量应已剥离浅白背景: {:?}", &wpx[edge..edge + 4]);
+        for p in wpx.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
+
+        // 2. 浅色背景下的 QQ：纯黑轮廓 + 红围巾 + 内部纯白肚皮
+        let mut qq = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (4..=17).contains(&x) && (3..=18).contains(&y) {
+                    if (6..=15).contains(&x) && y == 10 {
+                        qq.extend_from_slice(&[35, 35, 230, 255]); // 红围巾
+                    } else if (7..=14).contains(&x) && (11..=16).contains(&y) {
+                        qq.extend_from_slice(&[255, 255, 255, 255]); // 纯白肚皮
+                    } else {
+                        qq.extend_from_slice(&[12, 12, 14, 255]); // 纯黑机身轮廓
+                    }
+                } else {
+                    qq.extend_from_slice(&bg);
+                }
+            }
+        }
+        let keyed_qq = key_out_icon_background(qq, w, h).expect("应成功抠出浅色背景 QQ");
+        let qpx = keyed_qq.px.as_slice();
+        assert_eq!(qpx[3], 0);
+        let belly = ((13 * w + 10) * 4) as usize;
+        assert_eq!(qpx[belly + 3], 255, "QQ 白肚皮应保持完全不透明");
+        assert!(qpx[belly] > 245 && qpx[belly + 1] > 245 && qpx[belly + 2] > 245);
+        for p in qpx.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
+    }
+
+    #[test]
+    fn key_out_clears_monochrome_hollow_interior_and_unmixes_edges() {
+        // 分别测试浅色背景 (242,242,242) 与深紫蓝亚克力背景 (52,49,136) 下的 Seer 黑框+黑点（含 50% 混合边）
+        let (w, h) = (22i32, 22i32);
+        let line = [12u8, 12, 14, 255]; // 纯黑线稿 (BGRA)
+        for bg in [[242u8, 242, 242, 255], [136u8, 49, 52, 255]] {
+            let mut raw = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let on_outer_ring = ((x == 4 || x == 17) && (4..=17).contains(&y))
+                        || ((y == 4 || y == 17) && (4..=17).contains(&x));
+                    let on_aa_halo = ((x == 3 || x == 18 || x == 5 || x == 16) && (4..=17).contains(&y))
+                        || ((y == 3 || y == 18 || y == 5 || y == 16) && (4..=17).contains(&x));
+                    let in_dot = (10..=11).contains(&x) && (10..=11).contains(&y);
+                    if on_outer_ring || in_dot {
+                        raw.extend_from_slice(&line);
+                    } else if on_aa_halo {
+                        raw.extend_from_slice(&[
+                            ((bg[0] as u16 + line[0] as u16) / 2) as u8,
+                            ((bg[1] as u16 + line[1] as u16) / 2) as u8,
+                            ((bg[2] as u16 + line[2] as u16) / 2) as u8,
+                            255,
+                        ]);
+                    } else {
+                        raw.extend_from_slice(&bg);
+                    }
+                }
+            }
+            let keyed = key_out_icon_background(raw, w, h).expect("应成功抠出 Seer 线稿及空洞");
+            let px = keyed.px.as_slice();
+            // 外围与框内空洞均应清零
+            assert_eq!(px[3], 0, "外围背景应清零");
+            assert_eq!(px[((7 * w + 7) * 4 + 3) as usize], 0, "Seer 封闭框内透明空洞应清零");
+            // 黑线主体保持不透明
+            let stroke = ((4 * w + 10) * 4) as usize;
+            assert_eq!(px[stroke + 3], 255);
+            assert!(px[stroke] < 30 && px[stroke + 1] < 30 && px[stroke + 2] < 30);
+            // 抗锯齿边还原为干净半透明暗像素（无高饱和蓝紫或灰白杂边）
+            let halo = ((3 * w + 10) * 4) as usize;
+            assert!(px[halo + 3] > 60 && px[halo + 3] < 200);
+            let af = px[halo + 3] as f32;
+            assert!(
+                px[halo] as f32 / af < 0.25 && px[halo + 1] as f32 / af < 0.25 && px[halo + 2] as f32 / af < 0.25,
+                "抗锯齿边缘应还原为纯暗前景: {:?}",
+                &px[halo..halo + 4]
+            );
+            assert!(
+                crate::ui::is_dark_monochrome_icon(&keyed),
+                "反混合后的 Seer 图标应被识别为深色单色线稿"
+            );
+        }
+    }
+
+    #[test]
+    fn key_out_preserves_white_card_on_light_gray_background() {
+        // 浅灰任务栏 (240, 240, 242) 下的白底圆角卡片图标（如喜鹊 / 百度网盘）
+        let (w, h) = (22i32, 22i32);
+        let bg = [242u8, 240, 240, 255];
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (3..=18).contains(&x) && (3..=18).contains(&y) {
+                    if x == 3 || x == 18 || y == 3 || y == 18 {
+                        // 与背景有微弱分隔轮廓线的白卡边框
+                        raw.extend_from_slice(&[205, 205, 210, 255]);
+                    } else if (8..=13).contains(&x) && (8..=13).contains(&y) {
+                        // 卡片内深色图案
+                        raw.extend_from_slice(&[25, 25, 28, 255]);
+                    } else {
+                        // 卡片纯白底面
+                        raw.extend_from_slice(&[255, 255, 255, 255]);
+                    }
+                } else {
+                    raw.extend_from_slice(&bg);
+                }
+            }
+        }
+        let keyed = key_out_icon_background(raw, w, h).expect("应成功抠出白卡外围背景");
+        let px = keyed.px.as_slice();
+        assert_eq!(px[3], 0, "外部浅灰背景应透明");
+        let card_white = ((5 * w + 5) * 4) as usize;
+        assert_eq!(px[card_white + 3], 255, "白卡内部纯白区域应保持不透明");
+        assert!(px[card_white] > 245 && px[card_white + 1] > 245 && px[card_white + 2] > 245);
     }
 }
