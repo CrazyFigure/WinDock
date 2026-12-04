@@ -51,7 +51,7 @@ mod tests {
         TrayItem {
             key: key.into(), name: name.into(), native_tip: Some("随时变化的托盘状态".into()),
             uia_key: None, registration: None, legacy_keys: Vec::new(), overflow: false,
-            app_exe: None, app_hwnds: Vec::new(),
+            app_exe: None, owner_pid: None, app_hwnds: Vec::new(),
         }
     }
 

@@ -58,6 +58,8 @@ pub struct TrayItem {
     pub legacy_keys: Vec<String>,
     pub overflow: bool,
     pub app_exe: Option<String>,
+    /// 已确认的回调窗口进程。GUID 图标不一定能从 Shell 查询到进程。
+    pub owner_pid: Option<u32>,
     pub app_hwnds: Vec<isize>,
 }
 
@@ -116,9 +118,19 @@ fn unique_best<T>(candidates: impl Iterator<Item = (T, (bool, usize))>) -> Optio
     best
 }
 
-/// 合并应用窗口与原生托盘按钮，让同一应用在窗口关闭后仍使用原来的固定键。
+/// 原生图标始终使用自己的注册键，只关联能确认属于该实例的窗口。
 pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayItem]) -> Vec<TrayItem> {
-    let mut items: Vec<_> = apps.iter().filter(|app| !app.key.is_empty()).map(|app| TrayItem {
+    let registered_paths: HashSet<_> = uia_items.iter().filter_map(|item| {
+        item.registration?;
+        item.app_exe.as_deref().map(canonical_exe_lower)
+    }).collect();
+    let mut icons_by_pid = HashMap::new();
+    for pid in uia_items.iter().filter(|item| item.app_exe.is_some()).filter_map(|item| item.owner_pid) {
+        *icons_by_pid.entry(pid).or_insert(0) += 1;
+    }
+    let mut items: Vec<_> = apps.iter().filter(|app| {
+        !app.key.is_empty() && !registered_paths.contains(&canonical_exe_lower(&app.exe))
+    }).map(|app| TrayItem {
         key: format!("app:{}", app.key),
         name: app.label.clone(),
         native_tip: None,
@@ -127,58 +139,35 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
         legacy_keys: Vec::new(),
         overflow: false,
         app_exe: Some(app.exe.clone()),
+        owner_pid: None,
         app_hwnds: app.windows.iter().map(|w| w.hwnd.0 as isize).collect(),
     }).collect();
     let app_count = items.len();
-    // 每个可执行文件只选一个注册图标承接应用键。按注册 ID 选择，避免随托盘扫描顺序切换。
-    let mut primary_icons = HashMap::<String, u64>::new();
-    let owners: Vec<_> = uia_items.iter().map(|tray| {
-        let id = tray.registration?;
-        let exe = canonical_exe_lower(tray.app_exe.as_deref()?);
-        if exe.is_empty() {
-            return None;
+    for tray in uia_items {
+        if tray.registration.is_some() {
+            // 只有进程和图标可以一一对应时才切换应用窗口，其他情况交给原生按钮处理。
+            let mut item = tray.clone();
+            if let (Some(pid), Some(exe)) = (tray.owner_pid.filter(|pid| icons_by_pid.get(pid) == Some(&1)), tray.app_exe.as_deref()) {
+                let exe = canonical_exe_lower(exe);
+                item.app_hwnds.extend(apps.iter().filter(|app| app.key == exe)
+                    .flat_map(|app| &app.windows).filter(|window| window.pid == pid)
+                    .map(|window| window.hwnd.0 as isize));
+            }
+            items.push(item);
+            continue;
         }
-        primary_icons.entry(exe.clone()).and_modify(|primary| *primary = (*primary).min(id)).or_insert(id);
-        Some(exe)
-    }).collect();
-    let app_paths: Vec<_> = apps.iter().filter(|app| !app.key.is_empty())
-        .map(|app| canonical_exe_lower(&app.exe)).collect();
-
-    for (tray, owner) in uia_items.iter().zip(&owners) {
-        let primary_owner = owner.as_deref().filter(|exe| primary_icons.get(*exe) == tray.registration.as_ref());
-        // 已注册的图标按实际进程路径归属，避免动态提示文字把图标分配给其他应用。
-        let match_index = if let Some(exe) = primary_owner {
-            app_paths.iter().position(|path| path == exe)
-        } else if tray.registration.is_none() {
-            unique_best(items[..app_count].iter().enumerate().filter_map(|(index, app)| {
-                // 已有明确归属的原生图标时，提示文字匹配不能抢占应用入口。
-                if primary_icons.contains_key(&app_paths[index]) {
-                    return None;
-                }
-                name_match(&tray.name, &app.name).map(|rank| (index, rank))
-            }))
-        } else {
-            None
-        };
+        // 未注册的旧式按钮仍可通过唯一的应用名称关联普通窗口。
+        let match_index = unique_best(items[..app_count].iter().enumerate().filter_map(|(index, app)| {
+            name_match(&tray.name, &app.name).map(|rank| (index, rank))
+        }));
         if let Some(app) = match_index.map(|index| &mut items[index]).filter(|app| app.uia_key.is_none()) {
             app.uia_key = tray.uia_key.clone();
             app.native_tip.clone_from(&tray.native_tip);
-            app.registration = tray.registration;
             app.legacy_keys.clone_from(&tray.legacy_keys);
+            app.legacy_keys.push(tray.key.clone());
             app.overflow = tray.overflow;
-            if let Some(exe) = primary_owner {
-                // 注册表路径和窗口路径可能有不同前缀，两种状态统一使用归一化后的应用键。
-                app.key = format!("app:{exe}");
-                app.legacy_keys.push(tray.key.clone());
-            }
         } else {
-            let mut item = tray.clone();
-            if let Some(exe) = primary_owner {
-                // 后台图标沿用应用键，点击、菜单和像素采样仍通过原生标识定位。
-                item.legacy_keys.push(item.key);
-                item.key = format!("app:{exe}");
-            }
-            items.push(item);
+            items.push(tray.clone());
         }
     }
     items
@@ -193,8 +182,11 @@ pub fn resolve_pinned_keys(saved_keys: &[String], items: &[TrayItem]) -> Vec<Str
             saved
         } else {
             // 旧版窗口键也可能使用未归一化的进程路径，只迁移当前可确认的入口。
-            let normalized = saved.strip_prefix("app:").map(|exe| format!("app:{}", canonical_exe_lower(exe)));
-            items.iter().find(|item| normalized.as_ref() == Some(&item.key))
+            let app_key = saved.strip_prefix("app:").map(|exe| format!("app:{}", canonical_exe_lower(exe)));
+            // 旧版应用键指向 Windows 的注册项，额外回调的实例键不参与迁移。
+            app_key.as_ref().and_then(|key| items.iter().filter(|item| item.registration.is_some() && item.legacy_keys.contains(key))
+                .min_by_key(|item| item.registration)
+                .or_else(|| items.iter().find(|item| &item.key == key)))
                 .or_else(|| matches.next().filter(|_| matches.next().is_none()))
                 .map_or(saved, |item| &item.key)
         };
@@ -203,6 +195,13 @@ pub fn resolve_pinned_keys(saved_keys: &[String], items: &[TrayItem]) -> Vec<Str
         }
     }
     pins
+}
+
+/// 选择同一路径的原生图标，优先恢复最近使用且能确认归属的实例。
+fn select_registered_item<'a>(items: &'a [TrayItem], exe: &str, pid: Option<u32>) -> Option<&'a TrayItem> {
+    items.iter().filter(|item| item.registration.is_some() && item.app_exe.as_deref()
+        .is_some_and(|path| canonical_exe_lower(path) == exe))
+        .min_by_key(|item| (pid.is_none() || item.owner_pid != pid, item.registration))
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -248,7 +247,7 @@ impl TraySnapshot {
                 if !next.iter().any(|item| item.key == fallback.key) {
                     // 未打开的区域沿用上次看到的提示文字，同时更新其注册布局。
                     let item = items.iter().find(|item| item.key == fallback.key)
-                        .map(|old| TrayItem { overflow: fallback.overflow, ..old.clone() })
+                        .map(|old| TrayItem { overflow: fallback.overflow, owner_pid: fallback.owner_pid, ..old.clone() })
                         .unwrap_or(fallback);
                     next.push(item);
                 }
@@ -285,9 +284,21 @@ impl TraySnapshot {
     }
 }
 
+pub enum TrayTarget {
+    Shelf(TrayItem),
+    Dock { exe: String, recent_window: Option<(isize, u32)> },
+}
+
+pub enum TrayOutcome {
+    Native(TrayItem),
+    Window(TrayItem),
+    DockWithoutTray,
+    DockHiddenWindow(isize, u32),
+    Unavailable,
+}
+
 pub struct TrayInvocation {
-    pub target: TrayItem,
-    pub ordinary_window: bool,
+    pub outcome: TrayOutcome,
     pub snapshot: TraySnapshot,
     pub menu: Option<isize>,
 }
@@ -465,7 +476,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
 /// 按刚刚扫描到的原生按钮执行点击，并把临时显示期间看到的图标同步给顶部栏。
 pub fn spawn_invocation(
     target: HWND,
-    item: TrayItem,
+    request: TrayTarget,
     anchor: Option<RECT>,
     peek: Option<TrayPeek>,
     cache: Arc<TrayIconCache>,
@@ -473,10 +484,58 @@ pub fn spawn_invocation(
 ) -> bool {
     let target = target.0 as isize;
     thread::Builder::new().name("tray-click".into()).spawn(move || {
-        let (ordinary_window, snapshot, menu) = with_uia(|uia| invoke(uia, &item, anchor, peek, &cache, cover))
-            .unwrap_or_else(|| (item.uia_key.is_none(), TraySnapshot::default(), None));
-        post_result(HWND(target as *mut _), WM_APP_TRAY_INVOKED, TrayInvocation { target: item, ordinary_window, snapshot, menu });
+        let result = match request {
+            TrayTarget::Shelf(item) => invoke_item(item, anchor, peek, &cache, cover, None),
+            TrayTarget::Dock { exe, recent_window } => {
+                invoke_dock_tray(&exe, recent_window, peek, &cache, cover)
+            }
+        };
+        post_result(HWND(target as *mut _), WM_APP_TRAY_INVOKED, result);
     }).is_ok()
+}
+
+/// Dock 的后台检查无需先显示任务栏。只有确认存在原生图标时才借用任务栏执行点击。
+fn invoke_dock_tray(
+    exe: &str, recent: Option<(isize, u32)>, peek: Option<TrayPeek>, cache: &TrayIconCache, cover: CoverContext,
+) -> TrayInvocation {
+    let generation = bump_generation();
+    let registered = with_com(|| read_registrations(primary_taskbar()?, cache, generation, || false)).flatten();
+    let snapshot = TraySnapshot { registered: registrations_as_items(registered.as_deref()), generation, ..Default::default() };
+    let Some(entries) = snapshot.registered.as_deref() else {
+        return TrayInvocation { outcome: TrayOutcome::Unavailable, snapshot, menu: None };
+    };
+    let Some(item) = select_registered_item(entries, exe, recent.map(|(_, pid)| pid)) else {
+        return TrayInvocation { outcome: TrayOutcome::DockWithoutTray, snapshot, menu: None };
+    };
+    // 多开且 GUID 图标无法查到回调进程时，优先显示此前实际用过、仍存在的隐藏窗口。
+    if let Some((handle, pid)) = recent {
+        let hwnd = HWND(handle as *mut _);
+        if item.owner_pid != Some(pid)
+            && entries.iter().any(|other| other.key != item.key && other.app_exe.as_deref()
+                .is_some_and(|path| canonical_exe_lower(path) == exe))
+            && crate::taskbar::window_pid(hwnd) == pid
+            && crate::taskbar::process_image(pid) == exe
+            && !unsafe { IsWindowVisible(hwnd).as_bool() }
+        {
+            return TrayInvocation { outcome: TrayOutcome::DockHiddenWindow(handle, pid), snapshot, menu: None };
+        }
+    }
+    let mut result = invoke_item(item.clone(), None, peek, cache, cover, registered);
+    if result.snapshot.registered.is_none() {
+        result.snapshot.registered = snapshot.registered;
+        result.snapshot.generation = result.snapshot.generation.max(generation);
+    }
+    result
+}
+
+fn invoke_item(
+    item: TrayItem, anchor: Option<RECT>, peek: Option<TrayPeek>, cache: &TrayIconCache,
+    cover: CoverContext, registered: Option<Arc<[Registration]>>,
+) -> TrayInvocation {
+    let (ordinary_window, snapshot, menu) = with_uia(|uia| invoke(uia, &item, anchor, peek, cache, cover, registered))
+        .unwrap_or_else(|| (item.uia_key.is_none(), TraySnapshot::default(), None));
+    let outcome = if ordinary_window { TrayOutcome::Window(item) } else { TrayOutcome::Native(item) };
+    TrayInvocation { outcome, snapshot, menu }
 }
 
 /// 在 DWM 确认遮罩后借用主任务栏，恢复隐藏后才移除遮罩。
@@ -649,7 +708,7 @@ fn enumerate_surface(
             let key = tray_key(&name, *ordinal);
             *ordinal += 1;
             let item = TrayItem { key: key.clone(), native_tip: Some(name.clone()), name, uia_key: Some(key), registration: None, legacy_keys: Vec::new(),
-                overflow, app_exe: None, app_hwnds: Vec::new() };
+                overflow, app_exe: None, owner_pid: None, app_hwnds: Vec::new() };
             items.push(NativeButton { item, element, root: hwnd, button_rect, image_rect, owner_pids: Vec::new() });
         }
         Some(items)
@@ -658,25 +717,37 @@ fn enumerate_surface(
 
 fn registration_item(entry: &Registration) -> TrayItem {
     let key = entry.key();
+    let app_exe = (!entry.system()).then(|| entry.exe.clone());
+    let mut legacy_keys: Vec<_> = entry.names.iter().map(|name| tray_key(name, 0)).collect();
+    if entry.id == entry.settings_id {
+        if let Some(exe) = &app_exe {
+            legacy_keys.push(format!("app:{}", canonical_exe_lower(exe)));
+        }
+    }
     TrayItem {
         key: key.clone(),
         name: entry.title().to_string(),
         native_tip: entry.initial_tip.clone(),
         uia_key: Some(key),
         registration: Some(entry.id),
-        legacy_keys: entry.names.iter().map(|name| tray_key(name, 0)).collect(),
+        legacy_keys,
         overflow: entry.overflow,
-        app_exe: (!entry.system()).then(|| entry.exe.clone()),
+        app_exe,
+        owner_pid: entry.owner_pid,
         app_hwnds: Vec::new(),
     }
 }
 
 fn read_registrations(tray: HWND, cache: &TrayIconCache, generation: u64, canceled: impl Fn() -> bool) -> Option<Arc<[Registration]>> {
+    let mut legacy_owners = cache.legacy_owners.lock().unwrap_or_else(|error| error.into_inner());
+    let mut next_owners = legacy_owners.clone();
     let mut registered = tray_registry::active_registrations(
         tray,
+        &mut next_owners,
         |id, snap_hash| cache.snapshot_unchanged(id, snap_hash),
         canceled,
     )?;
+    *legacy_owners = next_owners;
     let active_ids: HashSet<u64> = registered.iter().map(|entry| entry.id).collect();
     cache.sync_active_ids(&active_ids);
     for entry in &mut registered {
@@ -706,7 +777,7 @@ fn collect_overflow_live_rects(overflow_hwnd: Option<HWND>, registered: &[Regist
         return HashMap::new();
     }
     let mut inside = Vec::new();
-    for entry in registered.iter().filter(|e| e.overflow) {
+    for entry in registered {
         if let Some(rect) = entry.live_rect() {
             let c = center(rect);
             if c.x >= bounds.left && c.x < bounds.right && c.y >= bounds.top && c.y < bounds.bottom {
@@ -714,15 +785,10 @@ fn collect_overflow_live_rects(overflow_hwnd: Option<HWND>, registered: &[Regist
             }
         }
     }
-    // 若至少有两个不重叠的面板内坐标，说明 Shell_NotifyIconGetRect 返回了真实网格槽位坐标
-    let distinct = inside.iter().enumerate().any(|(i, (_, a))| {
-        inside[i + 1..].iter().any(|(_, b)| !same_overflow_slot(*a, *b))
-    });
-    if distinct {
-        inside.into_iter().collect()
-    } else {
-        HashMap::new()
-    }
+    // 只采用面板内唯一的坐标。多个图标共用折叠箭头坐标时不能据此绑定实例。
+    inside.iter().copied().filter(|&(id, rect)| {
+        !inside.iter().any(|&(other, slot)| other != id && same_overflow_slot(rect, slot))
+    }).collect()
 }
 
 fn read_hidden_overflow(
@@ -1015,17 +1081,27 @@ fn associate_buttons(
     live_rects: &HashMap<u64, RECT>,
     learned_tips: &HashMap<u64, String>,
 ) {
+    // 同 UID 的实例可以分别位于两区，注册表共享的提升状态无法描述每个实际槽位。
+    let shared_settings: HashSet<_> = registered.iter().filter(|entry| entry.id != entry.settings_id)
+        .map(|entry| entry.settings_id).collect();
+    let mut main_ids = HashSet::new();
     if let Some(buttons) = main {
         let horizontal = buttons.first().is_none_or(|button| horizontal_tray(button.root));
+        let main_slots: Vec<_> = registered.iter().filter(|entry| !entry.overflow || shared_settings.contains(&entry.settings_id))
+            .filter_map(|entry| entry.live_rect().map(|rect| (entry, rect))).collect();
         for button in buttons {
-            let mut matches = registered.iter().filter(|entry| !entry.overflow && same_slot(entry.rect, button.button_rect, horizontal));
-            if let Some(entry) = matches.next().filter(|_| matches.next().is_none()) {
+            let mut matches = main_slots.iter().filter(|(entry, rect)| !main_ids.contains(&entry.id)
+                && same_slot(*rect, button.button_rect, horizontal));
+            if let Some((entry, _)) = matches.next().filter(|_| matches.next().is_none()) {
                 bind_button(button, entry);
+                main_ids.insert(entry.id);
             }
         }
     }
     if let Some(buttons) = overflow {
-        let registered: Vec<_> = registered.iter().filter(|entry| entry.overflow).collect();
+        let registered: Vec<_> = registered.iter().filter(|entry| {
+            !main_ids.contains(&entry.id) && (entry.overflow || shared_settings.contains(&entry.settings_id))
+        }).collect();
         bind_overflow(buttons, &registered, live_rects, learned_tips);
     }
 }
@@ -1487,28 +1563,20 @@ fn find_target<'a>(
     buttons: impl Iterator<Item = &'a NativeButton> + Clone,
 ) -> Option<&'a NativeButton> {
     if let Some(id) = item.registration {
-        return buttons.filter(|button| button.item.registration == Some(id)).next();
+        return buttons.filter(|button| button.item.registration == Some(id)
+            && item.owner_pid.is_none_or(|pid| button.item.owner_pid == Some(pid))).next();
     }
     if let Some(key) = item.uia_key.as_deref() {
-        if let Some(button) = buttons.clone().find(|button| {
+        let mut matches = buttons.clone().filter(|button| {
             (button.item.key == key || button.item.legacy_keys.iter().any(|old| old == key)) && button.item.overflow == item.overflow
-        }) {
+        });
+        if let Some(button) = matches.next().filter(|_| matches.next().is_none()) {
             return Some(button);
         }
     }
-    let exe = item.app_exe.as_deref()?;
-    let exe_norm = canonical_exe_lower(exe);
-    let mut same_exe = buttons.clone().filter(|button| {
-        button
-            .item
-            .app_exe
-            .as_deref()
-            .is_some_and(|path| canonical_exe_lower(path) == exe_norm)
-    });
-    if let Some(button) = same_exe.next().filter(|_| same_exe.next().is_none()) {
-        return Some(button);
-    }
-    unique_best(buttons.filter_map(|button| name_match(&button.item.name, &item.name).map(|rank| (button, rank))))
+    item.app_exe.as_deref()?;
+    unique_best(buttons.filter(|button| button.item.registration.is_none())
+        .filter_map(|button| name_match(&button.item.name, &item.name).map(|rank| (button, rank))))
 }
 
 /// 等待原生托盘按钮在任务栏/溢出面板动画完成后稳定下来再移动光标。
@@ -1599,21 +1667,23 @@ fn invoke(
     peek: Option<TrayPeek>,
     cache: &TrayIconCache,
     cover_ctx: CoverContext,
+    registered: Option<Arc<[Registration]>>,
 ) -> (bool, TraySnapshot, Option<isize>) {
     let Some(tray) = primary_taskbar() else { return (item.uia_key.is_none(), TraySnapshot::default(), None) };
     let right = anchor.is_some();
     let generation = bump_generation();
     let pid = crate::taskbar::window_pid(tray);
-    let registered = cache.registrations.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
-        .filter(|(owner, _, _)| *owner == pid).map(|(_, _, entries)| entries.clone());
-    let registered = registered.filter(|entries| item.registration.is_some_and(|id| {
-        entries.iter().find(|entry| entry.id == id).is_some_and(|entry| {
-            entry.pids.iter().any(|&p| crate::taskbar::process_image(p).eq_ignore_ascii_case(&entry.exe))
-                && entry.current_placement().is_some_and(|(rect, overflow)| {
+    let registered = registered.or_else(|| {
+        let cached = cache.registrations.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
+            .filter(|(owner, _, _)| *owner == pid).map(|(_, _, entries)| entries.clone());
+        cached.filter(|entries| item.registration.is_some_and(|id| {
+            entries.iter().find(|entry| entry.id == id).is_some_and(|entry| {
+                entry.current_placement().is_some_and(|(rect, overflow)| {
                     overflow == entry.overflow && (overflow || same_slot(entry.rect, rect, horizontal_tray(tray)))
                 })
-        })
-    })).or_else(|| read_registrations(tray, cache, generation, || false));
+            })
+        }))
+    }).or_else(|| read_registrations(tray, cache, generation, || false));
     if right {
         // 顶部栏在按下时收到点击，交接前等待物理右键释放，避免释放消息关掉原生菜单。
         wait_until(|| unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) >= 0 });
@@ -1819,6 +1889,8 @@ pub struct TrayIconCache {
     bytes: std::sync::atomic::AtomicUsize,
     mouse_menus: Mutex<HashSet<String>>,
     registrations: Mutex<Option<(u32, u64, Arc<[Registration]>)>>,
+    /// 同路径同 UID 的图标各自保留对应的回调窗口，完整扫描成功后才更新。
+    legacy_owners: Mutex<HashMap<u64, (isize, u32)>>,
     flashes: Mutex<HashMap<String, FlashDisplay>>,
     /// 注册表 `IconSnapshot` 原始字节哈希（id -> (hash, generation)），用于感知图标动态更新并避免重复 WIC 解码。
     snapshot_hashes: Mutex<HashMap<u64, (u64, u64)>>,
@@ -1837,6 +1909,7 @@ impl Default for TrayIconCache {
             bytes: std::sync::atomic::AtomicUsize::new(0),
             mouse_menus: Default::default(),
             registrations: Default::default(),
+            legacy_owners: Default::default(),
             flashes: Default::default(),
             snapshot_hashes: Default::default(),
             active_reg_ids: Default::default(),
@@ -2270,6 +2343,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow,
             app_exe: None,
+            owner_pid: None,
             app_hwnds: Vec::new(),
         }
     }
@@ -2282,6 +2356,7 @@ mod tests {
             uia_key: Some(key),
             registration: Some(id),
             app_exe: Some(exe.into()),
+            legacy_keys: vec![format!("app:{}", canonical_exe_lower(exe))],
             ..tray_item("微信", true)
         }
     }
@@ -2386,13 +2461,11 @@ mod tests {
             exe: format!(r"C:\{app}.exe"),
             windows: Vec::new(),
         });
-        let mut raw = tray_item("second", true);
-        raw.registration = Some(42);
-        raw.app_exe = Some(r"C:\first.exe".into());
+        let raw = TrayItem { native_tip: Some("second".into()), ..registered_tray_item(r"C:\first.exe", 42) };
         let shelf = build_shelf_items(&apps, &[raw]);
         assert_eq!(shelf.len(), 2);
-        assert_eq!(shelf[0].registration, Some(42));
-        assert_eq!(shelf[1].registration, None);
+        assert_eq!(shelf.iter().find(|item| item.key == "tray:42").unwrap().registration, Some(42));
+        assert_eq!(shelf.iter().find(|item| item.key == r"app:c:\second.exe").unwrap().registration, None);
     }
 
     #[test]
@@ -2413,19 +2486,19 @@ mod tests {
                 minimized: false,
             }],
         };
-        let tray = registered_tray_item(exe, 42);
+        let tray = TrayItem { owner_pid: Some(1), ..registered_tray_item(exe, 42) };
         let neighbor = tray_item("其他托盘图标", false);
         let raw = [tray.clone(), neighbor.clone()];
         let legacy = [app_key.into(), neighbor.key.clone(), tray.key.clone()];
         let legacy_window_key = format!(r"app:\\?\{}", exe.to_lowercase());
-        let expected = [app_key.to_string(), neighbor.key];
+        let expected = [tray.key.clone(), neighbor.key];
         let mut pins = legacy.to_vec();
 
         // 用两种旧版键分别模拟首位，确保回到窗口态后仍是同一个可点击入口。
         for running in [std::slice::from_ref(&app), &[], std::slice::from_ref(&app)] {
             let shelf = build_shelf_items(running, &raw);
             assert_eq!(shelf.len(), 2);
-            let icon = shelf.iter().find(|item| item.key == app_key).unwrap();
+            let icon = shelf.iter().find(|item| item.key == tray.key).unwrap();
             assert_eq!(icon.registration, Some(42));
             assert_eq!(icon.uia_key, tray.uia_key);
             assert_eq!(icon.app_hwnds.is_empty(), running.is_empty());
@@ -2443,7 +2516,7 @@ mod tests {
         let primary = registered_tray_item(exe, 42);
         let secondary = registered_tray_item(exe, 99);
         let legacy = [secondary.key.clone(), primary.key.clone()];
-        let expected = [secondary.key.clone(), r"app:c:\software\weixin\weixin.exe".into()];
+        let expected = [secondary.key.clone(), primary.key.clone()];
 
         // 同一进程的多个注册项仍有各自的固定位置，扫描顺序不决定应用入口。
         for raw in [[primary.clone(), secondary.clone()], [secondary.clone(), primary.clone()]] {
@@ -2452,6 +2525,51 @@ mod tests {
             assert_eq!(resolve_pinned_keys(&legacy, &shelf), expected);
             assert_eq!(shelf.iter().find(|item| item.key == expected[1]).unwrap().registration, Some(42));
         }
+    }
+
+    #[test]
+    fn multi_instance_pins_and_dock_selection_follow_their_registration() {
+        let exe = r"c:\apps\example.exe";
+        let original = TrayItem { owner_pid: Some(10), ..registered_tray_item(exe, 99) };
+        let second = TrayItem { owner_pid: Some(20), legacy_keys: Vec::new(), ..registered_tray_item(exe, 42) };
+        let mut app = RuntimeApp { key: exe.into(), exe: exe.into(), label: "Example".into(), windows: vec![] };
+        for (pid, handle) in [(20, 2), (10, 1)] {
+            app.windows.push(WinInfo {
+                hwnd: HWND(handle as *mut _), pid, exe: exe.into(), exe_raw: exe.into(),
+                title: "Example".into(), display_name: "Example".into(), minimized: false,
+            });
+        }
+        let apps = std::slice::from_ref(&app);
+        let first_shelf = build_shelf_items(apps, std::slice::from_ref(&original));
+        let mut pins = resolve_pinned_keys(&[format!("app:{exe}")], &first_shelf);
+        pins.push(second.key.clone());
+        assert_eq!(pins, ["tray:99", "tray:42"]);
+        let raw = [second.clone(), original.clone()];
+        let shelf = build_shelf_items(apps, &raw);
+        assert_eq!(resolve_pinned_keys(&[format!("app:{exe}")], &shelf), [original.key.clone()]);
+        assert_eq!(resolve_pinned_keys(&pins, &shelf), pins);
+        assert_eq!(shelf[0].app_hwnds, [2]);
+        assert_eq!(shelf[1].app_hwnds, [1]);
+        assert_eq!(select_registered_item(&shelf, exe, Some(10)).unwrap().key, original.key);
+
+        // 最小化仍是可切换窗口，关窗到后台和退出则各自保留固定键的归属。
+        app.windows[1].minimized = true;
+        let shelf = build_shelf_items(std::slice::from_ref(&app), &raw);
+        assert_eq!(shelf[1].app_hwnds, [1]);
+        app.windows.remove(1);
+        let shelf = build_shelf_items(std::slice::from_ref(&app), &raw);
+        assert!(shelf[1].app_hwnds.is_empty());
+        assert_eq!(resolve_pinned_keys(&pins, &shelf), pins);
+        let shelf = build_shelf_items(std::slice::from_ref(&app), std::slice::from_ref(&second));
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(resolve_pinned_keys(&pins, &shelf), pins);
+
+        // 只有路径的 GUID 图标继续使用自己的原生入口。
+        let guid = TrayItem { owner_pid: None, ..second };
+        let shelf = build_shelf_items(&[app], &[guid, original]);
+        assert!(shelf.iter().all(|item| item.app_hwnds.is_empty()));
+        assert_eq!(resolve_pinned_keys(&pins, &shelf), pins);
+        assert!(select_registered_item(&shelf, r"c:\apps\other.exe", Some(10)).is_none());
     }
 
     #[test]
@@ -2528,10 +2646,12 @@ mod tests {
         use super::super::tray_registry::Registration;
         let mk_reg = |id: u64, names: &[&str], order: Option<usize>| Registration {
             id,
+            settings_id: id,
             exe: format!(r"C:\app{id}.exe"),
             names: names.iter().map(|s| (*s).to_string()).collect(),
             initial_tip: names.first().map(|s| (*s).to_string()),
             pids: vec![id as u32],
+            owner_pid: Some(id as u32),
             rect: RECT::default(),
             overflow: true,
             order,
@@ -2587,6 +2707,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: true,
             app_exe: None,
+            owner_pid: None,
             app_hwnds: Vec::new(),
         }];
         let mut gen = 1;
@@ -2599,6 +2720,7 @@ mod tests {
             legacy_keys: vec![tray_key("同步成功", 0)],
             overflow: true,
             app_exe: Some(r"C:\BaiduNetdiskUnite.exe".into()),
+            owner_pid: Some(42),
             app_hwnds: Vec::new(),
         };
         let snap = TraySnapshot {

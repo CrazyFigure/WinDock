@@ -10,8 +10,8 @@ use windows::Win32::UI::Shell::{
     FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_NOASYNC,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindow, PostMessageW, ShowWindowAsync, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE, WM_SYSCOMMAND,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, ShowWindowAsync, SC_MINIMIZE, SC_RESTORE,
+    SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_SYSCOMMAND,
 };
 
 use crate::config::{DockItem, DockItems};
@@ -174,7 +174,7 @@ pub fn build_entries(items: &DockItems, apps: &[RuntimeApp], show_running: bool)
             }
             _ => {
                 let exe = resolve_item_exe(item);
-                let key = exe.to_lowercase();
+                let key = crate::taskbar::canonical_exe_lower(&exe);
                 let app = apps.iter().find(|a| a.key == key);
                 let label = resolve_dock_item_label(item, app.map(|a| a.label.as_str()));
                 list.apps.push(Entry {
@@ -334,11 +334,6 @@ pub fn migrate_dock_item_label(item: &mut DockItem) -> bool {
     true
 }
 
-/// 是否有运行窗口。
-pub fn has_windows(entry: &Entry) -> bool {
-    !entry.windows.is_empty()
-}
-
 /// 请求窗口切换显示状态。部分窗口拒绝直接切换，改由目标处理原生系统菜单命令。
 fn change_window_state(hwnd: HWND, state: SHOW_WINDOW_CMD, command: u32) {
     unsafe {
@@ -360,6 +355,16 @@ pub fn activate_window(hwnd: HWND) {
         }
     }
     bring_to_front(hwnd);
+}
+
+/// 恢复已核对归属的隐藏主窗口，按原来的最小化或最大化状态交给 Windows 显示。
+pub fn restore_hidden_window(hwnd: HWND) {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        }
+    }
+    activate_window(hwnd);
 }
 
 /// 最小化当前 Dock 条目对应的窗口。

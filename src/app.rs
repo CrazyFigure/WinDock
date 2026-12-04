@@ -41,7 +41,7 @@ use crate::topbar::color_sync::{self, Rgb};
 use crate::topbar::ime::{self, WM_APP_IME_SYNC};
 use crate::topbar::panel::{NetworkData, PanelAction, PanelKind, StatusPanel};
 use crate::topbar::status;
-use crate::topbar::tray_mirror::{self, TrayIconCache, TrayInvocation, TrayItem, TrayRefreshRequest, TraySnapshot};
+use crate::topbar::tray_mirror::{self, TrayIconCache, TrayInvocation, TrayItem, TrayOutcome, TrayRefreshRequest, TraySnapshot, TrayTarget};
 use crate::topbar::tray_popover::Popover;
 use crate::topbar::tray_popup::{CancelSignal, CoverContext, WM_APP_TRAY_COVER_ZORDER};
 use crate::topbar::tray_tooltip::{TipTarget, TrayTooltip, TIMER_TRAY_TIP};
@@ -368,16 +368,37 @@ fn entries_equal(a: &crate::dock::items::EntryList, b: &crate::dock::items::Entr
 }
 
 struct TrayClick {
-    item: TrayItem,
+    target: TrayClickTarget,
     anchor: Option<RECT>,
     owner: HWND,
     is_popover: bool,
 }
 
+enum TrayClickTarget {
+    Shelf(TrayItem),
+    Dock(DockOpen),
+}
+
+/// 无窗口时保留原始启动参数，只有确认没有托盘入口时才使用。
+struct DockOpen {
+    exe: String,
+    pinned: Option<DockItem>,
+}
+
+impl DockOpen {
+    fn launch(&self) {
+        if let Some(item) = &self.pinned {
+            items::launch_item(item);
+        } else if !self.exe.is_empty() {
+            let _ = crate::win32::open_shell_path("open", &self.exe, None);
+        }
+    }
+}
+
 enum TrayWork {
     // 图标采样中的用户点击排在其后，避免两个后台线程同时操作同一个原生托盘。
     Refresh { cancel: Arc<CancelSignal>, reading_overflow: bool, queued_click: Option<TrayClick> },
-    Click { right: bool, screen: POINT, anchor: Option<RECT>, owner: HWND, is_popover: bool, queued_click: Option<TrayClick> },
+    Click { right: bool, screen: POINT, anchor: Option<RECT>, owner: HWND, is_popover: bool, dock_open: Option<DockOpen>, queued_click: Option<TrayClick> },
 }
 
 /// 判断光标是否正处于指定显示器底部任务栏与 Dock 交互热区（用于延后后台托盘遮罩采样）。
@@ -810,6 +831,8 @@ pub struct App {
     /// 再次单击图标收起预览后暂存 `(dock_idx, entry_idx)`，鼠标移开前不再由悬停自动重开
     pub preview_suppressed_hover: Option<(usize, usize)>,
     pub snap: MonitorState,
+    /// Dock 归并显示同路径窗口，后台恢复时仍优先回到上次使用的实例。
+    recent_app_windows: HashMap<String, (isize, u32)>,
     pub dock_visible: bool,
     pub topbar_visible: bool,
     pub dock_revealed: bool,
@@ -961,6 +984,7 @@ pub fn run(open_settings: bool) -> i32 {
         preview_leave_at: None,
         preview_suppressed_hover: None,
         snap: monitor::snapshot(),
+        recent_app_windows: HashMap::new(),
         dock_visible: true,
         topbar_visible: true,
         dock_revealed: false,
@@ -1350,6 +1374,9 @@ impl App {
     pub fn refresh_entries(&mut self) {
         if self.docks.is_empty() {
             return;
+        }
+        if let Some(window) = self.snap.windows.iter().find(|window| window.hwnd.0 as isize == self.snap.foreground) {
+            self.recent_app_windows.insert(window.exe.clone(), (self.snap.foreground, window.pid));
         }
         let cfg = &self.config.dock;
         let apps = monitor::running_apps();
@@ -3556,15 +3583,9 @@ impl App {
         }
         let item = e.pinned.and_then(|p| self.pinned_item(p));
         match id {
-            // 「打开」优先切回已运行窗口，避免把便携应用的映像路径当作文件交给 Shell。
-            M_APP_OPEN if items::has_windows(&e) => {
-                if let [(hwnd, _)] = e.windows.as_slice() {
-                    items::activate_window(HWND(*hwnd as *mut _));
-                } else {
-                    self.activate_entry_on_dock(di, i);
-                }
-            }
-            M_APP_OPEN | M_APP_NEW => {
+            M_APP_OPEN => self.open_dock_entry(di, i, false),
+            // 显式新建保留原有启动语义，绕过窗口和托盘恢复。
+            M_APP_NEW => {
                 if let Some(it) = &item {
                     items::launch_item(it);
                 } else if let Some(exe) = &e.running_exe {
@@ -3865,8 +3886,10 @@ impl App {
             return;
         }
         let mut v = vec![MenuItem::normal(M_APP_OPEN, "打开")];
-        if e.pinned.is_some() {
+        if e.pinned.is_some() || e.running_exe.is_some() {
             v.push(MenuItem::normal(M_APP_NEW, "新建窗口"));
+        }
+        if e.pinned.is_some() {
             v.push(MenuItem::normal(M_APP_ADMIN, "以管理员身份运行"));
             v.push(MenuItem::normal(M_APP_LOCATION, "打开所在位置"));
         }
@@ -4061,6 +4084,11 @@ impl App {
     }
 
     fn activate_entry_on_dock(&mut self, dock_idx: usize, i: usize) {
+        self.open_dock_entry(dock_idx, i, true);
+    }
+
+    /// 左键和「打开」共用现有窗口、后台托盘与正常启动的顺序。
+    fn open_dock_entry(&mut self, dock_idx: usize, i: usize, toggle: bool) {
         let di = if dock_idx < self.docks.len() { dock_idx } else { 0 };
         let Some(dock) = self.docks.get(di) else { return };
         let n = dock.entries.apps.len();
@@ -4073,31 +4101,35 @@ impl App {
             items::toggle_launchpad(&self.config.general.winlaunchpad_path);
             return;
         }
-        match e.windows.len() {
+        // 关闭窗口的 WinEvent 可能还在队列中，点击时核对当前可见状态。
+        let windows: Vec<_> = e.windows.iter().filter(|(handle, _)| unsafe {
+            IsWindowVisible(HWND(*handle as *mut _)).as_bool()
+        }).collect();
+        match windows.len() {
             1 => {
-                let target = HWND(e.windows[0].0 as *mut _);
+                let target = HWND(windows[0].0 as *mut _);
                 let is_fg = unsafe { GetForegroundWindow() == target && !IsIconic(target).as_bool() };
-                if is_fg {
+                if toggle && is_fg {
                     items::minimize_window(target);
                 } else {
                     items::activate_window(target);
                 }
             }
             0 => {
-                // 未运行时触发启动弹跳动效并打开应用
-                for d in &mut self.docks {
-                    d.trigger_bounce(i);
-                }
-                self.ensure_frame();
-                if let Some(p) = e.pinned.and_then(|p| self.pinned_item(p)) {
-                    items::launch_item(&p);
-                } else if let Some(exe) = &e.running_exe {
-                    let _ = crate::win32::open_shell_path("open", exe, None);
+                let pinned = e.pinned.and_then(|p| self.pinned_item(p));
+                let exe = e.running_exe.or_else(|| pinned.as_ref().map(items::resolve_item_exe)).unwrap_or_default();
+                let open = DockOpen { exe: taskbar::canonical_exe_lower(&exe), pinned };
+                if !open.exe.is_empty() {
+                    self.invoke_tray(TrayClick {
+                        target: TrayClickTarget::Dock(open), anchor: None, owner: dock.hwnd_overlay, is_popover: false,
+                    });
+                } else {
+                    open.launch();
                 }
             }
             _ => {
                 // 多窗口应用左键单击直接展示与悬停一致的实时预览浮窗；若已由单击固定展开则再次点击收起
-                if self.window_preview.matches_target(di, i) && self.window_preview.pinned_by_click {
+                if toggle && self.window_preview.matches_target(di, i) && self.window_preview.pinned_by_click {
                     self.close_window_preview();
                     self.preview_suppressed_hover = Some((di, i));
                 } else {
@@ -4531,25 +4563,26 @@ impl App {
 
     /// 顶部栏和收纳格共用原生托盘交互。普通窗口仍有自己的窗口菜单。
     fn invoke_tray_native(&mut self, owner: HWND, item: TrayItem, anchor: Option<RECT>) {
-        self.invoke_tray(TrayClick { item, anchor, owner, is_popover: false });
+        self.invoke_tray(TrayClick { target: TrayClickTarget::Shelf(item), anchor, owner, is_popover: false });
     }
 
     fn invoke_tray(&mut self, click: TrayClick) {
         self.tray_tip.clear(self.hwnd);
         self.tray_gate.clear_suppressed();
-        let TrayClick { item, anchor, owner, is_popover } = click;
+        let TrayClick { target, anchor, owner, is_popover } = click;
         let right = anchor.is_some();
         let screen = anchor.map_or(POINT::default(), |icon| POINT { x: icon.left, y: icon.bottom });
         if !right && self.tray_gate.context.as_ref().is_some_and(|ctx| ctx.menu.is_none()) {
             self.clear_tray_context();
         }
-        if !right && !item.app_hwnds.is_empty() {
-            self.invoke_window_shelf_item(&item, false, screen);
-            return;
-        }
-        if right {
-            // 右键请求发起即锁定当前来源图标的提示抑制，覆盖光标临时迁出与归还全过程
-            self.set_tray_context(owner, item.key.clone(), is_popover);
+        if let TrayClickTarget::Shelf(item) = &target {
+            if !right && self.invoke_window_shelf_item(item, false, screen) {
+                return;
+            }
+            if right {
+                // 右键请求发起即锁定当前来源图标的提示抑制，覆盖光标临时迁出与归还全过程
+                self.set_tray_context(owner, item.key.clone(), is_popover);
+            }
         }
         if let Some(work) = &mut self.tray_work {
             let queued_click = match work {
@@ -4557,18 +4590,30 @@ impl App {
                     cancel.cancel();
                     queued_click
                 }
-                TrayWork::Click { queued_click, .. } => queued_click,
+                TrayWork::Click { dock_open, queued_click, .. } => {
+                    if let TrayClickTarget::Dock(open) = &target {
+                        if dock_open.as_ref().is_some_and(|pending| pending.exe == open.exe) {
+                            return;
+                        }
+                    }
+                    queued_click
+                }
             };
-            *queued_click = Some(TrayClick { item, anchor, owner, is_popover });
+            *queued_click = Some(TrayClick { target, anchor, owner, is_popover });
             return;
         }
+        let (request, dock_open) = match target {
+            TrayClickTarget::Shelf(item) => (TrayTarget::Shelf(item), None),
+            TrayClickTarget::Dock(open) => (TrayTarget::Dock {
+                exe: open.exe.clone(), recent_window: self.recent_app_windows.get(&open.exe).copied(),
+            }, Some(open)),
+        };
         let peek = self.taskbar.begin_tray_peek();
         let cover = self.tray_cover_context();
-        if tray_mirror::spawn_invocation(self.hwnd, item.clone(), anchor, peek, self.tray_icons.clone(), cover) {
-            self.tray_work = Some(TrayWork::Click { right, screen, anchor, owner, is_popover, queued_click: None });
+        if tray_mirror::spawn_invocation(self.hwnd, request, anchor, peek, self.tray_icons.clone(), cover) {
+            self.tray_work = Some(TrayWork::Click { right, screen, anchor, owner, is_popover, dock_open, queued_click: None });
         } else {
             self.taskbar.end_tray_peek();
-            self.invoke_window_shelf_item(&item, right, screen);
             if is_popover {
                 self.close_popover();
             } else if right {
@@ -4578,9 +4623,21 @@ impl App {
     }
 
     fn on_tray_invoked(&mut self, result: TrayInvocation) {
-        let Some(TrayWork::Click { right, screen, anchor, owner, is_popover, queued_click }) = self.tray_work.take() else { return };
+        let Some(TrayWork::Click { right, screen, anchor, owner, is_popover, dock_open, queued_click }) = self.tray_work.take() else { return };
         self.taskbar.end_tray_peek();
         self.apply_tray_snapshot(result.snapshot);
+        if let Some(open) = dock_open {
+            match &result.outcome {
+                TrayOutcome::DockWithoutTray => self.finish_dock_open(owner, &open),
+                TrayOutcome::DockHiddenWindow(handle, pid) => {
+                    let hwnd = HWND(*handle as *mut _);
+                    if taskbar::window_pid(hwnd) == *pid && taskbar::process_image(*pid) == open.exe {
+                        items::restore_hidden_window(hwnd);
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(click) = queued_click {
             if right && click.anchor.is_none() {
                 self.clear_tray_context();
@@ -4588,22 +4645,26 @@ impl App {
             self.invoke_tray(click);
             return;
         }
-        // 普通窗口才回退到窗口菜单。
-        if result.ordinary_window {
-            self.invoke_window_shelf_item(&result.target, right, screen);
-            if is_popover {
-                self.close_popover();
-            } else if right {
-                self.clear_tray_context();
+        let item = match result.outcome {
+            // 普通窗口才回退到窗口菜单。
+            TrayOutcome::Window(item) => {
+                self.invoke_window_shelf_item(&item, right, screen);
+                if is_popover {
+                    self.close_popover();
+                } else if right {
+                    self.clear_tray_context();
+                }
+                return;
             }
-            return;
-        }
+            TrayOutcome::Native(item) => item,
+            _ => return,
+        };
         if right
             && self
                 .tray_gate
                 .context
                 .as_ref()
-                .is_some_and(|ctx| ctx.owner == owner && ctx.key == result.target.key)
+                .is_some_and(|ctx| ctx.owner == owner && ctx.key == item.key)
         {
             if let Some(menu) = result.menu {
                 if let Some(ctx) = &mut self.tray_gate.context {
@@ -4618,33 +4679,62 @@ impl App {
             } else {
                 self.clear_tray_context();
                 // 未能捕获菜单窗口句柄时，只要光标仍停留在该图标上则继续抑制提示直到离开
-                if self.cursor_on_tray_item(owner, &result.target.key) {
-                    self.tray_gate.suppressed = Some((owner, result.target.key));
+                if self.cursor_on_tray_item(owner, &item.key) {
+                    self.tray_gate.suppressed = Some((owner, item.key));
                 }
             }
         }
     }
 
-    /// 普通窗口沿用系统菜单或前置、最小化切换。
-    fn invoke_window_shelf_item(&self, item: &TrayItem, right: bool, screen: POINT) {
-        if let Some(&first_h) = item.app_hwnds.first() {
-            let target = HWND(first_h as *mut _);
-            if !unsafe { IsWindow(target).as_bool() } {
+    /// 等待后台扫描时若窗口已经打开，直接切换过去，避免二次启动。
+    fn finish_dock_open(&mut self, owner: HWND, open: &DockOpen) {
+        if monitor::refresh() {
+            self.snap = monitor::snapshot();
+            self.refresh_entries();
+            self.sync_shelf_items();
+            self.on_state_changed();
+        }
+        if let Some(app) = monitor::running_apps().into_iter().find(|app| app.key == open.exe) {
+            if let Some(window) = app.windows.first() {
+                items::activate_window(window.hwnd);
                 return;
             }
+        }
+        if let Some(index) = self.docks.iter().find(|dock| dock.hwnd_overlay == owner).and_then(|dock| {
+            dock.entries.apps.iter().position(|entry| {
+                open.pinned.as_ref().is_some_and(|item| item.id == entry.id)
+                    || (open.pinned.is_none() && entry.running_exe.as_deref() == Some(open.exe.as_str()))
+            })
+        }) {
+            for dock in &mut self.docks {
+                dock.trigger_bounce(index);
+            }
+            self.ensure_frame();
+        }
+        open.launch();
+    }
+
+    /// 普通窗口沿用系统菜单或前置、最小化切换，且只操作当前图标所属实例的可见窗口。
+    fn invoke_window_shelf_item(&self, item: &TrayItem, right: bool, screen: POINT) -> bool {
+        let foreground = unsafe { GetForegroundWindow() };
+        let target = item.app_hwnds.iter().map(|&handle| HWND(handle as *mut _)).filter(|&hwnd| {
+            (unsafe { IsWindowVisible(hwnd).as_bool() })
+                && item.owner_pid.is_none_or(|pid| taskbar::window_pid(hwnd) == pid)
+        }).min_by_key(|&hwnd| hwnd != foreground);
+        if let Some(target) = target {
             if right {
                 self.show_native_window_system_menu(target, screen.x, screen.y);
             } else {
-                let is_fg = unsafe { GetForegroundWindow() == target && !IsIconic(target).as_bool() };
+                let is_fg = unsafe { foreground == target && !IsIconic(target).as_bool() };
                 if is_fg {
-                    unsafe {
-                        let _ = ShowWindow(target, SW_MINIMIZE);
-                    }
+                    items::minimize_window(target);
                 } else {
                     items::activate_window(target);
                 }
             }
+            return true;
         }
+        false
     }
 
     fn show_native_window_system_menu(&self, target: HWND, sx: i32, sy: i32) {
@@ -5674,7 +5764,7 @@ impl App {
         let Some(anchor) = p.cell_rect(index).and_then(|icon| tray_anchor(hwnd, icon)) else { return };
         let Some(p) = self.topbars[bi].popover.as_mut() else { return };
         p.set_context_key(Some(item.key.clone()));
-        self.invoke_tray(TrayClick { item, anchor: Some(anchor), owner: hwnd, is_popover: true });
+        self.invoke_tray(TrayClick { target: TrayClickTarget::Shelf(item), anchor: Some(anchor), owner: hwnd, is_popover: true });
     }
 
     /// 切换某应用/托盘图标「固定到顶部栏 / 收进折叠区」。
@@ -5924,6 +6014,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: false,
             app_exe: None,
+            owner_pid: None,
             app_hwnds: Vec::new(),
         };
         let items = vec![
@@ -6233,6 +6324,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow,
             app_exe: None,
+            owner_pid: None,
             app_hwnds: Vec::new(),
         };
         let items = vec![
@@ -6392,17 +6484,32 @@ mod tests {
         let cfg = Config::default();
         let mut dock = Dock::new(std::ptr::null_mut(), mon, &cfg.dock, &cfg.appearance)
             .expect("Dock test window should create");
+        // 在虚拟屏幕外创建可见窗口，覆盖真实点击时对已关闭和隐藏句柄的过滤。
+        struct TestWindows(Vec<HWND>);
+        impl Drop for TestWindows {
+            fn drop(&mut self) {
+                for hwnd in self.0.drain(..) {
+                    unsafe { let _ = DestroyWindow(hwnd); }
+                }
+            }
+        }
+        let mut test_windows = TestWindows(Vec::new());
+        let titles = ["mysql - 文件资源管理器", "mysql - 文件资源管理器", "WinLaunchpad - 文件资源管理器"];
+        for title in titles {
+            let wide_title = wide(title);
+            let hwnd = unsafe { CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR(wide_title.as_ptr()),
+                WS_POPUP | WS_VISIBLE, -30000, -30000, 100, 100, None, None, crate::win32::hinstance(), None,
+            ) }.expect("应用窗口夹具应创建成功");
+            test_windows.0.push(hwnd);
+        }
         let explorer_entry = Entry {
             id: "explorer".into(),
             pinned: Some(0),
             running_exe: Some(r"c:\windows\explorer.exe".into()),
             label: "文件管理器".into(),
             icon_key: "special:settings".into(),
-            windows: vec![
-                (9001, "mysql - 文件资源管理器".into()),
-                (9002, "mysql - 文件资源管理器".into()),
-                (9003, "WinLaunchpad - 文件资源管理器".into()),
-            ],
+            windows: test_windows.0.iter().zip(titles).map(|(hwnd, title)| (hwnd.0 as isize, title.into())).collect(),
         };
         dock.set_entries(EntryList {
             apps: vec![
@@ -6448,6 +6555,7 @@ mod tests {
             preview_leave_at: None,
             preview_suppressed_hover: None,
             snap: MonitorState::default(),
+            recent_app_windows: HashMap::new(),
             dock_visible: true,
             topbar_visible: true,
             dock_revealed: false,

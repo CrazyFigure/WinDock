@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use windows::core::{w, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, ERROR_NO_MORE_ITEMS, HWND, LPARAM, RECT, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_NO_MORE_ITEMS, FILETIME, HWND, LPARAM, RECT, WIN32_ERROR};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{
     SHCreateMemStream, SHGetKnownFolderPath, Shell_NotifyIconGetRect, KF_FLAG_DONT_VERIFY,
     NOTIFYICONIDENTIFIER,
@@ -31,10 +32,12 @@ const MAX_ICON_BYTES: u32 = 256 * 1024;
 /// 注册项和当前屏幕位置都有效时才使用该项，历史记录不会出现在顶部栏中。
 pub(super) struct Registration {
     pub id: u64,
+    pub settings_id: u64,
     pub exe: String,
     pub names: Vec<String>,
     pub initial_tip: Option<String>,
     pub pids: Vec<u32>,
+    pub owner_pid: Option<u32>,
     pub rect: RECT,
     pub overflow: bool,
     pub order: Option<usize>,
@@ -65,16 +68,20 @@ impl Registration {
     /// 实时查询当前图标在 Shell 中的最新屏幕矩形（用于溢出面板展开后按几何坐标精确对齐）。
     pub fn live_rect(&self) -> Option<RECT> {
         let (hwnd, uid, guid) = self.identity;
-        active_rect(HWND(hwnd as *mut _), uid, guid)
+        let hwnd = HWND(hwnd as *mut _);
+        if !hwnd.0.is_null() && Some(window_pid(hwnd)) != self.owner_pid {
+            return None;
+        }
+        active_rect(hwnd, uid, guid)
     }
 
     /// 点击时直接核对目标的 Shell 坐标与显隐设置，防止使用已经调整过的旧槽位。
     pub fn current_placement(&self) -> Option<(RECT, bool)> {
-        let (hwnd, uid, guid) = self.identity;
-        let rect = active_rect(HWND(hwnd as *mut _), uid, guid)?;
+        let rect = self.live_rect()?;
         let key = settings()?;
-        let child: Vec<_> = self.id.to_string().encode_utf16().chain([0]).collect();
-        let overflow = dword(key.0, PCWSTR(child.as_ptr()), w!("IsPromoted")) != Some(1);
+        let child: Vec<_> = self.settings_id.to_string().encode_utf16().chain([0]).collect();
+        let overflow = self.id != self.settings_id
+            || dword(key.0, PCWSTR(child.as_ptr()), w!("IsPromoted")) != Some(1);
         Some((rect, overflow))
     }
 }
@@ -275,7 +282,7 @@ fn windows_by_exe() -> HashMap<String, Vec<HWND>> {
         let _ = EnumWindows(Some(collect), data);
         let mut previous = HWND::default();
         while let Ok(hwnd) = FindWindowExW(HWND_MESSAGE, previous, None, None) {
-            collect(hwnd, data);
+            let _ = collect(hwnd, data);
             previous = hwnd;
         }
     }
@@ -370,6 +377,7 @@ fn decode_snapshot(factory: &IWICImagingFactory, data: &[u8]) -> Option<IconPixe
 /// 从 Explorer 的设置读取候选项，再由 Shell 查询实际注册状态，避免把历史图标当成活动项。
 pub(super) fn active_registrations(
     tray: HWND,
+    legacy_owners: &mut HashMap<u64, (isize, u32)>,
     snapshot_unchanged: impl Fn(u64, u64) -> bool,
     canceled: impl Fn() -> bool,
 ) -> Option<Vec<Registration>> {
@@ -387,6 +395,7 @@ pub(super) fn active_registrations(
     let factory: Option<IWICImagingFactory> =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
     let mut seen = HashSet::new();
+    let mut active_legacy_ids = HashSet::new();
     let mut registered = Vec::new();
     for index in 0..MAX_SETTINGS {
         if canceled() {
@@ -432,31 +441,46 @@ pub(super) fn active_registrations(
             .as_deref()
             .and_then(parse_guid)
             .filter(|guid| *guid != GUID::zeroed());
-        let (rect, pids, identity) = if let Some(guid) = parsed_guid {
+        let icons = if let Some(guid) = parsed_guid {
             let Some(rect) = active_rect(HWND::default(), 0, guid) else {
                 continue;
             };
             if !seen.insert((0, u128::from(guid))) {
                 continue;
             }
-            (rect, windows.iter().map(|&hwnd| window_pid(hwnd)).collect(), (0, 0, guid))
+            let mut pids: Vec<_> = windows.iter().map(|&hwnd| window_pid(hwnd)).filter(|&pid| pid != 0).collect();
+            pids.sort_unstable();
+            pids.dedup();
+            let owner = pids.first().copied().filter(|_| pids.len() == 1);
+            vec![(id, rect, pids, owner, (0, 0, guid))]
         } else {
             let Some(uid) = dword(key.0, child, w!("UID")) else {
                 continue;
             };
-            let Some((hwnd, rect)) = windows
-                .iter()
-                .find_map(|&hwnd| active_rect(hwnd, uid, GUID::zeroed()).map(|rect| (hwnd, rect)))
-            else {
-                continue;
-            };
-            if !seen.insert((hwnd.0 as isize, u128::from(uid))) {
+            // 同路径的多开进程可能共用一条 UID 设置，Shell 通过回调 HWND 区分实际图标。
+            let callbacks: Vec<_> = windows.iter().filter_map(|&hwnd| {
+                let pid = window_pid(hwnd);
+                let rect = active_rect(hwnd, uid, GUID::zeroed())?;
+                let handle = hwnd.0 as isize;
+                (pid != 0 && seen.insert((handle, u128::from(uid)))).then_some(((handle, pid), rect))
+            }).collect();
+            if callbacks.is_empty() {
                 continue;
             }
-            let mut owners: Vec<_> = windows.iter().map(|&window| window_pid(window)).collect();
-            owners.sort_unstable();
-            owners.dedup();
-            (rect, owners, (hwnd.0 as isize, uid, GUID::zeroed()))
+            active_legacy_ids.insert(id);
+            let primary = *legacy_owners.entry(id).or_insert_with(|| {
+                // 首次扫描已存在多个实例时，将原固定项交给最早启动的实例。
+                if callbacks.len() == 1 {
+                    return callbacks[0].0;
+                }
+                callbacks.iter().map(|&(owner, _)| owner)
+                    .min_by_key(|&(hwnd, pid)| (process_started_at(pid), pid, hwnd)).unwrap()
+            });
+            callbacks.into_iter().map(|(owner @ (hwnd, pid), rect)| {
+                // 首个实例退出后保留原固定键的归属，直到这组回调全部注销。
+                let key = legacy_icon_id(id, primary, owner);
+                (key, rect, vec![pid], Some(pid), (hwnd, uid, GUID::zeroed()))
+            }).collect()
         };
         let initial_tip = string(key.0, child, w!("InitialTooltip")).filter(|tip| !tip.trim().is_empty());
         let names = build_registration_names(
@@ -466,40 +490,69 @@ pub(super) fn active_registrations(
             file,
         );
         // 仅当注册表 IconSnapshot 原始字节哈希发生变化时重新解码，兼顾低开销与图标动态刷新
-        let (pixels, snapshot_hash) = match binary(key.0, child, w!("IconSnapshot"), MAX_ICON_BYTES) {
-            Some(data) => {
-                let hash = crate::win32::fnv1a64(&data);
-                if snapshot_unchanged(id, hash) {
-                    (None, Some(hash))
-                } else {
-                    let decoded = factory.as_ref().and_then(|factory| decode_snapshot(factory, &data));
-                    (decoded, Some(hash))
-                }
-            }
-            None => (None, None),
-        };
+        let snapshot = binary(key.0, child, w!("IconSnapshot"), MAX_ICON_BYTES)
+            .map(|data| (crate::win32::fnv1a64(&data), data));
         let overflow = dword(key.0, child, w!("IsPromoted")) != Some(1);
-        registered.push(Registration {
-            id,
-            exe,
-            names,
-            initial_tip,
-            pids,
-            rect,
-            overflow,
-            order: order.get(&id).copied(),
-            pixels,
-            snapshot_hash,
-            identity,
-        });
+        for (icon_id, rect, pids, owner_pid, identity) in icons {
+            let snapshot_hash = snapshot.as_ref().map(|(hash, _)| *hash);
+            let pixels = snapshot.as_ref().filter(|(hash, _)| !snapshot_unchanged(icon_id, *hash))
+                .and_then(|(_, data)| factory.as_ref().and_then(|factory| decode_snapshot(factory, data)));
+            registered.push(Registration {
+                id: icon_id,
+                settings_id: id,
+                exe: exe.clone(),
+                names: names.clone(),
+                initial_tip: initial_tip.clone(),
+                pids,
+                owner_pid,
+                rect,
+                // 额外回调没有独立的提升设置与排序，交给实时 Shell 槽位定位。
+                overflow: overflow || icon_id != id,
+                order: (icon_id == id).then(|| order.get(&id).copied()).flatten(),
+                pixels,
+                snapshot_hash,
+                identity,
+            });
+        }
     }
+    legacy_owners.retain(|id, _| active_legacy_ids.contains(id));
     registered.sort_by_key(|item| (item.overflow, item.order.unwrap_or(usize::MAX), item.id));
     Some(registered)
+}
+
+/// 共享设置中的额外回调在当前实例存活期间使用独立的托盘键。
+fn legacy_icon_id(id: u64, primary: (isize, u32), owner: (isize, u32)) -> u64 {
+    if owner == primary {
+        return id;
+    }
+    crate::win32::fnv1a64(format!("tray-callback:{id}:{}:{}", owner.0, owner.1).as_bytes())
+}
+
+/// 使用进程创建时间排序，查询受限时回退到稳定的 PID 和窗口句柄顺序。
+fn process_started_at(pid: u32) -> u64 {
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return u64::MAX };
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let result = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        result.map_or(u64::MAX, |_| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_uid_callbacks_keep_distinct_pin_ids() {
+        let primary = (101, 10);
+        let secondary = (202, 20);
+        assert_eq!(legacy_icon_id(42, primary, primary), 42);
+        let secondary_id = legacy_icon_id(42, primary, secondary);
+        assert_ne!(secondary_id, 42);
+        assert_ne!(secondary_id, legacy_icon_id(42, primary, (secondary.0, 30)));
+        assert_ne!(secondary_id, legacy_icon_id(42, primary, (303, secondary.1)));
+    }
 
     #[test]
     fn expands_the_known_folder_in_packaged_application_paths() {

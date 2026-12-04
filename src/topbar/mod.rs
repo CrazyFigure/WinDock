@@ -1103,6 +1103,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: false,
             app_exe: None,
+            owner_pid: None,
             app_hwnds: Vec::new(),
         };
         bar.tray_items = vec![mk_item("a"), mk_item("b"), mk_item("c")];
