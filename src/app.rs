@@ -76,8 +76,8 @@ const TIMER_TRAY_FLASH: usize = 6;
 const TRAY_FLASH_IDLE_MS: u32 = 1000;
 /// 等待滚动或键盘操作暂歇后再借用原生任务栏。
 const TRAY_CAPTURE_IDLE_MS: u32 = 350;
-/// 有已确认的闪烁时提前复查原生画面，给两次任务栏借用之间留出空档。
-const TRAY_FLASH_RECHECK_DELAY: Duration = Duration::from_millis(450);
+/// 活跃闪烁期间适当放宽后台复查间隔，避免频繁重借任务栏与用户输入取消竞争。
+const TRAY_FLASH_RECHECK_DELAY: Duration = Duration::from_millis(1500);
 /// 固定溢出项首屏自动补采实时图的最大非取消尝试次数。
 const MAX_OVERFLOW_LIVE_ATTEMPTS: u8 = 3;
 /// 固定溢出项首屏补采重试防抖间隔（秒）。
@@ -860,6 +860,8 @@ pub struct App {
     pub last_tray_refresh: Option<Instant>,
     last_tray_details: Option<Instant>,
     tray_details_pending: bool,
+    /// 主动点开收纳浮层或悬停查看详情触发的溢出抓取可跳过耗时闪烁采样；首屏同步则保留。
+    tray_details_skip_flash: bool,
     /// 本会话内各固定溢出项已触发自动补采的非取消尝试次数，避免反复借用溢出面板。
     overflow_live_attempts: HashMap<String, u8>,
     /// 记录固定溢出项上一次是否有可见应用窗口，用于感知应用登录/切窗后重抓一次实时图标
@@ -1011,6 +1013,7 @@ pub fn run(open_settings: bool) -> i32 {
         last_tray_refresh: None,
         last_tray_details: None,
         tray_details_pending: false,
+        tray_details_skip_flash: false,
         overflow_live_attempts: HashMap::new(),
         pinned_overflow_window_state: HashMap::new(),
         tray_work: None,
@@ -2008,9 +2011,10 @@ impl App {
         false
     }
 
-    /// 主动发起一次包含原生溢出区实时抓图的托盘刷新，用于收纳格开启、手动刷新或首次同步固定溢出项。
+    /// 主动发起一次包含原生溢出区实时抓图的托盘刷新，用于收纳格开启或手动刷新。
     pub fn refresh_tray_with_overflow(&mut self) {
         self.tray_details_pending = true;
+        self.tray_details_skip_flash = true;
         self.cancel_background_tray_refresh();
         self.refresh_tray();
     }
@@ -2072,6 +2076,8 @@ impl App {
         }
         let peek = self.taskbar.begin_tray_peek();
         let reading_overflow = self.tray_details_pending;
+        // 用户主动点开收纳格或悬停详情触发溢出抓取时跳过长时闪烁采样，首屏补采则同轮完成静态抓图与闪烁识别
+        let sample_flash = !(reading_overflow && self.tray_details_skip_flash);
         let initial_live_sync = reading_overflow || self.has_uncaptured_pinned_live();
         // 主动或首屏尚未完成 Live 同步时，不因鼠标轻抖立即中止采样
         let cancel = Arc::new(if initial_live_sync {
@@ -2091,11 +2097,20 @@ impl App {
             item.overflow && item.uia_key.is_some() && bar.pinned.contains(&item.key)
         }));
         let cover = self.tray_cover_context();
-        let request = TrayRefreshRequest { peek, cancel: cancel.clone(), overflow: reading_overflow, pinned, watch_overflow, cover };
+        let request = TrayRefreshRequest {
+            peek,
+            cancel: cancel.clone(),
+            overflow: reading_overflow,
+            sample_flash,
+            pinned,
+            watch_overflow,
+            cover,
+        };
         if tray_mirror::spawn_refresh(self.hwnd, self.tray_icons.clone(), request) {
             self.last_tray_refresh = Some(Instant::now());
             if reading_overflow {
                 self.tray_details_pending = false;
+                self.tray_details_skip_flash = false;
                 self.last_tray_details = self.last_tray_refresh;
             }
             self.tray_work = Some(TrayWork::Refresh { cancel, reading_overflow, pending_overflow_keys, queued_click: None });
@@ -2134,6 +2149,19 @@ impl App {
             self.invoke_tray(click);
         } else if self.tray_details_pending {
             self.refresh_tray();
+        }
+    }
+
+    /// 统一计算后台托盘采样最小复查间隔，避免慢定时器与闪烁定时器抢跑重借任务栏。
+    fn tray_refresh_interval(active_flash: bool, tracks_notifications: bool, taskbar_open: bool) -> Duration {
+        if active_flash {
+            TRAY_FLASH_RECHECK_DELAY
+        } else if tracks_notifications {
+            Duration::from_millis(u64::from(TRAY_FLASH_IDLE_MS))
+        } else if taskbar_open {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(6)
         }
     }
 
@@ -2969,10 +2997,10 @@ impl App {
             }
             // 顶部固定的图标与收纳面板中的图标也需要跟随原生状态更新。
             let tracks_visible_icons = popover_open || !self.config.topbar.pinned_tray_keys.is_empty();
-            // 首次固定图标时先靠常规定时器发现，之后由闪烁定时器安排下一轮采样。
             let samples_notifications = self.tracks_pinned_tray_notifications();
-            let poll_seconds = if samples_notifications { 1 } else if taskbar_open { 2 } else { 6 };
-            let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= Duration::from_secs(poll_seconds));
+            let active_flash = self.tray_icons.has_active_flashes();
+            let interval = Self::tray_refresh_interval(active_flash, samples_notifications, taskbar_open);
+            let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
             let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
             let needs_initial_overflow = !taskbar_open && self.can_prepare_uncaptured_overflow();
             let ready_regular = (tracks_visible_icons || taskbar_open)
@@ -3192,9 +3220,11 @@ impl App {
     fn on_taskbar_created(&mut self) {
         self.tray.add();
         self.taskbar.on_taskbar_created();
-        // Explorer 重建会注销旧托盘按钮，等待新 Explorer 发布实际条目。
+        // Explorer 重建会注销旧托盘按钮，清空旧闪烁动画并等待新 Explorer 发布实际条目。
+        self.tray_icons.clear_flashes();
         self.tray_raw_items.clear();
         self.sync_shelf_items();
+        self.schedule_tray_flash();
         for bar in &mut self.topbars {
             // Explorer 重启后 AppBar 注册失效，需重新 ABM_NEW
             bar.appbar = false;
@@ -3229,6 +3259,7 @@ impl App {
                         && self.last_tray_details.is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
                     {
                         self.tray_details_pending = true;
+                        self.tray_details_skip_flash = true;
                         self.cancel_background_tray_refresh();
                         self.refresh_tray();
                     }
@@ -3240,8 +3271,8 @@ impl App {
                 let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
                 let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
                 let needs_initial_overflow = !taskbar_open && self.can_prepare_uncaptured_overflow();
-                // 活跃闪烁可以提前复查，后台采样仍让 Dock 交互和原生菜单优先；尚未完成首轮溢出抓图时及时补采。
-                let due = !active || self.last_tray_refresh.is_some_and(|last| last.elapsed() >= TRAY_FLASH_RECHECK_DELAY);
+                let interval = Self::tray_refresh_interval(active, tracking, taskbar_open);
+                let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
                 let ready_regular = tracking
                     && due
                     && crate::topbar::tray_popup::input_idle_for(TRAY_CAPTURE_IDLE_MS);
@@ -4782,6 +4813,11 @@ impl App {
             }
             self.invoke_tray(click);
             return;
+        }
+        // 左键激活托盘应用后往往会消除未读提示，清零刷新冷却以便空闲后立即复查停闪
+        if !right && self.tray_icons.has_active_flashes() {
+            self.last_tray_refresh = None;
+            self.schedule_tray_flash();
         }
         let item = match result.outcome {
             // 普通窗口才回退到窗口菜单。
@@ -6766,6 +6802,7 @@ mod tests {
             last_tray_refresh: None,
             last_tray_details: None,
             tray_details_pending: false,
+            tray_details_skip_flash: false,
             overflow_live_attempts: HashMap::new(),
             pinned_overflow_window_state: HashMap::new(),
             tray_work: None,
@@ -6870,5 +6907,25 @@ mod tests {
         app.docks[0].entries.apps[1].windows.clear();
         app.sync_open_window_preview();
         assert!(!app.window_preview.visible);
+    }
+
+    #[test]
+    fn tray_refresh_interval_keeps_active_flash_recheck_consistent() {
+        assert_eq!(
+            App::tray_refresh_interval(true, true, false),
+            TRAY_FLASH_RECHECK_DELAY
+        );
+        assert_eq!(
+            App::tray_refresh_interval(false, true, false),
+            Duration::from_millis(u64::from(TRAY_FLASH_IDLE_MS))
+        );
+        assert_eq!(
+            App::tray_refresh_interval(false, false, true),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            App::tray_refresh_interval(false, false, false),
+            Duration::from_secs(6)
+        );
     }
 }
