@@ -2102,7 +2102,6 @@ impl App {
         }
         let peek = self.taskbar.begin_tray_peek();
         let reading_overflow = self.tray_details_pending;
-        let urgent = self.tray_urgent_pending;
         // 用户主动点开收纳格或悬停详情触发溢出抓取时跳过长时闪烁采样，首屏补采则同轮完成静态抓图与闪烁识别
         let sample_flash = !(reading_overflow && self.tray_details_skip_flash);
         let initial_live_sync = reading_overflow || self.has_uncaptured_pinned_live();
@@ -2129,7 +2128,6 @@ impl App {
             cancel: cancel.clone(),
             overflow: reading_overflow,
             sample_flash,
-            urgent,
             pinned,
             watch_overflow,
             cover,

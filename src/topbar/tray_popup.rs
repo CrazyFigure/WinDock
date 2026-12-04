@@ -531,21 +531,33 @@ pub(crate) fn capture_screen_excluding_own(bounds: RECT) -> Option<DibTarget> {
 struct CoverWindowState {
     main_hwnd: isize,
     keep_above: Vec<isize>,
+    bounds: RECT,
     cancel: Option<Arc<CancelSignal>>,
 }
 
-/// 查找所有仍然有效且可见的 `keep_above` 窗口中 Z 序最靠后的句柄，便于把遮罩直接插在其后。
-fn lowest_visible_hwnd(hwnds: &[isize]) -> Option<HWND> {
-    let mut visible: Vec<HWND> = hwnds
+/// 收集与遮罩矩形相交且当前可见的 `keep_above` 窗口（不与遮罩重叠的窗口无需改变 Z 序）。
+fn visible_intersecting_keep_above(hwnds: &[isize], bounds: RECT) -> Vec<HWND> {
+    hwnds
         .iter()
         .filter_map(|&raw| {
             if raw == 0 {
                 return None;
             }
             let h = HWND(raw as *mut _);
-            unsafe { (IsWindow(h).as_bool() && IsWindowVisible(h).as_bool()).then_some(h) }
+            unsafe {
+                if !IsWindow(h).as_bool() || !IsWindowVisible(h).as_bool() {
+                    return None;
+                }
+                let mut wr = RECT::default();
+                (GetWindowRect(h, &mut wr).is_ok() && rects_intersect(wr, bounds)).then_some(h)
+            }
         })
-        .collect();
+        .collect()
+}
+
+/// 查找与遮罩相交的可见 `keep_above` 窗口中 Z 序最靠后的句柄，便于把遮罩直接插在其后。
+fn lowest_visible_hwnd_intersecting(hwnds: &[isize], bounds: RECT) -> Option<HWND> {
+    let mut visible = visible_intersecting_keep_above(hwnds, bounds);
     if visible.is_empty() {
         return None;
     }
@@ -569,21 +581,16 @@ fn lowest_visible_hwnd(hwnds: &[isize]) -> Option<HWND> {
     Some(lowest)
 }
 
-/// 检测 `cover` 在系统 Z 序中是否位于任意一个可见 `keep_above` 窗口的上方。
+/// 检测 `cover` 在系统 Z 序中是否位于任意一个与其相交的可见 `keep_above` 窗口的上方。
 fn is_cover_above_any_visible(cover: HWND, keep_above: &[isize]) -> bool {
     if cover.0.is_null() || keep_above.is_empty() {
         return false;
     }
-    let targets: Vec<HWND> = keep_above
-        .iter()
-        .filter_map(|&raw| {
-            if raw == 0 {
-                return None;
-            }
-            let h = HWND(raw as *mut _);
-            unsafe { (IsWindow(h).as_bool() && IsWindowVisible(h).as_bool()).then_some(h) }
-        })
-        .collect();
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(cover, &mut bounds).is_err() } {
+        return false;
+    }
+    let targets = visible_intersecting_keep_above(keep_above, bounds);
     if targets.is_empty() {
         return false;
     }
@@ -600,29 +607,24 @@ fn is_cover_above_any_visible(cover: HWND, keep_above: &[isize]) -> bool {
     false
 }
 
-/// 异步将可见的 Dock / 预览窗提到 `HWND_TOPMOST` 顶端，并通知主线程按精确层级巩固排序。
-fn raise_keep_above(cover: HWND, keep_above: &[isize], main_hwnd: isize) {
+/// 异步将与遮罩相交的可见 Dock / 预览窗提到 `HWND_TOPMOST` 顶端，并通知主线程按精确层级巩固排序。
+fn raise_keep_above(cover: HWND, keep_above: &[isize], main_hwnd: isize, bounds: RECT) {
     if !is_cover_above_any_visible(cover, keep_above) {
         return;
     }
+    let targets = visible_intersecting_keep_above(keep_above, bounds);
     unsafe {
-        for &raw in keep_above {
-            if raw == 0 {
-                continue;
-            }
-            let h = HWND(raw as *mut _);
-            if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() {
-                // 使用 SWP_ASYNCWINDOWPOS 跨线程异步置顶，避免主线程 join 遮罩线程时发生死锁。
-                let _ = SetWindowPos(
-                    h,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                );
-            }
+        for h in targets {
+            // 使用 SWP_ASYNCWINDOWPOS 跨线程异步置顶，避免主线程 join 遮罩线程时发生死锁。
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
         }
         if main_hwnd != 0 {
             let _ = PostMessageW(
@@ -674,7 +676,7 @@ unsafe extern "system" fn cover_proc(
                 let wp = &*(lparam.0 as *const WINDOWPOS);
                 if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
                     let st = &*ptr;
-                    raise_keep_above(hwnd, &st.keep_above, st.main_hwnd);
+                    raise_keep_above(hwnd, &st.keep_above, st.main_hwnd, st.bounds);
                 }
             }
         }
@@ -777,6 +779,7 @@ impl CoverWindow {
             let state_ptr = Box::into_raw(Box::new(CoverWindowState {
                 main_hwnd: ctx.main_hwnd,
                 keep_above: ctx.keep_above,
+                bounds,
                 cancel,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -800,8 +803,9 @@ impl CoverWindow {
                 ULW_OPAQUE,
             )
             .ok()?;
-            // 优先直接插入到当前可见 Dock / 预览窗的正后方，首帧即不遮挡 Dock。
-            let insert_after = lowest_visible_hwnd(&(*cover.state_ptr).keep_above).unwrap_or(HWND_TOPMOST);
+            // 优先直接插入到与遮罩相交的可见 Dock / 预览窗的正后方，不与 Dock 重叠时保持在最顶层。
+            let insert_after = lowest_visible_hwnd_intersecting(&(*cover.state_ptr).keep_above, bounds)
+                .unwrap_or(HWND_TOPMOST);
             SetWindowPos(
                 cover.hwnd,
                 insert_after,
@@ -823,7 +827,7 @@ impl CoverWindow {
         unsafe {
             if !self.state_ptr.is_null() {
                 let st = &*self.state_ptr;
-                raise_keep_above(self.hwnd, &st.keep_above, st.main_hwnd);
+                raise_keep_above(self.hwnd, &st.keep_above, st.main_hwnd, st.bounds);
             }
         }
     }
@@ -925,7 +929,7 @@ pub(super) fn taskbar_cover(
     DesktopCover::new(tray, revealed_bounds(bounds, screen), pass_through, ctx, cancel)
 }
 
-/// Explorer 展开溢出面板时可能重新对齐托盘箭头。预留一个槽位的移动范围，遮住首次合成帧。
+/// Explorer 展开溢出面板时可能扩大网格尺寸并重新对齐托盘箭头，预留充裕保护边距防止侧边泄露。
 pub(super) fn overflow_cover(
     window: HWND,
     pass_through: bool,
@@ -936,11 +940,14 @@ pub(super) fn overflow_cover(
     unsafe { GetWindowRect(window, &mut bounds).ok()? };
     let screen = monitor_of_window(window)?.rect;
     let mut bounds = revealed_bounds(bounds, screen);
-    let margin = crate::win32::dp(48, crate::win32::window_dpi(window));
-    bounds.left = (bounds.left - margin).max(screen.left);
-    bounds.right = (bounds.right + margin).min(screen.right);
-    bounds.top = (bounds.top - margin).max(screen.top);
-    bounds.bottom = (bounds.bottom + margin).min(screen.bottom);
+    let dpi = crate::win32::window_dpi(window);
+    let margin_x = crate::win32::dp(72, dpi);
+    let margin_top = crate::win32::dp(96, dpi);
+    let margin_bottom = crate::win32::dp(48, dpi);
+    bounds.left = (bounds.left - margin_x).max(screen.left);
+    bounds.right = (bounds.right + margin_x).min(screen.right);
+    bounds.top = (bounds.top - margin_top).max(screen.top);
+    bounds.bottom = (bounds.bottom + margin_bottom).min(screen.bottom);
     DesktopCover::new(window, bounds, pass_through, ctx, cancel)
 }
 
@@ -2320,5 +2327,58 @@ mod tests {
 
         // 5. 光标进入底部热区附近立即取消
         assert!(eval_background_input_change(&mut guard, 125, POINT { x: 508, y: 940 }, false));
+    }
+
+    #[test]
+    fn non_intersecting_dock_does_not_force_overflow_cover_below() {
+        unsafe {
+            let dock_far = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("Static"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                100,
+                900,
+                200,
+                60,
+                None,
+                None,
+                crate::win32::hinstance(),
+                None,
+            )
+            .unwrap();
+            let dock_near = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("Static"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                1420,
+                840,
+                180,
+                100,
+                None,
+                None,
+                crate::win32::hinstance(),
+                None,
+            )
+            .unwrap();
+            let overflow_bounds = RECT {
+                left: 1500,
+                top: 820,
+                right: 1800,
+                bottom: 980,
+            };
+
+            // 不与溢出遮罩相交的居中 Dock 不应触发遮罩让位
+            assert!(lowest_visible_hwnd_intersecting(&[dock_far.0 as isize], overflow_bounds).is_none());
+            // 相交的窗口仍应被识别并保持在遮罩上方
+            assert_eq!(
+                lowest_visible_hwnd_intersecting(&[dock_far.0 as isize, dock_near.0 as isize], overflow_bounds),
+                Some(dock_near)
+            );
+
+            let _ = DestroyWindow(dock_far);
+            let _ = DestroyWindow(dock_near);
+        }
     }
 }

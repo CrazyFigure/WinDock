@@ -367,7 +367,6 @@ pub struct TrayRefreshRequest {
     pub cancel: Arc<CancelSignal>,
     pub overflow: bool,
     pub sample_flash: bool,
-    pub urgent: bool,
     pub pinned: HashSet<String>,
     pub watch_overflow: bool,
     pub cover: CoverContext,
@@ -444,7 +443,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
     }
     let target = target.0 as isize;
     let spawn = thread::Builder::new().name("tray-uia".into()).spawn(move || {
-        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, sample_flash, urgent, pinned, watch_overflow, cover: cover_ctx } = request;
+        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, sample_flash, pinned, watch_overflow, cover: cover_ctx } = request;
         let stop = || cancel.is_canceled();
         let generation = bump_generation();
         let snapshot = with_uia(|uia| {
@@ -540,7 +539,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             let mut hidden = None;
             if (read_overflow || watch_overflow) && overflow.as_ref().is_none_or(Vec::is_empty) && !stop() {
                 if let Some((popup, buttons, overflow_captured, live_changed)) = read_hidden_overflow(
-                    uia, tray, registered.as_deref(), &cache, generation, cover_ctx, &cancel, read_overflow, urgent,
+                    uia, tray, registered.as_deref(), &cache, generation, cover_ctx, &cancel, read_overflow,
                 )
                 {
                     snapshot.overflow_captured |= overflow_captured;
@@ -898,6 +897,23 @@ fn collect_overflow_live_rects(overflow_hwnd: Option<HWND>, registered: &[Regist
     }).collect()
 }
 
+/// 校验溢出面板内按钮矩形有效且基本落入面板可视边界，替代依赖 Shell 逻辑坐标的易失判定。
+fn overflow_button_inside_panel(button: RECT, panel: RECT) -> bool {
+    button.right > button.left
+        && button.bottom > button.top
+        && panel.right > panel.left
+        && panel.bottom > panel.top
+        && button.left >= panel.left - 4
+        && button.top >= panel.top - 4
+        && button.right <= panel.right + 4
+        && button.bottom <= panel.bottom + 4
+}
+
+/// 仅首屏/用户主动刷新允许触发原生折叠箭头，后台周期轮询禁止主动点击展开面板。
+fn allow_overflow_chevron_invoke(explicit: bool) -> bool {
+    explicit
+}
+
 fn read_hidden_overflow(
     uia: &IUIAutomation,
     tray: HWND,
@@ -907,7 +923,6 @@ fn read_hidden_overflow(
     cover_ctx: CoverContext,
     cancel: &Arc<CancelSignal>,
     explicit: bool,
-    urgent: bool,
 ) -> Option<(HiddenOverflow, Vec<NativeButton>, bool, bool)> {
     let expected = registered.map_or(1, |entries| entries.iter().filter(|entry| entry.overflow).count().max(1));
     let open = |activate| {
@@ -919,35 +934,29 @@ fn read_hidden_overflow(
         // Explorer 一显示面板就把焦点交回应用，后续枚举和抓图可以在后台完成。
         popup.restore_foreground();
         let buttons = wait_for_buttons(
-            uia, tray, Duration::from_millis(if activate { 500 } else { 100 }), Some(cancel),
+            uia, tray, Duration::from_millis(if activate { 500 } else { 220 }), Some(cancel),
             |_, overflow| cancel.is_canceled() || overflow.is_some_and(|buttons| buttons.len() >= expected),
         ).1?;
         if cancel.is_canceled() || buttons.is_empty() {
             return None;
         }
-        // 仅显示 HWND 有时只会得到空的 XAML 外壳。用 Shell 实时槽位确认面板已加载。
+        // 仅显示 HWND 有时只会得到空的 XAML 外壳；直接用面板与按钮的真实几何包含关系校验已加载就绪。
         if !activate {
-            if let Some(entries) = registered.filter(|entries| entries.iter().any(|entry| entry.overflow)) {
-                let slots = collect_overflow_live_rects(Some(popup.window), entries);
-                if !buttons.iter().any(|button| slots.values().any(|&slot| same_overflow_slot(slot, button.button_rect))) {
-                    return None;
-                }
+            let mut panel_bounds = RECT::default();
+            if unsafe { GetWindowRect(popup.window, &mut panel_bounds).is_err() }
+                || !buttons.iter().any(|button| overflow_button_inside_panel(button.button_rect, panel_bounds))
+            {
+                return None;
             }
         }
         Some((popup, buttons))
     };
-    // 已初始化的面板无焦点直接复用；被 Explorer 释放后在短空闲与 2 秒冷却后快速恢复，urgent 唤醒可跳过冷却。
+    // 后台轮询严格走无焦点复用；仅首屏或用户主动刷新才允许单次调用原生折叠箭头初始化面板。
     let (popup, mut buttons) = open(false).or_else(|| {
-        let idle_ms = if urgent { 250 } else { 450 };
-        let allow_init = explicit || (tray_popup::input_idle_for(idle_ms) && (urgent || cache.can_initialize_overflow()));
-        if cancel.is_canceled() || !allow_init {
+        if cancel.is_canceled() || !allow_overflow_chevron_invoke(explicit) {
             return None;
         }
-        let opened = open(true).or_else(|| (!cancel.is_canceled()).then(|| open(true)).flatten());
-        if !explicit && !cancel.is_canceled() && opened.is_some() {
-            cache.mark_overflow_initialized();
-        }
-        opened
+        open(true)
     })?;
     popup.restore_foreground();
     let live_rects = registered
@@ -974,6 +983,7 @@ struct HiddenOverflow {
     window: HWND,
     foreground: HWND,
     restore_focus: bool,
+    invoked_at: Option<Instant>,
     _cover: DesktopCover,
 }
 
@@ -991,28 +1001,33 @@ impl HiddenOverflow {
         if cancel.as_ref().is_some_and(|signal| signal.is_canceled()) {
             return None;
         }
-        let shown = if explicit {
-            invoke_element(&overflow_chevron(uia, tray)?)
+        let invoked_at = if explicit {
+            if !invoke_element(&overflow_chevron(uia, tray)?) {
+                return None;
+            }
+            Some(Instant::now())
         } else {
             // 周期性采样只借用已创建的面板窗口，避免把键盘焦点交给 Explorer。
-            unsafe { ShowWindowAsync(window, SW_SHOWNOACTIVATE).as_bool() }
+            if !unsafe { ShowWindowAsync(window, SW_SHOWNOACTIVATE).as_bool() } {
+                return None;
+            }
+            None
         };
-        if !shown {
-            return None;
-        }
-        if cancel.is_some() {
+        // 显式展开交由 Drop 在遮罩保护下等待异步展开收敛后一并隐藏，避免取消瞬间提前撤罩露出面板。
+        if cancel.is_some() && !explicit {
             let borrowed = window.0 as isize;
             let tray = tray.0 as isize;
-            let foreground = foreground.0 as isize;
             cover.hide_borrowed_on_cancel(move || {
-                if explicit {
-                    restore_tray_foreground(HWND(tray as *mut _), HWND(foreground as *mut _));
+                let tray_hwnd = HWND(tray as *mut _);
+                let borrowed_hwnd = HWND(borrowed as *mut _);
+                crate::taskbar::hide_window(borrowed_hwnd);
+                if let Some(active) = overflow_window(tray_hwnd, true).filter(|&w| w != borrowed_hwnd) {
+                    crate::taskbar::hide_window(active);
                 }
-                crate::taskbar::hide_window(HWND(borrowed as *mut _));
                 true
             });
         }
-        Some(Self { tray, window, foreground, restore_focus: explicit, _cover: cover })
+        Some(Self { tray, window, foreground, restore_focus: explicit, invoked_at, _cover: cover })
     }
 
     fn restore_foreground(&self) {
@@ -1037,8 +1052,25 @@ fn restore_tray_foreground(tray: HWND, previous: HWND) {
 impl Drop for HiddenOverflow {
     fn drop(&mut self) {
         self.restore_foreground();
-        crate::taskbar::hide_window(self.window);
-        wait_until(|| !crate::taskbar::is_visible(self.window));
+        let hide_all = || {
+            crate::taskbar::hide_window(self.window);
+            if let Some(active) = overflow_window(self.tray, true).filter(|&w| w != self.window) {
+                crate::taskbar::hide_window(active);
+            }
+        };
+        hide_all();
+        if let Some(invoked_at) = self.invoked_at {
+            // 异步展开可能滞后到达：在遮罩持续覆盖下短暂守候并拦截任何延迟冒头的溢出窗
+            let settle_deadline = invoked_at + Duration::from_millis(240);
+            while Instant::now() < settle_deadline {
+                if crate::taskbar::is_visible(self.window) || overflow_window(self.tray, true).is_some() {
+                    self.restore_foreground();
+                    hide_all();
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        wait_until(|| !crate::taskbar::is_visible(self.window) && overflow_window(self.tray, true).is_none());
         unsafe { let _ = DwmFlush(); }
     }
 }
@@ -2463,8 +2495,9 @@ enum IconSource {
 
 /// 注册缓存有效期：常规非溢出轮询复用该缓存，避免每次都枚举全部进程与解码注册表图标。
 const REGISTRATION_CACHE_TTL: Duration = Duration::from_secs(4);
-/// 溢出面板被 Explorer 释放后的后台重建冷却（缩短至 2 秒以消除 8 秒失明盲区）。
-const OVERFLOW_INIT_COOLDOWN: Duration = Duration::from_secs(2);
+/// 溢出面板被 Explorer 释放后的初始化冷却（仅显式同步使用，防止反复借用）。
+#[cfg_attr(not(test), allow(dead_code))]
+const OVERFLOW_INIT_COOLDOWN: Duration = Duration::from_secs(8);
 
 /// 图标像素缓存（托盘镜像与窗口实时图标，预算 2 MB）。
 pub struct TrayIconCache {
@@ -2526,12 +2559,14 @@ impl TrayIconCache {
     }
 
     /// 判断溢出面板是否已过冷却期，允许后台按需初始化（不提前写入冷却时间）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn can_initialize_overflow(&self) -> bool {
         let last = self.last_overflow_initialization.lock().unwrap_or_else(|error| error.into_inner());
         last.is_none_or(|time| time.elapsed() >= OVERFLOW_INIT_COOLDOWN)
     }
 
     /// 记录一次未被取消的溢出面板初始化尝试，限制后续后台借用焦点的频率。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mark_overflow_initialized(&self) {
         let mut last = self.last_overflow_initialization.lock().unwrap_or_else(|error| error.into_inner());
         *last = Some(Instant::now());
@@ -3683,5 +3718,22 @@ mod tests {
 
         cache.invalidate_registrations();
         assert!(cache.fresh_registrations_at(42, now).is_none());
+    }
+
+    #[test]
+    fn background_overflow_never_invokes_chevron_and_validates_panel_buttons() {
+        assert!(!allow_overflow_chevron_invoke(false));
+        assert!(allow_overflow_chevron_invoke(true));
+
+        let panel = RECT { left: 1000, top: 800, right: 1200, bottom: 960 };
+        let inside = RECT { left: 1016, top: 820, right: 1056, bottom: 860 };
+        let edge_tolerable = RECT { left: 997, top: 820, right: 1037, bottom: 860 };
+        let outside = RECT { left: 900, top: 820, right: 940, bottom: 860 };
+        let empty = RECT { left: 1016, top: 820, right: 1016, bottom: 860 };
+
+        assert!(overflow_button_inside_panel(inside, panel));
+        assert!(overflow_button_inside_panel(edge_tolerable, panel));
+        assert!(!overflow_button_inside_panel(outside, panel));
+        assert!(!overflow_button_inside_panel(empty, panel));
     }
 }
