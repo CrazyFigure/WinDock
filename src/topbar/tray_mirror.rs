@@ -78,6 +78,11 @@ impl TrayItem {
             self.name.trim()
         }
     }
+
+    /// 返回该托盘项在 Windows `NotifyIconSettings` 中对应的设置键 ID。
+    pub fn settings_id(&self) -> Option<u64> {
+        self.legacy_slot.map(|(settings_id, _)| settings_id).or(self.registration)
+    }
 }
 
 fn stable_tray_base_name(name: &str) -> &str {
@@ -368,7 +373,6 @@ pub struct TrayRefreshRequest {
     pub overflow: bool,
     pub sample_flash: bool,
     pub pinned: HashSet<String>,
-    pub watch_overflow: bool,
     pub cover: CoverContext,
 }
 
@@ -443,7 +447,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
     }
     let target = target.0 as isize;
     let spawn = thread::Builder::new().name("tray-uia".into()).spawn(move || {
-        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, sample_flash, pinned, watch_overflow, cover: cover_ctx } = request;
+        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, sample_flash, pinned, cover: cover_ctx } = request;
         let stop = || cancel.is_canceled();
         let generation = bump_generation();
         let snapshot = with_uia(|uia| {
@@ -537,7 +541,8 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                 (!read_overflow).then_some(&pinned),
             );
             let mut hidden = None;
-            if (read_overflow || watch_overflow) && overflow.as_ref().is_none_or(Vec::is_empty) && !stop() {
+            // 后台周期轮询绝不再借用/展开原生折叠面板，仅显式刷新时才允许读取未打开的溢出面板
+            if read_overflow && overflow.as_ref().is_none_or(Vec::is_empty) && !stop() {
                 if let Some((popup, buttons, overflow_captured, live_changed)) = read_hidden_overflow(
                     uia, tray, registered.as_deref(), &cache, generation, cover_ctx, &cancel, read_overflow,
                 )
@@ -2906,7 +2911,50 @@ impl TrayIconCache {
 
     /// 停止单个图标的提醒，其余图标继续沿用当前节奏。
     fn finish_flash_sample(&self, key: &str) -> bool {
+        self.stop_flash(key)
+    }
+
+    /// 供外部事件驱动停止单个托盘图标的闪烁提醒（如用户点击图标或切入应用前台窗口）。
+    pub fn stop_flash(&self, key: &str) -> bool {
         self.flashes.lock().unwrap_or_else(|error| error.into_inner()).remove(key)
+    }
+
+    /// 为极少数仍留在溢出区、无法直接像素采样的固定项，通过外部 Shell 事件直接驱动闪烁提醒。
+    pub fn trigger_external_flash(&self, key: &str) -> bool {
+        if self.is_flashing(key) {
+            return false;
+        }
+        let Some(icon) = self.get(key) else {
+            return false;
+        };
+        let now = Instant::now();
+        let icon_pixels = if icon.w == 32 && icon.h == 32 {
+            icon
+        } else {
+            let Some(norm) = normalize_square(&icon, 32) else {
+                return false;
+            };
+            norm
+        };
+        let blank = IconPixels { w: 32, h: 32, px: Arc::new(vec![0; 32 * 32 * 4]) };
+        let icon_frame = FlashFrame {
+            hash: fnv1a64(&icon_pixels.px),
+            pixels: icon_pixels,
+            since: now.checked_sub(Duration::from_millis(500)).unwrap_or(now),
+            blank: false,
+        };
+        let blank_frame = FlashFrame {
+            hash: fnv1a64(&blank.px),
+            pixels: blank,
+            since: now,
+            blank: true,
+        };
+        let pattern = FlashPattern {
+            latest: blank_frame,
+            alternate: icon_frame,
+            interval: Duration::from_millis(500),
+        };
+        self.update_flash_pattern(key, &pattern)
     }
 
     /// 清空所有闪烁状态（如 Explorer 重建后重置托盘动画与溢出窗口几何缓存）。
@@ -3910,5 +3958,57 @@ mod tests {
         cache.clear_flashes();
         assert!(cache.can_reuse_overflow());
         assert!(cache.last_overflow_rect().is_none());
+    }
+
+    #[test]
+    fn tray_item_settings_id_and_external_flash_work_without_opening_overflow() {
+        let base = TrayItem {
+            key: "tray:100".into(),
+            name: "WeChat".into(),
+            native_tip: None,
+            uia_key: Some("tray:100".into()),
+            registration: Some(100),
+            legacy_slot: None,
+            legacy_keys: Vec::new(),
+            overflow: true,
+            app_exe: None,
+            owner_pid: None,
+            app_hwnds: Vec::new(),
+        };
+        // GUID / 单开项直接取 registration
+        assert_eq!(base.settings_id(), Some(100));
+        // 多开旧式 UID 实例优先取设置键 ID
+        let multi = TrayItem {
+            key: "tray:999".into(),
+            uia_key: Some("tray:999".into()),
+            registration: Some(999),
+            legacy_slot: Some((200, 999)),
+            ..base.clone()
+        };
+        assert_eq!(multi.settings_id(), Some(200));
+        // 纯运行窗口项无设置键
+        let window_only = TrayItem {
+            key: "app:demo".into(),
+            uia_key: None,
+            registration: None,
+            legacy_slot: None,
+            ..base
+        };
+        assert_eq!(window_only.settings_id(), None);
+
+        // 外部 Shell 事件驱动溢出项立刻切入空白相位闪烁，并支持点击/激活后停闪
+        let cache = TrayIconCache::default();
+        let key = "tray:100";
+        assert!(!cache.trigger_external_flash(key));
+        let icon = solid_icon_32([30, 175, 65, 255]);
+        cache.insert_if_changed(key, icon.clone(), 1);
+        assert!(cache.trigger_external_flash(key));
+        assert!(cache.is_flashing(key));
+        assert!(!cache.trigger_external_flash(key));
+        assert!(cache.displayed_icon(key).unwrap().px.iter().all(|&b| b == 0));
+
+        assert!(cache.stop_flash(key));
+        assert!(!cache.is_flashing(key));
+        assert_eq!(cache.displayed_icon(key).unwrap().px, icon.px);
     }
 }

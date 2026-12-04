@@ -538,6 +538,10 @@ impl Store {
         self.dir.join("taskbar_recovery.json")
     }
 
+    pub fn tray_promotion_recovery_path(&self) -> PathBuf {
+        self.dir.join("tray_promoted_recovery.json")
+    }
+
     pub fn icons_dir(&self) -> PathBuf {
         self.dir.join("icons")
     }

@@ -9,7 +9,7 @@ pub mod tray_mirror;
 pub mod tray_popover;
 pub(crate) mod tray_tooltip;
 pub(crate) mod tray_popup;
-mod tray_registry;
+pub mod tray_registry;
 
 use std::time::Instant;
 

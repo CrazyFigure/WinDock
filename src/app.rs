@@ -84,10 +84,9 @@ const TRAY_CANCELED_STREAK_DELAY: Duration = Duration::from_millis(750);
 const TRAY_FLASH_RECHECK_DELAY: Duration = Duration::from_millis(1500);
 /// Windows Shell 窗口任务栏闪烁事件码（HSHELL_REDRAW | HSHELL_HIGHBIT）。
 const HSHELL_FLASH_CODE: usize = 0x8006;
-/// 固定溢出项首屏自动补采实时图的最大非取消尝试次数。
+/// 固定溢出项首屏自动补采实时图的最大非取消尝试次数（仅单元测试使用）。
+#[cfg(test)]
 const MAX_OVERFLOW_LIVE_ATTEMPTS: u8 = 3;
-/// 固定溢出项首屏补采重试防抖间隔（秒）。
-const OVERFLOW_LIVE_RETRY_SECS: u64 = 2;
 /// Win+D 切换桌面或窗口还原动画结束后的状态复查定时器。
 const TIMER_MONITOR_SETTLE: usize = 7;
 /// 最大化窗口取色二次校验定时器（覆盖还原动画滞后导致首次采到壁纸残影的场景）。
@@ -410,7 +409,7 @@ impl DockOpen {
 
 enum TrayWork {
     // 图标采样中的用户点击排在其后，避免两个后台线程同时操作同一个原生托盘。
-    Refresh { cancel: Arc<CancelSignal>, reading_overflow: bool, pending_overflow_keys: Vec<String>, queued_click: Option<TrayClick> },
+    Refresh { cancel: Arc<CancelSignal>, reading_overflow: bool, queued_click: Option<TrayClick> },
     Click { right: bool, screen: POINT, anchor: Option<RECT>, owner: HWND, is_popover: bool, dock_open: Option<DockOpen>, queued_click: Option<TrayClick> },
 }
 
@@ -879,10 +878,8 @@ pub struct App {
     shell_hook_registered: bool,
     /// 最近一次已知运行应用可执行文件列表（变更时主动刷新托盘注册缓存）。
     known_running_exes: Vec<String>,
-    /// 本会话内各固定溢出项已触发自动补采的非取消尝试次数，避免反复借用溢出面板。
-    overflow_live_attempts: HashMap<String, u8>,
-    /// 记录固定溢出项上一次是否有可见应用窗口，用于感知应用登录/切窗后重抓一次实时图标
-    pinned_overflow_window_state: HashMap<String, bool>,
+    /// 本会话内因固定到顶部栏而临时提升到主托盘区的原生图标控制器。
+    tray_promotions: crate::topbar::tray_registry::TrayPromotionController,
     tray_work: Option<TrayWork>,
     tray_seed: TraySeed,
     tray_gate: TrayTipGate,
@@ -982,6 +979,7 @@ pub fn run(open_settings: bool) -> i32 {
     }
     let mut taskbar = TaskbarController::new(Store::open());
     taskbar.recover_previous(std::process::id());
+    crate::topbar::tray_registry::recover_stale_promotions(&store, std::process::id());
     monitor::refresh();
     let icon_worker = IconWorker::start(hwnd, store.icons_dir());
     let app = Box::new(App {
@@ -1038,8 +1036,7 @@ pub fn run(open_settings: bool) -> i32 {
         tray_urgent_pending: false,
         shell_hook_registered: false,
         known_running_exes: Vec::new(),
-        overflow_live_attempts: HashMap::new(),
-        pinned_overflow_window_state: HashMap::new(),
+        tray_promotions: crate::topbar::tray_registry::TrayPromotionController::new(std::process::id()),
         tray_work: None,
         tray_seed: TraySeed::Ready,
         tray_gate: TrayTipGate::default(),
@@ -1248,7 +1245,8 @@ impl App {
         }
         self.docks.clear();
         self.tray.remove();
-        // 撤销 AppBar → 恢复任务栏 → 清除恢复记录
+        // 撤销 AppBar → 还原临时提升托盘 → 恢复任务栏 → 清除恢复记录
+        self.tray_promotions.restore_all(&self.store);
         self.taskbar.restore_all();
         if self.shell_hook_registered {
             unsafe {
@@ -1968,6 +1966,7 @@ impl App {
     }
 
     /// 筛选出已固定在顶部栏、位于原生溢出区、尚停留在静态注册快照且未超重试上限的托盘键。
+    #[cfg(test)]
     fn collect_uncaptured_pinned_overflow_keys(
         pinned_keys: &[String],
         items: &[TrayItem],
@@ -1989,6 +1988,7 @@ impl App {
     }
 
     /// 根据本轮溢出区抓图结果结算自动补采计数：被取消不消耗次数，稳定抓图后立即收敛。
+    #[cfg(test)]
     fn settle_overflow_live_attempts(
         attempts: &mut HashMap<String, u8>,
         pending_keys: &[String],
@@ -2042,7 +2042,7 @@ impl App {
         false
     }
 
-    /// 主动发起一次包含原生溢出区实时抓图的托盘刷新，用于收纳格开启或手动刷新。
+    /// 主动发起一次包含原生溢出区实时抓图的托盘刷新，仅用于设置页手动刷新按钮。
     pub fn refresh_tray_with_overflow(&mut self) {
         self.tray_details_pending = true;
         self.tray_details_skip_flash = true;
@@ -2050,20 +2050,7 @@ impl App {
         self.refresh_tray();
     }
 
-    /// 收集顶部栏中已固定但尚未采到实时溢出区图像的条目键。
-    fn uncaptured_pinned_overflow_keys(&self) -> Vec<String> {
-        let Some(bar) = self.topbars.first() else {
-            return Vec::new();
-        };
-        Self::collect_uncaptured_pinned_overflow_keys(
-            &self.config.topbar.pinned_tray_keys,
-            &bar.tray_items,
-            &self.overflow_live_attempts,
-            |uk| self.tray_icons.is_live(uk),
-        )
-    }
-
-    /// 判断顶部栏固定项中是否存在尚停留在静态注册快照的条目（用于放宽首屏同步取消条件）。
+    /// 判断顶部栏主托盘固定项中是否存在尚停留在静态注册快照的条目（用于放宽首屏同步取消条件）。
     fn has_uncaptured_pinned_live(&self) -> bool {
         let Some(bar) = self.topbars.first() else {
             return false;
@@ -2071,32 +2058,10 @@ impl App {
         bar.pinned.iter().any(|key| {
             bar.tray_items.iter().any(|item| {
                 item.key == *key
+                    && !item.overflow
                     && item.uia_key.as_deref().is_some_and(|uk| !self.tray_icons.is_live(uk))
-                    && (!item.overflow
-                        || self.overflow_live_attempts.get(key).copied().unwrap_or(0)
-                            < MAX_OVERFLOW_LIVE_ATTEMPTS)
             })
         })
-    }
-
-    /// 判断是否存在待首屏补采的固定溢出项且已过重试防抖间隔。
-    fn can_prepare_uncaptured_overflow(&self) -> bool {
-        !self.uncaptured_pinned_overflow_keys().is_empty()
-            && self
-                .last_tray_details
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(OVERFLOW_LIVE_RETRY_SECS))
-    }
-
-    /// 若存在满足条件的固定溢出项，则置位 `tray_details_pending`（不提前写入尝试次数）。
-    fn prepare_uncaptured_overflow_refresh(&mut self) -> bool {
-        if self.tray_details_pending {
-            return true;
-        }
-        if self.can_prepare_uncaptured_overflow() {
-            self.tray_details_pending = true;
-            return true;
-        }
-        false
     }
 
     pub fn refresh_tray(&mut self) {
@@ -2107,7 +2072,7 @@ impl App {
         }
         let peek = self.taskbar.begin_tray_peek();
         let reading_overflow = self.tray_details_pending;
-        // 用户主动点开收纳格或悬停详情触发溢出抓取时跳过长时闪烁采样，首屏补采则同轮完成静态抓图与闪烁识别
+        // 用户手动刷新触发溢出抓取时跳过长时闪烁采样
         let sample_flash = !(reading_overflow && self.tray_details_skip_flash);
         let initial_live_sync = reading_overflow || self.has_uncaptured_pinned_live();
         // 主动或首屏尚未完成 Live 同步时，不因鼠标轻抖立即中止采样
@@ -2116,17 +2081,9 @@ impl App {
         } else {
             CancelSignal::for_background_capture()
         });
-        let pending_overflow_keys = if reading_overflow {
-            self.uncaptured_pinned_overflow_keys()
-        } else {
-            Vec::new()
-        };
         let pinned = self.topbars.iter().flat_map(|bar| bar.tray_items.iter().filter_map(|item| {
             bar.pinned.contains(&item.key).then(|| item.uia_key.clone()).flatten()
         })).collect();
-        let watch_overflow = self.topbars.iter().any(|bar| bar.tray_items.iter().any(|item| {
-            item.overflow && item.uia_key.is_some() && bar.pinned.contains(&item.key)
-        }));
         let cover = self.tray_cover_context();
         let request = TrayRefreshRequest {
             peek,
@@ -2134,7 +2091,6 @@ impl App {
             overflow: reading_overflow,
             sample_flash,
             pinned,
-            watch_overflow,
             cover,
         };
         if tray_mirror::spawn_refresh(self.hwnd, self.tray_icons.clone(), request) {
@@ -2146,7 +2102,7 @@ impl App {
                 self.tray_details_skip_flash = false;
                 self.last_tray_details = self.last_tray_refresh;
             }
-            self.tray_work = Some(TrayWork::Refresh { cancel, reading_overflow, pending_overflow_keys, queued_click: None });
+            self.tray_work = Some(TrayWork::Refresh { cancel, reading_overflow, queued_click: None });
         } else {
             self.taskbar.end_tray_peek();
         }
@@ -2154,12 +2110,11 @@ impl App {
 
     /// 后台采样退还主任务栏后，立即处理这段时间收到的图标点击。
     fn on_tray_refresh(&mut self, snapshot: TraySnapshot) {
-        let Some(TrayWork::Refresh { reading_overflow, pending_overflow_keys, queued_click, .. }) = self.tray_work.take() else { return };
+        let Some(TrayWork::Refresh { queued_click, .. }) = self.tray_work.take() else { return };
         self.taskbar.end_tray_peek();
         // 从采样完成时刻重新计算冷却周期，防止连续采样长时间占用底部遮罩。
         self.last_tray_refresh = Some(Instant::now());
         let canceled = snapshot.canceled;
-        let overflow_captured = snapshot.overflow_captured;
         self.tray_last_canceled = canceled;
         if canceled {
             self.tray_cancel_streak = self.tray_cancel_streak.saturating_add(1);
@@ -2167,22 +2122,6 @@ impl App {
             self.tray_cancel_streak = 0;
         }
         self.apply_tray_snapshot(snapshot);
-        if reading_overflow && !pending_overflow_keys.is_empty() {
-            let topbar_items = self.topbars.first().map(|bar| &bar.tray_items);
-            let tray_icons = &self.tray_icons;
-            Self::settle_overflow_live_attempts(
-                &mut self.overflow_live_attempts,
-                &pending_overflow_keys,
-                canceled,
-                overflow_captured,
-                |key| {
-                    topbar_items
-                        .and_then(|items| items.iter().find(|item| item.key == key))
-                        .and_then(|item| item.uia_key.as_deref())
-                        .is_some_and(|uk| tray_icons.is_live(uk))
-                },
-            );
-        }
         self.schedule_tray_flash();
         if let Some(click) = queued_click {
             self.invoke_tray(click);
@@ -2244,6 +2183,7 @@ impl App {
     }
 
     /// 判断来自 Shell Hook 的目标进程是否匹配顶部栏中已固定且尚未进入闪烁的托盘图标。
+    #[cfg(test)]
     fn matches_unflashed_pinned_item(
         items: &[TrayItem],
         pinned: &[String],
@@ -2267,12 +2207,13 @@ impl App {
         })
     }
 
-    /// 接收系统 Shell Hook 通知（如 HSHELL_FLASH 任务栏闪烁），第一时间触发加速采样。
+    /// 接收系统 Shell Hook 通知（如 HSHELL_FLASH 任务栏闪烁）：
+    /// 主托盘固定项走紧急加速采样，仍留在溢出区的固定项则直接以事件驱动闪烁，绝不展开原生折叠面板。
     fn on_shell_hook(&mut self, event: usize, lparam: isize) {
         if event != HSHELL_FLASH_CODE
             || lparam == 0
             || self.snap.fullscreen
-            || !self.tracks_pinned_tray_notifications()
+            || !self.topbar_visible
         {
             return;
         }
@@ -2282,31 +2223,61 @@ impl App {
             return;
         }
         let exe_lower = taskbar::process_image(pid);
-        let matched = self.topbars.first().is_some_and(|bar| {
-            Self::matches_unflashed_pinned_item(&bar.tray_items, &bar.pinned, pid, &exe_lower, |k| {
-                self.tray_icons.is_flashing(k)
-            })
-        });
-        if !matched {
+        let mut matched_main = false;
+        let mut overflow_flash_keys = Vec::new();
+        if let Some(bar) = self.topbars.first() {
+            for item in &bar.tray_items {
+                if !bar.pinned.contains(&item.key) || item.uia_key.is_none() {
+                    continue;
+                }
+                let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
+                if self.tray_icons.is_flashing(&item.key) || self.tray_icons.is_flashing(flash_key) {
+                    continue;
+                }
+                let proc_matched = item.owner_pid == Some(pid)
+                    || item
+                        .app_exe
+                        .as_deref()
+                        .is_some_and(|p| !exe_lower.is_empty() && taskbar::canonical_exe_lower(p) == exe_lower);
+                if !proc_matched {
+                    continue;
+                }
+                if item.overflow {
+                    overflow_flash_keys.push(flash_key.to_string());
+                } else {
+                    matched_main = true;
+                }
+            }
+        }
+        if !matched_main && overflow_flash_keys.is_empty() {
             return;
         }
-        self.tray_urgent_pending = true;
-        self.tray_cancel_streak = 0;
-        self.tray_icons.clear_overflow_reuse_backoff();
-        let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
-        let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
-        if self.tray_work.is_none() && !foreground_has_menu() && can_reveal {
-            self.refresh_tray();
-        } else {
-            self.schedule_tray_flash();
+        let mut repainted = false;
+        for flash_key in overflow_flash_keys {
+            repainted |= self.tray_icons.trigger_external_flash(&flash_key);
+        }
+        if matched_main {
+            self.tray_urgent_pending = true;
+            self.tray_cancel_streak = 0;
+            self.tray_icons.clear_overflow_reuse_backoff();
+            let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
+            let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
+            if self.tray_work.is_none() && !foreground_has_menu() && can_reveal {
+                self.refresh_tray();
+                return;
+            }
+        }
+        self.schedule_tray_flash();
+        if repainted {
+            self.repaint_tray_frames();
         }
     }
 
-    /// 主托盘和溢出区的固定图标共用通知采样定时器。
+    /// 仅主托盘区的固定图标参与后台像素采样；折叠区固定项已被临时提升或由 Shell 事件驱动。
     fn tracks_pinned_tray_notifications(&self) -> bool {
         self.topbar_visible && !self.snap.fullscreen && self.topbars.first().is_some_and(|bar| {
             bar.tray_items.iter().any(|item| {
-                item.uia_key.is_some() && bar.pinned.contains(&item.key)
+                !item.overflow && item.uia_key.is_some() && bar.pinned.contains(&item.key)
             })
         })
     }
@@ -2325,7 +2296,9 @@ impl App {
         } else {
             TRAY_FLASH_IDLE_MS
         };
-        let delay = next.or_else(|| self.tracks_pinned_tray_notifications().then_some(idle_delay));
+        let delay = next.or_else(|| {
+            (self.tray_urgent_pending || self.tracks_pinned_tray_notifications()).then_some(idle_delay)
+        });
         unsafe {
             if let Some(delay) = delay {
                 let _ = SetTimer(self.hwnd, TIMER_TRAY_FLASH, delay, None);
@@ -2356,13 +2329,40 @@ impl App {
                 self.open_popover(index);
             }
         }
-        // 首屏注册快照到达后，若环境安全立即发起包含溢出区实时抓图的首轮同步
+        // 首屏注册快照到达后，仅隐形刷新主任务栏区（溢出固定项由临时提升异步接管），不展开原生折叠面板
         let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
         if !foreground_has_menu() && (taskbar_open || !self.dock_busy_for_tray_reveal()) {
-            self.prepare_uncaptured_overflow_refresh();
             self.refresh_tray();
         } else {
             self.schedule_tray_flash();
+        }
+    }
+
+    /// 同步顶部栏固定托盘项到 Windows 主托盘区的临时提升状态，并在生效后安排一次主托盘复查抓图。
+    fn sync_promoted_tray_items(&mut self) {
+        let enabled = !self.exiting && self.topbar_visible && self.config.topbar.enabled;
+        let candidates: Vec<(u64, String, bool)> = self
+            .topbars
+            .first()
+            .map(|bar| bar.tray_items.as_slice())
+            .unwrap_or(&self.tray_raw_items)
+            .iter()
+            .filter_map(|item| item.settings_id().map(|sid| (sid, item.key.clone(), item.overflow)))
+            .collect();
+        if self.tray_promotions.sync(
+            &self.store,
+            enabled,
+            &self.config.topbar.pinned_tray_keys,
+            &candidates,
+        ) {
+            self.tray_icons.invalidate_registrations();
+            if enabled {
+                if self.tray_work.is_none() {
+                    self.last_tray_refresh = None;
+                    self.tray_urgent_pending = true;
+                }
+                self.schedule_tray_flash();
+            }
         }
     }
 
@@ -2385,6 +2385,7 @@ impl App {
         if let Some(s) = &self.settings {
             s.invalidate();
         }
+        self.sync_promoted_tray_items();
     }
 
     /// 同步顶部栏与收纳浮层中的应用/托盘图标列表。
@@ -2417,23 +2418,6 @@ impl App {
             self.config.topbar.pinned_tray_keys = pins.clone();
             let _ = self.store.save_config(&self.config);
         }
-        // 仅当固定溢出项尚无 Live 实时图且其应用窗口显隐发生变化时，才允许补充重采，避免已就绪图标反复展开原生面板
-        for item in items.iter().filter(|item| {
-            item.overflow
-                && pins.contains(&item.key)
-                && item.uia_key.as_deref().is_some_and(|uk| !self.tray_icons.is_live(uk))
-        }) {
-            let has_windows = !item.app_hwnds.is_empty();
-            if self
-                .pinned_overflow_window_state
-                .insert(item.key.clone(), has_windows)
-                .is_some_and(|prev| prev != has_windows)
-            {
-                self.overflow_live_attempts.remove(&item.key);
-            }
-        }
-        self.pinned_overflow_window_state.retain(|k, _| pins.contains(k));
-        self.overflow_live_attempts.retain(|k, _| pins.contains(k));
         for bar in &mut self.topbars {
             bar.tray_items = items.clone();
             bar.pinned.clone_from(&pins);
@@ -2449,6 +2433,7 @@ impl App {
         if let Some(s) = &self.settings {
             s.invalidate();
         }
+        self.sync_promoted_tray_items();
         self.refresh_tray_tip();
         self.sync_overlay_hooks();
     }
@@ -2528,6 +2513,7 @@ impl App {
             bar.apply_wanted();
             invalidate(bar.hwnd);
         }
+        self.sync_promoted_tray_items();
     }
 
     /// 仅当顶部栏可见且展示输入法项时启用 200ms 轻量校对，实时响应 Shift 等内部切换。
@@ -3154,21 +3140,17 @@ impl App {
                     tray_mirror::spawn_live_window_icon_refresh(self.hwnd, jobs, self.tray_icons.clone());
                 }
             }
-            // 顶部固定的图标与收纳面板中的图标也需要跟随原生状态更新。
-            let tracks_visible_icons = popover_open || !self.config.topbar.pinned_tray_keys.is_empty();
+            // 顶部固定的图标与收纳面板中的图标也需要跟随原生状态更新（仅隐形采样主任务栏区）。
+            let tracks_visible_icons = popover_open || self.tracks_pinned_tray_notifications();
             let samples_notifications = self.tracks_pinned_tray_notifications();
             let active_flash = self.tray_icons.has_active_flashes();
             let interval = self.effective_tray_refresh_interval(active_flash, samples_notifications, taskbar_open);
             let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
             let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
-            let needs_initial_overflow = !taskbar_open && self.can_prepare_uncaptured_overflow();
-            let ready_regular = (tracks_visible_icons || taskbar_open)
+            let ready_regular = (tracks_visible_icons || taskbar_open || self.tray_urgent_pending)
                 && due
                 && crate::topbar::tray_popup::input_idle_for(TRAY_CAPTURE_IDLE_MS);
-            if (needs_initial_overflow || ready_regular) && !foreground_has_menu() && can_reveal {
-                if !taskbar_open {
-                    self.prepare_uncaptured_overflow_refresh();
-                }
+            if ready_regular && !foreground_has_menu() && can_reveal {
                 self.refresh_tray();
             }
         }
@@ -3374,6 +3356,7 @@ impl App {
         if let Some(s) = &self.settings {
             s.invalidate();
         }
+        self.sync_promoted_tray_items();
     }
 
     fn on_taskbar_created(&mut self) {
@@ -3422,20 +3405,16 @@ impl App {
                 let tracking = self.tracks_pinned_tray_notifications();
                 let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
                 let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
-                let needs_initial_overflow = !taskbar_open && self.can_prepare_uncaptured_overflow();
                 let interval = self.effective_tray_refresh_interval(active, tracking, taskbar_open);
                 let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
-                let ready_regular = tracking
+                let ready_regular = (tracking || self.tray_urgent_pending)
                     && due
                     && crate::topbar::tray_popup::input_idle_for(TRAY_CAPTURE_IDLE_MS);
-                if (needs_initial_overflow || ready_regular)
+                if ready_regular
                     && self.tray_work.is_none()
                     && !foreground_has_menu()
                     && can_reveal
                 {
-                    if !taskbar_open {
-                        self.prepare_uncaptured_overflow_refresh();
-                    }
                     self.refresh_tray();
                 }
             }
@@ -3691,8 +3670,35 @@ impl App {
     // ---------- 消息入口 ----------
 
     pub fn on_monitor_event(&mut self) {
+        let prev_fg = self.snap.foreground;
         monitor::refresh();
         self.update_monitor_snapshot();
+        if self.snap.foreground != prev_fg && self.snap.foreground != 0 && self.tray_icons.has_active_flashes() {
+            let fg_pid = taskbar::window_pid(HWND(self.snap.foreground as *mut _));
+            let fg_exe = if fg_pid != 0 { taskbar::process_image(fg_pid) } else { String::new() };
+            if fg_pid != 0 {
+                let mut stopped = false;
+                if let Some(bar) = self.topbars.first() {
+                    for item in &bar.tray_items {
+                        if !item.overflow || !bar.pinned.contains(&item.key) {
+                            continue;
+                        }
+                        let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
+                        let matched_proc = item.owner_pid == Some(fg_pid)
+                            || item.app_exe.as_deref().is_some_and(|p| {
+                                !fg_exe.is_empty() && taskbar::canonical_exe_lower(p) == fg_exe
+                            });
+                        if matched_proc && self.tray_icons.stop_flash(flash_key) {
+                            stopped = true;
+                        }
+                    }
+                }
+                if stopped {
+                    self.schedule_tray_flash();
+                    self.repaint_tray_frames();
+                }
+            }
+        }
         self.refresh_entries();
         self.sync_shelf_items();
         self.on_state_changed();
@@ -4762,7 +4768,7 @@ impl App {
     fn update_tray_tip(&mut self, hwnd: HWND, x: i32, y: i32) {
         // 每次悬停更新前即时检查外部右键菜单是否已关闭，避免等待轮询定时器造成恢复延迟
         self.track_tray_context();
-        let (mut target, from_popover, hidden_icon, hovered_key) =
+        let (mut target, _from_popover, _hidden_icon, hovered_key) =
             Self::resolve_tray_tip_target(&self.topbars, &self.tray_gate, hwnd, x, y);
         if self.status_panel.is_open()
             && target.as_ref().is_some_and(|t| t.key == "__status_ime__")
@@ -4770,17 +4776,7 @@ impl App {
             target = None;
         }
         self.tray_gate.update_hover(hwnd, hovered_key.as_deref());
-        // 收纳格内直接触发托盘溢出详情刷新；右键菜单打开期间跳过溢出刷新以免惊动 Explorer 关掉当前菜单
-        if from_popover
-            && hidden_icon
-            && !self.tray_gate.has_active_menu()
-            && target.as_ref().is_some_and(|target| !self.tray_tip.tracks(target))
-            && self.last_tray_details.is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
-        {
-            self.tray_details_pending = true;
-            self.cancel_background_tray_refresh();
-            self.refresh_tray();
-        }
+        // 收纳格与顶部栏悬停均仅展示已同步提示内容，绝不静默触发展开原生折叠面板
         self.tray_tip.track(self.hwnd, target, self.config.appearance.is_dark());
     }
 
@@ -4974,6 +4970,13 @@ impl App {
         let item = match result.outcome {
             // 普通窗口才回退到窗口菜单。
             TrayOutcome::Window(item) => {
+                if !right && item.overflow {
+                    let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
+                    if self.tray_icons.stop_flash(flash_key) {
+                        self.schedule_tray_flash();
+                        self.repaint_tray_frames();
+                    }
+                }
                 self.invoke_window_shelf_item(&item, right, screen);
                 if is_popover {
                     self.close_popover();
@@ -4982,7 +4985,16 @@ impl App {
                 }
                 return;
             }
-            TrayOutcome::Native(item) => item,
+            TrayOutcome::Native(item) => {
+                if !right && item.overflow {
+                    let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
+                    if self.tray_icons.stop_flash(flash_key) {
+                        self.schedule_tray_flash();
+                        self.repaint_tray_frames();
+                    }
+                }
+                item
+            }
             _ => return,
         };
         if right
@@ -5133,6 +5145,7 @@ impl App {
         if let Some(s) = &self.settings {
             s.invalidate();
         }
+        self.sync_promoted_tray_items();
     }
 
     pub fn topbar_appbar_notify(&mut self, hwnd: HWND, code: u32, fullscreen: bool) {
@@ -5868,14 +5881,8 @@ impl App {
         if need_anim {
             self.ensure_frame();
         }
-        // 打开收纳格时顺带刷新溢出区真实图标与实时提示（3 秒防抖），避免停留在注册表陈旧快照
-        if !self.tray_gate.has_active_menu()
-            && self.last_tray_details.is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
-        {
-            self.refresh_tray_with_overflow();
-        } else {
-            self.refresh_tray();
-        }
+        // 打开收纳格仅执行主托盘轻量刷新，不再静默展开原生折叠面板以免交替显示
+        self.refresh_tray();
     }
 
     fn clear_popover_tracking(&mut self) {
@@ -6125,7 +6132,6 @@ impl App {
         if let Some(pos) = keys.iter().position(|k| k == key) {
             keys.remove(pos);
         } else {
-            self.overflow_live_attempts.remove(key);
             keys.push(key.to_string());
         }
         self.apply_pinned_tray_keys(keys);
@@ -6962,8 +6968,7 @@ mod tests {
             tray_urgent_pending: false,
             shell_hook_registered: false,
             known_running_exes: Vec::new(),
-            overflow_live_attempts: HashMap::new(),
-            pinned_overflow_window_state: HashMap::new(),
+            tray_promotions: crate::topbar::tray_registry::TrayPromotionController::new(std::process::id()),
             tray_work: None,
             tray_seed: TraySeed::Ready,
             tray_gate: TrayTipGate::default(),

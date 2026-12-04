@@ -3,8 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_NO_MORE_ITEMS, FILETIME, HWND, LPARAM, RECT, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HWND,
+    LPARAM, RECT, WIN32_ERROR,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -554,6 +558,279 @@ fn process_started_at(pid: u32) -> u64 {
     }
 }
 
+/// 托盘项在临时提升前于 Windows `NotifyIconSettings` 中记录的原始 `IsPromoted` 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OriginalPromoted {
+    /// 原本不存在 `IsPromoted` 键值（还原时需删除该键值）。
+    Missing,
+    /// 原本已存在具体的 DWORD 数值（还原时写回原值）。
+    Value(u32),
+}
+
+/// 单条被 WinDock 临时提升到主托盘区的注册项记录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedEntry {
+    pub settings_id: u64,
+    pub pinned_key: String,
+    pub original: OriginalPromoted,
+}
+
+/// 持久化落盘的托盘提升恢复记录，用于异常退出/崩溃时由新实例或守护进程还原。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionRecoveryRecord {
+    pub main_pid: u32,
+    pub entries: Vec<PromotedEntry>,
+}
+
+fn open_setting_key(settings_id: u64, access: REG_SAM_FLAGS) -> Option<RegistryKey> {
+    let subkey: Vec<u16> = format!("Control Panel\\NotifyIconSettings\\{settings_id}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            access,
+            &mut key,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Some(RegistryKey(key))
+    } else {
+        None
+    }
+}
+
+/// 将指定托盘项临时提升至 Windows 主托盘区（`IsPromoted = 1`）。
+/// 仅当原值不为 `1` 且写入成功时返回其原始状态，用户本已置顶或注册表子键不存在则返回 `None`。
+pub fn promote_setting(settings_id: u64) -> Option<OriginalPromoted> {
+    let key = open_setting_key(settings_id, KEY_READ | KEY_SET_VALUE)?;
+    let mut current = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            key.0,
+            PCWSTR::null(),
+            w!("IsPromoted"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut current as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    let original = if status == ERROR_SUCCESS {
+        if current == 1 {
+            return None;
+        }
+        OriginalPromoted::Value(current)
+    } else if status == ERROR_FILE_NOT_FOUND {
+        OriginalPromoted::Missing
+    } else {
+        return None;
+    };
+    let promoted = 1u32.to_le_bytes();
+    let write_status = unsafe {
+        RegSetValueExW(
+            key.0,
+            w!("IsPromoted"),
+            0,
+            REG_DWORD,
+            Some(&promoted),
+        )
+    };
+    (write_status == ERROR_SUCCESS).then_some(original)
+}
+
+/// 将指定托盘项的 `IsPromoted` 还原为临时提升前的原始状态。
+pub fn restore_setting(settings_id: u64, original: OriginalPromoted) {
+    let Some(key) = open_setting_key(settings_id, KEY_SET_VALUE) else {
+        return;
+    };
+    unsafe {
+        match original {
+            OriginalPromoted::Value(val) => {
+                let bytes = val.to_le_bytes();
+                let _ = RegSetValueExW(key.0, w!("IsPromoted"), 0, REG_DWORD, Some(&bytes));
+            }
+            OriginalPromoted::Missing => {
+                let _ = RegDeleteValueW(key.0, w!("IsPromoted"));
+            }
+        }
+    }
+}
+
+/// 管理当前会话内因固定到顶部栏而被临时提升的原生托盘项，支持运行期实时对齐与异常退出还原。
+pub struct TrayPromotionController {
+    main_pid: u32,
+    active: HashMap<u64, PromotedEntry>,
+}
+
+impl TrayPromotionController {
+    pub fn new(main_pid: u32) -> Self {
+        Self {
+            main_pid,
+            active: HashMap::new(),
+        }
+    }
+
+    fn persist(&self, store: &crate::config::Store) {
+        let path = store.tray_promotion_recovery_path();
+        if self.active.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let mut entries: Vec<PromotedEntry> = self.active.values().cloned().collect();
+        entries.sort_by_key(|entry| entry.settings_id);
+        let record = PromotionRecoveryRecord {
+            main_pid: self.main_pid,
+            entries,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&record) {
+            crate::config::write_atomic(&path, json.as_bytes(), false);
+        }
+    }
+
+    /// 核对当前顶部栏开关、固定键列表及托盘候选列表，同步执行临时提升或原样还原。
+    fn reconcile_with<P, R>(
+        &mut self,
+        enabled: bool,
+        pinned_keys: &[String],
+        candidates: &[(u64, String, bool)],
+        mut promote_fn: P,
+        mut restore_fn: R,
+    ) -> bool
+    where
+        P: FnMut(u64) -> Option<OriginalPromoted>,
+        R: FnMut(u64, OriginalPromoted),
+    {
+        let mut changed = false;
+        if !enabled {
+            let drained: Vec<(u64, PromotedEntry)> = self.active.drain().collect();
+            for (settings_id, entry) in drained {
+                restore_fn(settings_id, entry.original);
+                changed = true;
+            }
+            return changed;
+        }
+
+        // 先筛选仍处于固定状态且应保留临时提升的记录，其余（如取消固定）立即还原
+        let mut to_restore = Vec::new();
+        for (&settings_id, entry) in &mut self.active {
+            if pinned_keys.iter().any(|k| k == &entry.pinned_key) {
+                continue;
+            }
+            if let Some((_, matched_key, _)) = candidates.iter().find(|&&(cid, ref key, _)| {
+                cid == settings_id && pinned_keys.iter().any(|p| p == key)
+            }) {
+                entry.pinned_key.clone_from(matched_key);
+                continue;
+            }
+            to_restore.push(settings_id);
+        }
+        for settings_id in to_restore {
+            if let Some(entry) = self.active.remove(&settings_id) {
+                restore_fn(settings_id, entry.original);
+                changed = true;
+            }
+        }
+
+        // 再对位于溢出区且已固定到顶部栏的候选项执行临时提升
+        for &(settings_id, ref item_key, overflow) in candidates {
+            if !overflow
+                || self.active.contains_key(&settings_id)
+                || !pinned_keys.iter().any(|k| k == item_key)
+            {
+                continue;
+            }
+            if let Some(original) = promote_fn(settings_id) {
+                self.active.insert(
+                    settings_id,
+                    PromotedEntry {
+                        settings_id,
+                        pinned_key: item_key.clone(),
+                        original,
+                    },
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 根据当前状态同步系统注册表并持久化恢复清单；若实际修改了系统设置则返回 `true`。
+    pub fn sync(
+        &mut self,
+        store: &crate::config::Store,
+        enabled: bool,
+        pinned_keys: &[String],
+        candidates: &[(u64, String, bool)],
+    ) -> bool {
+        let changed = self.reconcile_with(
+            enabled,
+            pinned_keys,
+            candidates,
+            promote_setting,
+            restore_setting,
+        );
+        if changed {
+            self.persist(store);
+        }
+        changed
+    }
+
+    /// 退出或关闭时无条件还原全部临时提升项并删除恢复文件。
+    pub fn restore_all(&mut self, store: &crate::config::Store) {
+        if !self.active.is_empty() {
+            let drained: Vec<(u64, PromotedEntry)> = self.active.drain().collect();
+            for (settings_id, entry) in drained {
+                restore_setting(settings_id, entry.original);
+            }
+        }
+        let _ = std::fs::remove_file(store.tray_promotion_recovery_path());
+    }
+}
+
+fn load_promotion_recovery(store: &crate::config::Store) -> Option<PromotionRecoveryRecord> {
+    let text = std::fs::read_to_string(store.tray_promotion_recovery_path()).ok()?;
+    serde_json::from_str::<PromotionRecoveryRecord>(&text).ok()
+}
+
+/// 判断是否存在属于指定主进程的未清理托盘提升记录（供守护进程监测异常退出）。
+pub fn has_promotion_recovery_for_pid(store: &crate::config::Store, target_pid: u32) -> bool {
+    load_promotion_recovery(store).is_some_and(|rec| rec.main_pid == target_pid)
+}
+
+/// 启动时检查并还原非当前进程遗留的托盘提升设置（崩溃/强杀兜底）。
+pub fn recover_stale_promotions(store: &crate::config::Store, current_pid: u32) {
+    let Some(rec) = load_promotion_recovery(store) else {
+        return;
+    };
+    if rec.main_pid == current_pid {
+        return;
+    }
+    for entry in rec.entries {
+        restore_setting(entry.settings_id, entry.original);
+    }
+    let _ = std::fs::remove_file(store.tray_promotion_recovery_path());
+}
+
+/// 守护进程专用：仅当恢复记录属于目标父进程时执行还原并清理文件，避免误清重启后的新实例记录。
+pub fn recover_promotions_for_pid(store: &crate::config::Store, target_pid: u32) {
+    let Some(rec) = load_promotion_recovery(store) else {
+        return;
+    };
+    if rec.main_pid != target_pid {
+        return;
+    }
+    for entry in rec.entries {
+        restore_setting(entry.settings_id, entry.original);
+    }
+    let _ = std::fs::remove_file(store.tray_promotion_recovery_path());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +873,108 @@ mod tests {
         );
         assert_eq!(baidu_names.first().map(String::as_str), Some("百度网盘"));
         assert!(baidu_names.iter().any(|n| n == "BaiduNetdisk"));
+    }
+
+    #[test]
+    fn promotion_controller_reconciles_pins_and_restores_cleanly() {
+        let mut ctrl = TrayPromotionController::new(4321);
+        let mut promoted_log = Vec::new();
+        let mut restored_log = Vec::new();
+
+        let candidates = vec![
+            (101, "tray:101".to_string(), true),
+            (102, "tray:102".to_string(), false),
+            (103, "tray:103".to_string(), true),
+        ];
+        let mut pinned = vec!["tray:101".to_string(), "tray:102".to_string(), "tray:103".to_string()];
+
+        // 1. 仅对溢出区且原值不为 1 的固定项写入记录；promote 返回 None（如用户原本就设为 1）的不纳入托管
+        let changed = ctrl.reconcile_with(
+            true,
+            &pinned,
+            &candidates,
+            |id| {
+                promoted_log.push(id);
+                match id {
+                    101 => Some(OriginalPromoted::Value(0)),
+                    103 => None,
+                    _ => unreachable!(),
+                }
+            },
+            |id, orig| restored_log.push((id, orig)),
+        );
+        assert!(changed);
+        assert_eq!(promoted_log, vec![101, 103]);
+        assert!(restored_log.is_empty());
+        assert_eq!(ctrl.active.get(&101).map(|e| e.original), Some(OriginalPromoted::Value(0)));
+        assert!(!ctrl.active.contains_key(&103));
+
+        // 2. 应用暂时退出导致 candidates 为空，但只要仍固定在 pinned_keys 内就不得误还原
+        let changed_empty = ctrl.reconcile_with(
+            true,
+            &pinned,
+            &[],
+            |_| unreachable!(),
+            |id, orig| restored_log.push((id, orig)),
+        );
+        assert!(!changed_empty);
+        assert!(restored_log.is_empty());
+        assert!(ctrl.active.contains_key(&101));
+
+        // 3. 用户取消固定后立即按原值还原
+        pinned.retain(|k| k != "tray:101");
+        let changed_unpin = ctrl.reconcile_with(
+            true,
+            &pinned,
+            &[],
+            |_| unreachable!(),
+            |id, orig| restored_log.push((id, orig)),
+        );
+        assert!(changed_unpin);
+        assert_eq!(restored_log, vec![(101, OriginalPromoted::Value(0))]);
+        assert!(ctrl.active.is_empty());
+
+        // 4. 关闭顶部栏时全量还原当前仍处于托管的条目（含原键值缺失场景）
+        pinned.push("tray:202".to_string());
+        ctrl.reconcile_with(
+            true,
+            &pinned,
+            &[(202, "tray:202".to_string(), true)],
+            |_| Some(OriginalPromoted::Missing),
+            |id, orig| restored_log.push((id, orig)),
+        );
+        restored_log.clear();
+        let changed_disable = ctrl.reconcile_with(
+            false,
+            &pinned,
+            &[],
+            |_| unreachable!(),
+            |id, orig| restored_log.push((id, orig)),
+        );
+        assert!(changed_disable);
+        assert_eq!(restored_log, vec![(202, OriginalPromoted::Missing)]);
+        assert!(ctrl.active.is_empty());
+    }
+
+    #[test]
+    fn promotion_recovery_record_round_trips_json_safely() {
+        let record = PromotionRecoveryRecord {
+            main_pid: 8899,
+            entries: vec![
+                PromotedEntry {
+                    settings_id: 11,
+                    pinned_key: "tray:11".into(),
+                    original: OriginalPromoted::Missing,
+                },
+                PromotedEntry {
+                    settings_id: 22,
+                    pinned_key: "tray:999".into(),
+                    original: OriginalPromoted::Value(0),
+                },
+            ],
+        };
+        let json = serde_json::to_string_pretty(&record).unwrap();
+        let parsed: PromotionRecoveryRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, record);
     }
 }

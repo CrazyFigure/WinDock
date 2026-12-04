@@ -101,6 +101,7 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
                 rec.restore();
                 RecoveryRecord::clear(&store);
             }
+            crate::topbar::tray_registry::recover_promotions_for_pid(&store, parent_pid);
             return 0;
         };
         // 等待主进程创建心跳事件（最多 3 秒）
@@ -168,8 +169,10 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
                 break Reason::Hotkey;
             }
             if r == WAIT_OBJECT_0 {
-                // 主进程句柄 signaled：进程已退出，仅当恢复记录仍属于本父进程时视为异常崩溃
-                break if RecoveryRecord::load(&store).is_some_and(|rec| rec.main_pid == parent_pid) {
+                // 主进程句柄 signaled：进程已退出，仅当任一恢复记录仍属于本父进程时视为异常崩溃
+                let has_taskbar_rec = RecoveryRecord::load(&store).is_some_and(|rec| rec.main_pid == parent_pid);
+                let has_promo_rec = crate::topbar::tray_registry::has_promotion_recovery_for_pid(&store, parent_pid);
+                break if has_taskbar_rec || has_promo_rec {
                     Reason::Crash
                 } else {
                     Reason::CleanExit
@@ -188,6 +191,7 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
         match reason {
             Reason::CleanExit => 0,
             Reason::Crash | Reason::Hang | Reason::Hotkey => {
+                crate::topbar::tray_registry::recover_promotions_for_pid(&store, parent_pid);
                 let rec = RecoveryRecord::load(&store).filter(|rec| rec.main_pid == parent_pid);
                 match rec {
                     Some(mut rec) => {
