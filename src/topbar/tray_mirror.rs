@@ -703,6 +703,8 @@ fn surface_on_screen(hwnd: HWND) -> bool {
 
 fn overflow_window(tray: HWND, visible: bool) -> Option<HWND> {
     let pid = crate::taskbar::window_pid(tray);
+    let tray_monitor = crate::win32::monitor_of_window(tray).map(|m| m.rect);
+    let mut fallback = None;
     for &class in OVERFLOW_CLASSES {
         // 通用 XAML 弹窗类只用于已经显示的溢出面板，不绑定隐藏的其他 Shell 弹窗。
         if !visible && class == "Xaml_WindowedPopupClass" {
@@ -711,12 +713,23 @@ fn overflow_window(tray: HWND, visible: bool) -> Option<HWND> {
         let mut previous = HWND::default();
         while let Ok(hwnd) = unsafe { FindWindowExW(None, previous, crate::win32::wide_static(class), None) } {
             if crate::taskbar::window_pid(hwnd) == pid && (!visible || surface_on_screen(hwnd)) {
-                return Some(hwnd);
+                let same_monitor = tray_monitor.is_none_or(|tr| {
+                    crate::win32::monitor_of_window(hwnd).is_some_and(|m| m.rect == tr)
+                });
+                let non_empty = visible || {
+                    let mut rc = RECT::default();
+                    let ok = unsafe { GetWindowRect(hwnd, &mut rc).is_ok() };
+                    ok && rc.right > rc.left && rc.bottom > rc.top
+                };
+                if same_monitor && non_empty {
+                    return Some(hwnd);
+                }
+                fallback.get_or_insert(hwnd);
             }
             previous = hwnd;
         }
     }
-    None
+    fallback
 }
 
 /// 只调用 Explorer 的隐藏图标箭头，避免误触输入法、快捷设置等同级控件。
@@ -924,9 +937,16 @@ fn read_hidden_overflow(
     cancel: &Arc<CancelSignal>,
     explicit: bool,
 ) -> Option<(HiddenOverflow, Vec<NativeButton>, bool, bool)> {
+    // 后台周期复用若近期曾因空壳/未就绪或范围不足失败，先退避数秒再试，避免每 750ms 高频惊动 Explorer
+    if !explicit && !cache.can_reuse_overflow() {
+        return None;
+    }
+    if explicit {
+        cache.clear_overflow_reuse_backoff();
+    }
     let expected = registered.map_or(1, |entries| entries.iter().filter(|entry| entry.overflow).count().max(1));
     let open = |activate| {
-        let popup = HiddenOverflow::open(uia, tray, cover_ctx.clone(), Some(cancel.clone()), activate)?;
+        let popup = HiddenOverflow::open(uia, tray, cache, cover_ctx.clone(), Some(cancel.clone()), activate)?;
         // 只有真正调用了 Explorer 的展开动作，才等待滑入动画。
         if activate && wait_cancelable(Some(cancel), 110) {
             return None;
@@ -940,24 +960,38 @@ fn read_hidden_overflow(
         if cancel.is_canceled() || buttons.is_empty() {
             return None;
         }
-        // 仅显示 HWND 有时只会得到空的 XAML 外壳；直接用面板与按钮的真实几何包含关系校验已加载就绪。
+        let mut panel_bounds = RECT::default();
+        let has_bounds = unsafe { GetWindowRect(popup.window, &mut panel_bounds).is_ok() }
+            && panel_bounds.right > panel_bounds.left
+            && panel_bounds.bottom > panel_bounds.top;
+        if has_bounds {
+            cache.record_overflow_rect(panel_bounds);
+        }
+        // 仅显示 HWND 有时只会得到空的 XAML 外壳；直接用面板与按钮的真实几何包含关系校验已加载就绪，并复核遮罩覆盖完整。
         if !activate {
-            let mut panel_bounds = RECT::default();
-            if unsafe { GetWindowRect(popup.window, &mut panel_bounds).is_err() }
+            if !has_bounds
+                || !tray_popup::rect_covered_by(panel_bounds, popup.cover_bounds, 0)
                 || !buttons.iter().any(|button| overflow_button_inside_panel(button.button_rect, panel_bounds))
             {
                 return None;
             }
         }
+        popup._cover.sync_zorder();
         Some((popup, buttons))
     };
     // 后台轮询严格走无焦点复用；仅首屏或用户主动刷新才允许单次调用原生折叠箭头初始化面板。
-    let (popup, mut buttons) = open(false).or_else(|| {
-        if cancel.is_canceled() || !allow_overflow_chevron_invoke(explicit) {
-            return None;
-        }
-        open(true)
-    })?;
+    let (popup, mut buttons) = open(false)
+        .inspect(|_| cache.clear_overflow_reuse_backoff())
+        .or_else(|| {
+            if cancel.is_canceled() {
+                return None;
+            }
+            if !allow_overflow_chevron_invoke(explicit) {
+                cache.note_overflow_reuse_failed();
+                return None;
+            }
+            open(true)
+        })?;
     popup.restore_foreground();
     let live_rects = registered
         .map(|entries| collect_overflow_live_rects(Some(popup.window), entries))
@@ -983,7 +1017,10 @@ struct HiddenOverflow {
     window: HWND,
     foreground: HWND,
     restore_focus: bool,
+    shown_at: Instant,
     invoked_at: Option<Instant>,
+    ever_visible: bool,
+    cover_bounds: RECT,
     _cover: DesktopCover,
 }
 
@@ -991,16 +1028,25 @@ impl HiddenOverflow {
     fn open(
         uia: &IUIAutomation,
         tray: HWND,
+        cache: &TrayIconCache,
         cover_ctx: CoverContext,
         cancel: Option<Arc<CancelSignal>>,
         explicit: bool,
     ) -> Option<Self> {
         let window = overflow_window(tray, false)?;
         let foreground = unsafe { GetForegroundWindow() };
-        let cover = tray_popup::overflow_cover(window, false, cover_ctx, cancel.clone())?;
+        let (cover, cover_bounds) = tray_popup::overflow_cover(
+            window,
+            tray,
+            cache.last_overflow_rect(),
+            false,
+            cover_ctx,
+            cancel.clone(),
+        )?;
         if cancel.as_ref().is_some_and(|signal| signal.is_canceled()) {
             return None;
         }
+        let shown_at = Instant::now();
         let invoked_at = if explicit {
             if !invoke_element(&overflow_chevron(uia, tray)?) {
                 return None;
@@ -1013,21 +1059,51 @@ impl HiddenOverflow {
             }
             None
         };
-        // 显式展开交由 Drop 在遮罩保护下等待异步展开收敛后一并隐藏，避免取消瞬间提前撤罩露出面板。
+        // 无焦点复用提前构建守卫结构并绑定取消冲刷，确保任何早退都会在遮罩下等异步显示收敛并彻底隐藏。
         if cancel.is_some() && !explicit {
             let borrowed = window.0 as isize;
             let tray = tray.0 as isize;
-            cover.hide_borrowed_on_cancel(move || {
+            cover.hide_borrowed_on_cancel_after(Duration::from_millis(140), move || {
                 let tray_hwnd = HWND(tray as *mut _);
                 let borrowed_hwnd = HWND(borrowed as *mut _);
                 crate::taskbar::hide_window(borrowed_hwnd);
                 if let Some(active) = overflow_window(tray_hwnd, true).filter(|&w| w != borrowed_hwnd) {
                     crate::taskbar::hide_window(active);
                 }
+                tray_popup::flush_window_queue(borrowed_hwnd, 80);
                 true
             });
         }
-        Some(Self { tray, window, foreground, restore_focus: explicit, invoked_at, _cover: cover })
+        let mut popup = Self {
+            tray,
+            window,
+            foreground,
+            restore_focus: explicit,
+            shown_at,
+            invoked_at,
+            ever_visible: false,
+            cover_bounds,
+            _cover: cover,
+        };
+        if !explicit {
+            let became_visible = wait_until_timeout(
+                cancel.as_deref(),
+                Duration::from_millis(140),
+                || crate::taskbar::is_visible(window),
+            );
+            if became_visible {
+                popup.ever_visible = true;
+                popup._cover.sync_zorder();
+                let mut actual = RECT::default();
+                if unsafe { GetWindowRect(window, &mut actual).is_ok() } {
+                    cache.record_overflow_rect(actual);
+                    if !tray_popup::rect_covered_by(actual, popup.cover_bounds, 0) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(popup)
     }
 
     fn restore_foreground(&self) {
@@ -1059,6 +1135,7 @@ impl Drop for HiddenOverflow {
             }
         };
         hide_all();
+        tray_popup::flush_window_queue(self.window, 100);
         if let Some(invoked_at) = self.invoked_at {
             // 异步展开可能滞后到达：在遮罩持续覆盖下短暂守候并拦截任何延迟冒头的溢出窗
             let settle_deadline = invoked_at + Duration::from_millis(240);
@@ -1066,12 +1143,26 @@ impl Drop for HiddenOverflow {
                 if crate::taskbar::is_visible(self.window) || overflow_window(self.tray, true).is_some() {
                     self.restore_foreground();
                     hide_all();
+                    tray_popup::flush_window_queue(self.window, 60);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        } else if !self.ever_visible {
+            // SW_SHOWNOACTIVATE 发出后若在可见前即取消/早退，守候至最短收敛窗口结束，拦截滞后闪现
+            let settle_deadline = self.shown_at + Duration::from_millis(140);
+            while Instant::now() < settle_deadline {
+                if crate::taskbar::is_visible(self.window) || overflow_window(self.tray, true).is_some() {
+                    hide_all();
+                    tray_popup::flush_window_queue(self.window, 60);
                 }
                 thread::sleep(Duration::from_millis(15));
             }
         }
         wait_until(|| !crate::taskbar::is_visible(self.window) && overflow_window(self.tray, true).is_none());
-        unsafe { let _ = DwmFlush(); }
+        unsafe {
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        }
     }
 }
 
@@ -2105,10 +2196,25 @@ fn wait_until(test: impl Fn() -> bool) {
 }
 
 fn wait_until_cancel(cancel: &CancelSignal, test: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while !cancel.is_canceled() && !test() && Instant::now() < deadline {
-        if cancel.wait_timeout(Duration::from_millis(8)) {
-            break;
+    let _ = wait_until_timeout(Some(cancel), Duration::from_millis(500), test);
+}
+
+fn wait_until_timeout(cancel: Option<&CancelSignal>, timeout: Duration, test: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if test() {
+            return true;
+        }
+        if cancel.is_some_and(CancelSignal::is_canceled) || Instant::now() >= deadline {
+            return false;
+        }
+        let step = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(8));
+        if let Some(sig) = cancel {
+            if sig.wait_timeout(step) {
+                return test();
+            }
+        } else {
+            thread::sleep(step);
         }
     }
 }
@@ -2308,7 +2414,8 @@ fn invoke(
         // 溢出列表只有展开时才发布 UIA 元素，使用原生箭头打开并重新枚举。
         if let Some(display) = reveal.as_mut().filter(|display| display.cover.is_some()) {
             display.overflow_cover = overflow_window(tray, false)
-                .and_then(|w| tray_popup::overflow_cover(w, true, cover_ctx.clone(), None));
+                .and_then(|w| tray_popup::overflow_cover(w, tray, cache.last_overflow_rect(), true, cover_ctx.clone(), None))
+                .map(|(cover, _)| cover);
         }
         // 后台曾无焦点借用面板时，第一次调用箭头可能只清理 Explorer 的旧展开状态。
         for attempt in 0..2 {
@@ -2498,6 +2605,8 @@ const REGISTRATION_CACHE_TTL: Duration = Duration::from_secs(4);
 /// 溢出面板被 Explorer 释放后的初始化冷却（仅显式同步使用，防止反复借用）。
 #[cfg_attr(not(test), allow(dead_code))]
 const OVERFLOW_INIT_COOLDOWN: Duration = Duration::from_secs(8);
+/// 无焦点复用溢出面板失败（空壳/未就绪/越界）后的重试退避时间。
+const OVERFLOW_REUSE_BACKOFF: Duration = Duration::from_secs(6);
 
 /// 图标像素缓存（托盘镜像与窗口实时图标，预算 2 MB）。
 pub struct TrayIconCache {
@@ -2517,6 +2626,10 @@ pub struct TrayIconCache {
     /// 托盘注册最近一次确认的应用窗口。图标注销时同步清除。
     invoked_windows: Mutex<HashMap<u64, (isize, u32)>>,
     last_overflow_initialization: Mutex<Option<Instant>>,
+    /// 最近一次观测到的有效原生溢出面板屏幕矩形，供下次隐藏态预先完整遮罩。
+    last_overflow_rect: Mutex<Option<RECT>>,
+    /// 无焦点复用溢出面板失败后的冷却截止时间。
+    overflow_reuse_backoff_until: Mutex<Option<Instant>>,
 }
 
 pub const TRAY_ICON_BUDGET: usize = 2 * 1024 * 1024;
@@ -2535,6 +2648,8 @@ impl Default for TrayIconCache {
             learned_tips: Default::default(),
             invoked_windows: Default::default(),
             last_overflow_initialization: Default::default(),
+            last_overflow_rect: Default::default(),
+            overflow_reuse_backoff_until: Default::default(),
         }
     }
 }
@@ -2556,6 +2671,37 @@ impl TrayIconCache {
     /// 运行应用列表变动或 Explorer 重建时主动使注册缓存失效，确保新托盘图标立即可见。
     pub fn invalidate_registrations(&self) {
         *self.registrations.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    /// 读取最近一次已确认的有效溢出面板矩形。
+    pub(crate) fn last_overflow_rect(&self) -> Option<RECT> {
+        *self.last_overflow_rect.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// 记录尺寸达到有效阈值的原生溢出面板屏幕矩形。
+    pub(crate) fn record_overflow_rect(&self, rect: RECT) {
+        if rect.right - rect.left >= 48 && rect.bottom - rect.top >= 48 {
+            *self.last_overflow_rect.lock().unwrap_or_else(|error| error.into_inner()) = Some(rect);
+        }
+    }
+
+    /// 判断当前是否允许无焦点复用原生溢出面板（退避期内跳过）。
+    pub(crate) fn can_reuse_overflow(&self) -> bool {
+        self.overflow_reuse_backoff_until
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// 记录无焦点复用溢出面板失败，进入 6 秒退避期避免高频重复闪屏。
+    pub(crate) fn note_overflow_reuse_failed(&self) {
+        *self.overflow_reuse_backoff_until.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(Instant::now() + OVERFLOW_REUSE_BACKOFF);
+    }
+
+    /// 清除无焦点复用退避（供显式刷新或紧急通知事件立即重查）。
+    pub fn clear_overflow_reuse_backoff(&self) {
+        *self.overflow_reuse_backoff_until.lock().unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     /// 判断溢出面板是否已过冷却期，允许后台按需初始化（不提前写入冷却时间）。
@@ -2763,8 +2909,10 @@ impl TrayIconCache {
         self.flashes.lock().unwrap_or_else(|error| error.into_inner()).remove(key)
     }
 
-    /// 清空所有闪烁状态（如 Explorer 重建后重置托盘动画）。
+    /// 清空所有闪烁状态（如 Explorer 重建后重置托盘动画与溢出窗口几何缓存）。
     pub fn clear_flashes(&self) -> bool {
+        *self.last_overflow_rect.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        self.clear_overflow_reuse_backoff();
         self.flashes.lock().unwrap_or_else(|error| error.into_inner()).clear()
     }
 
@@ -3735,5 +3883,32 @@ mod tests {
         assert!(overflow_button_inside_panel(edge_tolerable, panel));
         assert!(!overflow_button_inside_panel(outside, panel));
         assert!(!overflow_button_inside_panel(empty, panel));
+    }
+
+    #[test]
+    fn overflow_rect_cache_and_reuse_backoff_behave_consistently() {
+        let cache = TrayIconCache::default();
+        assert!(cache.last_overflow_rect().is_none());
+        assert!(cache.can_reuse_overflow());
+
+        // 过小/空壳矩形不记录，只有有效溢出面板尺寸才会被缓存
+        cache.record_overflow_rect(RECT { left: 100, top: 100, right: 120, bottom: 120 });
+        assert!(cache.last_overflow_rect().is_none());
+
+        let valid = RECT { left: 1500, top: 820, right: 1800, bottom: 1000 };
+        cache.record_overflow_rect(valid);
+        assert_eq!(cache.last_overflow_rect(), Some(valid));
+
+        // 复用失败进入退避期；显式清除或清理闪烁状态可立刻解除退避
+        cache.note_overflow_reuse_failed();
+        assert!(!cache.can_reuse_overflow());
+        cache.clear_overflow_reuse_backoff();
+        assert!(cache.can_reuse_overflow());
+
+        cache.note_overflow_reuse_failed();
+        assert!(!cache.can_reuse_overflow());
+        cache.clear_flashes();
+        assert!(cache.can_reuse_overflow());
+        assert!(cache.last_overflow_rect().is_none());
     }
 }

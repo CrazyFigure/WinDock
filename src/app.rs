@@ -75,9 +75,11 @@ const TIMER_TRAY_FLASH: usize = 6;
 /// 以采样结束为起点安排空闲复查，降低首次通知盲等。
 const TRAY_FLASH_IDLE_MS: u32 = 750;
 /// 等待滚动或键盘操作暂歇后再借用原生任务栏。
-const TRAY_CAPTURE_IDLE_MS: u32 = 220;
-/// 采样被取消后的快速退避重试间隔。
-const TRAY_CANCELED_RETRY_DELAY: Duration = Duration::from_millis(250);
+const TRAY_CAPTURE_IDLE_MS: u32 = 320;
+/// 采样被取消后的初次退避重试间隔。
+const TRAY_CANCELED_RETRY_DELAY: Duration = Duration::from_millis(350);
+/// 连续多次取消后放宽至空闲周期，避免高频与用户输入抢占遮罩。
+const TRAY_CANCELED_STREAK_DELAY: Duration = Duration::from_millis(750);
 /// 活跃闪烁期间适当放宽后台复查间隔，避免频繁重借任务栏与用户输入取消竞争。
 const TRAY_FLASH_RECHECK_DELAY: Duration = Duration::from_millis(1500);
 /// Windows Shell 窗口任务栏闪烁事件码（HSHELL_REDRAW | HSHELL_HIGHBIT）。
@@ -869,6 +871,8 @@ pub struct App {
     tray_details_skip_flash: bool,
     /// 上一次后台采样是否被用户操作/切窗取消（用于缩短退避重抓时间）。
     tray_last_canceled: bool,
+    /// 连续被取消次数，用于平滑拉长退避重试间隔。
+    tray_cancel_streak: u8,
     /// 收到 HSHELL_FLASH 等紧急提醒事件后待执行的加速复查标记。
     tray_urgent_pending: bool,
     /// 是否已向系统注册 Shell Hook 窗口通知。
@@ -1030,6 +1034,7 @@ pub fn run(open_settings: bool) -> i32 {
         tray_details_pending: false,
         tray_details_skip_flash: false,
         tray_last_canceled: false,
+        tray_cancel_streak: 0,
         tray_urgent_pending: false,
         shell_hook_registered: false,
         known_running_exes: Vec::new(),
@@ -2156,6 +2161,11 @@ impl App {
         let canceled = snapshot.canceled;
         let overflow_captured = snapshot.overflow_captured;
         self.tray_last_canceled = canceled;
+        if canceled {
+            self.tray_cancel_streak = self.tray_cancel_streak.saturating_add(1);
+        } else {
+            self.tray_cancel_streak = 0;
+        }
         self.apply_tray_snapshot(snapshot);
         if reading_overflow && !pending_overflow_keys.is_empty() {
             let topbar_items = self.topbars.first().map(|bar| &bar.tray_items);
@@ -2194,6 +2204,28 @@ impl App {
         }
     }
 
+    /// 纯计算实际生效的刷新等待间隔：紧急事件零延迟，连续取消平滑退避。
+    fn calc_effective_tray_refresh_interval(
+        urgent_pending: bool,
+        last_canceled: bool,
+        cancel_streak: u8,
+        active_flash: bool,
+        tracks_notifications: bool,
+        taskbar_open: bool,
+    ) -> Duration {
+        if urgent_pending {
+            Duration::ZERO
+        } else if last_canceled {
+            if cancel_streak >= 2 {
+                TRAY_CANCELED_STREAK_DELAY
+            } else {
+                TRAY_CANCELED_RETRY_DELAY
+            }
+        } else {
+            Self::tray_refresh_interval(active_flash, tracks_notifications, taskbar_open)
+        }
+    }
+
     /// 结合紧急唤醒和上次被取消状态计算当前实际生效的刷新等待间隔。
     fn effective_tray_refresh_interval(
         &self,
@@ -2201,13 +2233,14 @@ impl App {
         tracks_notifications: bool,
         taskbar_open: bool,
     ) -> Duration {
-        if self.tray_urgent_pending {
-            Duration::ZERO
-        } else if self.tray_last_canceled {
-            TRAY_CANCELED_RETRY_DELAY
-        } else {
-            Self::tray_refresh_interval(active_flash, tracks_notifications, taskbar_open)
-        }
+        Self::calc_effective_tray_refresh_interval(
+            self.tray_urgent_pending,
+            self.tray_last_canceled,
+            self.tray_cancel_streak,
+            active_flash,
+            tracks_notifications,
+            taskbar_open,
+        )
     }
 
     /// 判断来自 Shell Hook 的目标进程是否匹配顶部栏中已固定且尚未进入闪烁的托盘图标。
@@ -2258,6 +2291,8 @@ impl App {
             return;
         }
         self.tray_urgent_pending = true;
+        self.tray_cancel_streak = 0;
+        self.tray_icons.clear_overflow_reuse_backoff();
         let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
         let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
         if self.tray_work.is_none() && !foreground_has_menu() && can_reveal {
@@ -2279,8 +2314,14 @@ impl App {
     /// 按共用相位边界安排下一次重绘。采样周期结束后仍使用原来的时间起点。
     fn schedule_tray_flash(&self) -> bool {
         let (next, changed) = self.tray_icons.advance_flash_frames();
-        let idle_delay = if self.tray_urgent_pending || self.tray_last_canceled {
-            TRAY_CANCELED_RETRY_DELAY.as_millis() as u32
+        let idle_delay = if self.tray_urgent_pending {
+            250
+        } else if self.tray_last_canceled {
+            if self.tray_cancel_streak >= 2 {
+                TRAY_FLASH_IDLE_MS
+            } else {
+                TRAY_CANCELED_RETRY_DELAY.as_millis() as u32
+            }
         } else {
             TRAY_FLASH_IDLE_MS
         };
@@ -2376,8 +2417,12 @@ impl App {
             self.config.topbar.pinned_tray_keys = pins.clone();
             let _ = self.store.save_config(&self.config);
         }
-        // 当固定溢出项的应用窗口显隐发生变化（如 QQ 登录后关闭登录窗或打开主窗）时，允许重新同步一次真实托盘图标
-        for item in items.iter().filter(|item| item.overflow && pins.contains(&item.key)) {
+        // 仅当固定溢出项尚无 Live 实时图且其应用窗口显隐发生变化时，才允许补充重采，避免已就绪图标反复展开原生面板
+        for item in items.iter().filter(|item| {
+            item.overflow
+                && pins.contains(&item.key)
+                && item.uia_key.as_deref().is_some_and(|uk| !self.tray_icons.is_live(uk))
+        }) {
             let has_windows = !item.app_hwnds.is_empty();
             if self
                 .pinned_overflow_window_state
@@ -3367,17 +3412,9 @@ impl App {
                     .is_some_and(|(owner, key)| self.tray_gate.is_suppressed(owner, key));
                 if suppressed {
                     self.tray_tip.clear(self.hwnd);
-                } else if let Some(owner) = self.tray_tip.on_timer(self.hwnd, self.config.appearance.is_dark()) {
-                    // 鼠标在顶部栏固定溢出图标上悬停稳定 100ms 后再按需拉取系统溢出详情，避免扫过即抢焦点
-                    if self.topbar_index(owner).is_some()
-                        && !self.tray_gate.has_active_menu()
-                        && self.last_tray_details.is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
-                    {
-                        self.tray_details_pending = true;
-                        self.tray_details_skip_flash = true;
-                        self.cancel_background_tray_refresh();
-                        self.refresh_tray();
-                    }
+                } else {
+                    // 顶部栏悬停仅展示已同步的提示内容，不再静默触发原生折叠面板展开以免引起桌面闪烁
+                    let _ = self.tray_tip.on_timer(self.hwnd, self.config.appearance.is_dark());
                 }
             }
             TIMER_TRAY_FLASH => {
@@ -6921,6 +6958,7 @@ mod tests {
             tray_details_pending: false,
             tray_details_skip_flash: false,
             tray_last_canceled: false,
+            tray_cancel_streak: 0,
             tray_urgent_pending: false,
             shell_hook_registered: false,
             known_running_exes: Vec::new(),
@@ -7104,5 +7142,34 @@ mod tests {
             r"c:\apps\other\other.exe",
             |_| false
         ));
+    }
+
+    #[test]
+    fn cancel_streak_backs_off_unless_urgent_wake_pending() {
+        // 首次取消保持 350ms 较快复查，连续取消 >=2 次退避到 750ms
+        assert_eq!(
+            App::calc_effective_tray_refresh_interval(false, true, 1, false, true, false),
+            TRAY_CANCELED_RETRY_DELAY
+        );
+        assert_eq!(
+            App::calc_effective_tray_refresh_interval(false, true, 2, false, true, false),
+            TRAY_CANCELED_STREAK_DELAY
+        );
+        assert_eq!(
+            App::calc_effective_tray_refresh_interval(false, true, 5, false, true, false),
+            TRAY_CANCELED_STREAK_DELAY
+        );
+
+        // HSHELL_FLASH 紧急唤醒无视连续取消状态保持 0ms 优先级
+        assert_eq!(
+            App::calc_effective_tray_refresh_interval(true, true, 5, false, true, false),
+            Duration::ZERO
+        );
+
+        // 非取消路径遵循标准周期
+        assert_eq!(
+            App::calc_effective_tray_refresh_interval(false, false, 3, false, true, false),
+            Duration::from_millis(u64::from(TRAY_FLASH_IDLE_MS))
+        );
     }
 }

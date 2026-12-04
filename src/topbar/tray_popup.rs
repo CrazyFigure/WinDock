@@ -225,39 +225,69 @@ pub(crate) struct CoverContext {
     pub keep_above: Vec<isize>,
 }
 
+/// 已借用的窗口只由当前交互负责收回。返回值表示撤掉遮罩前是否还需要等原生窗口隐藏。
+type CancelCleanup = Box<dyn FnOnce() -> bool + Send>;
+/// 取消后延迟撤罩任务：`(收回闭包, 最短守候截止时刻)`。
+type CancelTask = (CancelCleanup, Option<Instant>);
+
+// 只在遮罩线程内处理，唤出与 Z 序同步请求不会派发给任何其他窗口。
+const WM_WAKE_TRAY: u32 = WM_APP + 1;
+const WM_SYNC_ZORDER: u32 = WM_APP + 2;
+
+/// 向目标窗口投递空消息作同步屏障，等待对方线程处理完之前投递的异步显隐请求；窗口无响应时按超时返回绝不死锁。
+pub(crate) fn flush_window_queue(hwnd: HWND, timeout_ms: u32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                timeout_ms,
+                None,
+            );
+        }
+    }
+}
+
 /// 遮罩只复制目标区域的原桌面，Explorer 临时展开期间继续显示这块内容。
 /// WinDock 创建遮罩，短暂以原生面板作为所有者，使其保持在面板前方，同时通过截屏排除与 Z 序维护
 /// 保证 Dock 与预览窗绝不被遮罩裁切，也不被烘焙为静态残影。
 pub(super) struct DesktopCover {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
-    cancel_cleanup: Arc<Mutex<Option<CancelCleanup>>>,
+    cancel_cleanup: Arc<Mutex<Option<CancelTask>>>,
 }
-
-/// 已借用的窗口只由当前交互负责收回。返回值表示撤掉遮罩前是否还需要等原生窗口隐藏。
-type CancelCleanup = Box<dyn FnOnce() -> bool + Send>;
-
-// 只在遮罩线程内处理，唤出与 Z 序同步请求不会派发给任何其他窗口。
-const WM_WAKE_TRAY: u32 = WM_APP + 1;
-const WM_SYNC_ZORDER: u32 = WM_APP + 2;
 
 impl DesktopCover {
     fn new(
         owner: HWND,
         bounds: RECT,
         pass_through: bool,
+        exclude_from_capture: bool,
         ctx: CoverContext,
         cancel: Option<Arc<CancelSignal>>,
     ) -> Option<Self> {
         let owner = owner.0 as isize;
         let (ready, status) = mpsc::channel();
-        let cancel_cleanup: Arc<Mutex<Option<CancelCleanup>>> = Arc::new(Mutex::new(None));
+        let cancel_cleanup: Arc<Mutex<Option<CancelTask>>> = Arc::new(Mutex::new(None));
         let cleanup = cancel_cleanup.clone();
         let thread = thread::Builder::new()
             .name("tray-cover".into())
             .spawn(move || {
                 let owner = HWND(owner as *mut _);
-                let Some(window) = CoverWindow::new(owner, bounds, pass_through, ctx, cancel.clone()) else {
+                let Some(window) = CoverWindow::new(
+                    owner,
+                    bounds,
+                    pass_through,
+                    exclude_from_capture,
+                    ctx,
+                    cancel.clone(),
+                ) else {
                     return;
                 };
                 unsafe {
@@ -270,6 +300,8 @@ impl DesktopCover {
                     let mut wake_stage: u8 = 0;
                     let mut cancel_timer = cancel.as_ref().map_or(0, |_| SetTimer(None, 0, 15, None));
                     let mut wait_owner_hidden = None;
+                    let mut settle_deadline: Option<Instant> = None;
+                    let mut hidden_confirm_ticks: u8 = 0;
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         match msg.message {
                             WM_WAKE_TRAY if wake.is_none() => {
@@ -284,16 +316,53 @@ impl DesktopCover {
                                 window.enforce_zorder();
                             }
                             WM_TIMER if cancel_timer != 0 && msg.wParam.0 == cancel_timer => {
-                                if wait_owner_hidden.is_none() && cancel.as_ref().is_some_and(|signal| signal.is_canceled()) {
-                                    let action = cleanup.lock().unwrap_or_else(|e| e.into_inner()).take();
-                                    wait_owner_hidden = action.map(|hide| hide());
+                                if wait_owner_hidden.is_none() {
+                                    // 遮罩正常生效期间持续防卫：若 Explorer 把溢出面板提到了遮罩前方，立刻压回并保住 Dock
+                                    window.ensure_above_owner();
+                                    if cancel.as_ref().is_some_and(|signal| signal.is_canceled()) {
+                                        let task = cleanup.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                        if let Some((hide, deadline)) = task {
+                                            settle_deadline = deadline;
+                                            wait_owner_hidden = Some(hide());
+                                            hidden_confirm_ticks = 0;
+                                        }
+                                    }
                                 }
-                                if wait_owner_hidden.is_some_and(|wait| !wait || !crate::taskbar::is_visible(owner)) {
-                                    // UIA 或截图工作线程可能还在等 Windows，遮罩线程先结束已借用的画面。
-                                    let _ = DwmFlush();
-                                    let _ = ShowWindow(window.hwnd, SW_HIDE);
-                                    let _ = KillTimer(None, cancel_timer);
-                                    cancel_timer = 0;
+                                match wait_owner_hidden {
+                                    Some(false) => {
+                                        let _ = DwmFlush();
+                                        let _ = ShowWindow(window.hwnd, SW_HIDE);
+                                        let _ = KillTimer(None, cancel_timer);
+                                        cancel_timer = 0;
+                                    }
+                                    Some(true) => {
+                                        window.ensure_above_owner();
+                                        if crate::taskbar::is_visible(owner) {
+                                            // 滞后的显示请求仍在冒头：继续压住并重复隐藏，确认帧计数归零
+                                            crate::taskbar::hide_window(owner);
+                                            hidden_confirm_ticks = 0;
+                                        } else if settle_deadline.is_some_and(|deadline| Instant::now() < deadline) {
+                                            hidden_confirm_ticks = 0;
+                                        } else if hidden_confirm_ticks == 0 {
+                                            // 先跨进程投递 WM_NULL 冲刷异步显隐队列，避免刚发的 SW_SHOWNOACTIVATE 晚到闪现
+                                            flush_window_queue(owner, 80);
+                                            if crate::taskbar::is_visible(owner) {
+                                                crate::taskbar::hide_window(owner);
+                                            } else {
+                                                hidden_confirm_ticks = 1;
+                                            }
+                                        } else if hidden_confirm_ticks == 1 {
+                                            hidden_confirm_ticks = 2;
+                                        } else {
+                                            // 连续两拍不可见且队列已冲刷，等待 DWM 合成提交两帧后再撤下遮罩
+                                            let _ = DwmFlush();
+                                            let _ = DwmFlush();
+                                            let _ = ShowWindow(window.hwnd, SW_HIDE);
+                                            let _ = KillTimer(None, cancel_timer);
+                                            cancel_timer = 0;
+                                        }
+                                    }
+                                    None => {}
                                 }
                             }
                             WM_TIMER if wake_timer != 0 && msg.wParam.0 == wake_timer => {
@@ -332,7 +401,17 @@ impl DesktopCover {
 
     /// 原生窗口的显示请求已发出后才启用收回动作，取消时不会留下晚到的显示请求。
     pub fn hide_borrowed_on_cancel(&self, hide: impl FnOnce() -> bool + Send + 'static) {
-        *self.cancel_cleanup.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hide));
+        self.hide_borrowed_on_cancel_after(Duration::ZERO, hide);
+    }
+
+    /// 注册取消收回动作，并要求遮罩至少守候到异步显隐请求收敛之后才撤除。
+    pub fn hide_borrowed_on_cancel_after(
+        &self,
+        min_settle: Duration,
+        hide: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let deadline = (!min_settle.is_zero()).then(|| Instant::now() + min_settle);
+        *self.cancel_cleanup.lock().unwrap_or_else(|e| e.into_inner()) = Some((Box::new(hide), deadline));
     }
 
     /// 用 WinDock 自己的临时任务栏按钮请求展开，不激活 Explorer 或移动光标。
@@ -529,10 +608,31 @@ pub(crate) fn capture_screen_excluding_own(bounds: RECT) -> Option<DibTarget> {
 }
 
 struct CoverWindowState {
+    owner: HWND,
     main_hwnd: isize,
     keep_above: Vec<isize>,
     bounds: RECT,
     cancel: Option<Arc<CancelSignal>>,
+}
+
+/// 判断系统 Z 序中 `upper` 是否位于 `lower` 的上方。
+fn is_window_above(upper: HWND, lower: HWND) -> bool {
+    if upper.0.is_null() || lower.0.is_null() || upper == lower {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(upper).as_bool() || !IsWindow(lower).as_bool() {
+            return false;
+        }
+        let mut cur = GetWindow(lower, GW_HWNDPREV).unwrap_or_default();
+        while !cur.0.is_null() {
+            if cur == upper {
+                return true;
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+        }
+    }
+    false
 }
 
 /// 收集与遮罩矩形相交且当前可见的 `keep_above` 窗口（不与遮罩重叠的窗口无需改变 Z 序）。
@@ -695,6 +795,7 @@ impl CoverWindow {
         owner: HWND,
         bounds: RECT,
         pass_through: bool,
+        exclude_from_capture: bool,
         ctx: CoverContext,
         cancel: Option<Arc<CancelSignal>>,
     ) -> Option<Self> {
@@ -733,7 +834,7 @@ impl CoverWindow {
             };
             copied.ok()?;
         }
-        Self::from_memory_dc(owner, bounds, memory, pass_through, ctx, cancel)
+        Self::from_memory_dc(owner, bounds, memory, pass_through, exclude_from_capture, ctx, cancel)
     }
 
     fn from_memory_dc(
@@ -741,6 +842,7 @@ impl CoverWindow {
         bounds: RECT,
         memory: windows::Win32::Graphics::Gdi::HDC,
         pass_through: bool,
+        exclude_from_capture: bool,
         ctx: CoverContext,
         cancel: Option<Arc<CancelSignal>>,
     ) -> Option<Self> {
@@ -777,6 +879,7 @@ impl CoverWindow {
             )
             .ok()?;
             let state_ptr = Box::into_raw(Box::new(CoverWindowState {
+                owner,
                 main_hwnd: ctx.main_hwnd,
                 keep_above: ctx.keep_above,
                 bounds,
@@ -803,8 +906,13 @@ impl CoverWindow {
                 ULW_OPAQUE,
             )
             .ok()?;
-            // 优先直接插入到与遮罩相交的可见 Dock / 预览窗的正后方，不与 Dock 重叠时保持在最顶层。
+            // 溢出遮罩创建期即永久排除出屏幕捕获，避免采样期间反复切换 DisplayAffinity 引发 DWM 闪帧
+            let excluded_before_show = exclude_from_capture
+                && SetWindowDisplayAffinity(cover.hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+            // 只有明确位于可见 owner 上方的 keep_above 才可直接插在其后；否则先置顶再提 Dock，防止遮罩被压到面板之下
+            let owner_visible = crate::taskbar::is_visible(owner);
             let insert_after = lowest_visible_hwnd_intersecting(&(*cover.state_ptr).keep_above, bounds)
+                .filter(|&target| !owner_visible || is_window_above(target, owner))
                 .unwrap_or(HWND_TOPMOST);
             SetWindowPos(
                 cover.hwnd,
@@ -816,6 +924,9 @@ impl CoverWindow {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
             .ok()?;
+            if exclude_from_capture && !excluded_before_show {
+                let _ = SetWindowDisplayAffinity(cover.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
             cover.enforce_zorder();
             // 遮罩交给 DWM 后才允许 Explorer 显示，避免底部先显示一帧任务栏。
             let _ = DwmFlush();
@@ -823,10 +934,42 @@ impl CoverWindow {
         }
     }
 
+    /// 确认遮罩始终压在可见 `owner` 上方，再通知需要置顶的 Dock / 预览窗浮到遮罩前方。
+    fn ensure_above_owner(&self) {
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let st = &*self.state_ptr;
+                if crate::taskbar::is_visible(st.owner) && is_window_above(st.owner, self.hwnd) {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    raise_keep_above(self.hwnd, &st.keep_above, st.main_hwnd, st.bounds);
+                }
+            }
+        }
+    }
+
     fn enforce_zorder(&self) {
         unsafe {
             if !self.state_ptr.is_null() {
                 let st = &*self.state_ptr;
+                if crate::taskbar::is_visible(st.owner) && is_window_above(st.owner, self.hwnd) {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
                 raise_keep_above(self.hwnd, &st.keep_above, st.main_hwnd, st.bounds);
             }
         }
@@ -926,29 +1069,141 @@ pub(super) fn taskbar_cover(
     let mut bounds = RECT::default();
     unsafe { GetWindowRect(tray, &mut bounds).ok()? };
     let screen = monitor_of_window(tray)?.rect;
-    DesktopCover::new(tray, revealed_bounds(bounds, screen), pass_through, ctx, cancel)
+    DesktopCover::new(tray, revealed_bounds(bounds, screen), pass_through, false, ctx, cancel)
 }
 
-/// Explorer 展开溢出面板时可能扩大网格尺寸并重新对齐托盘箭头，预留充裕保护边距防止侧边泄露。
+/// 校验矩形是否已达有效最小尺寸且与所属屏幕存在交集。
+fn valid_overflow_rect(rect: RECT, screen: RECT, dpi: u32) -> bool {
+    let min_dim = dp(48, dpi);
+    rect.right - rect.left >= min_dim
+        && rect.bottom - rect.top >= min_dim
+        && rects_intersect(rect, screen)
+}
+
+/// 计算两个屏幕矩形的最小外接联合矩形。
+fn rect_union(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// 构造溢出面板处于空壳/离屏状态时，基于任务栏位置推导出的通知区兜底遮罩矩形。
+fn fallback_overflow_anchor(tray_rect: RECT, screen: RECT, dpi: u32) -> RECT {
+    let width = dp(420, dpi).min((screen.right - screen.left).max(1));
+    let height = dp(360, dpi).min((screen.bottom - screen.top).max(1));
+    let has_tray = tray_rect.right > tray_rect.left && tray_rect.bottom > tray_rect.top;
+    if has_tray {
+        let tray_w = tray_rect.right - tray_rect.left;
+        let tray_h = tray_rect.bottom - tray_rect.top;
+        if tray_w < tray_h {
+            // 竖直停靠任务栏：按左右侧贴边并靠向底部通知区
+            let left = if tray_rect.left - screen.left <= screen.right - tray_rect.right {
+                tray_rect.right.clamp(screen.left, (screen.right - width).max(screen.left))
+            } else {
+                (tray_rect.left - width).clamp(screen.left, (screen.right - width).max(screen.left))
+            };
+            let bottom = screen.bottom;
+            return RECT {
+                left,
+                top: (bottom - height).max(screen.top),
+                right: left + width,
+                bottom,
+            };
+        }
+        // 顶部或底部水平任务栏：靠向右下/右上通知角
+        let top_docked = tray_rect.top - screen.top < screen.bottom - tray_rect.bottom;
+        let top = if top_docked {
+            tray_rect.bottom.clamp(screen.top, (screen.bottom - height).max(screen.top))
+        } else {
+            (tray_rect.top - height).clamp(screen.top, (screen.bottom - height).max(screen.top))
+        };
+        return RECT {
+            left: (screen.right - width).max(screen.left),
+            top,
+            right: screen.right,
+            bottom: top + height,
+        };
+    }
+    RECT {
+        left: (screen.right - width).max(screen.left),
+        top: (screen.bottom - height).max(screen.top),
+        right: screen.right,
+        bottom: screen.bottom,
+    }
+}
+
+/// 综合原生溢出窗口矩形、上次已知展开矩形和任务栏位置计算完整保护遮罩矩形（纯几何函数）。
+/// 若基准区域尚未触及屏幕底边 4dp 触发条，底边自动止步于触发条上方，避免压碰全宽 Trigger 导致遮罩 Z 序让位。
+fn compute_overflow_cover_bounds(
+    window_rect: RECT,
+    cached_rect: Option<RECT>,
+    tray_rect: RECT,
+    screen: RECT,
+    dpi: u32,
+) -> RECT {
+    let valid_window = valid_overflow_rect(window_rect, screen, dpi)
+        .then(|| revealed_bounds(window_rect, screen));
+    let valid_cached = cached_rect
+        .filter(|&r| valid_overflow_rect(r, screen, dpi))
+        .map(|r| revealed_bounds(r, screen));
+    let base = match (valid_window, valid_cached) {
+        (Some(win), Some(cached)) => rect_union(win, cached),
+        (Some(win), None) => win,
+        (None, Some(cached)) => cached,
+        (None, None) => fallback_overflow_anchor(tray_rect, screen, dpi),
+    };
+    let trigger_guard = dp(4, dpi);
+    let preserve_trigger = base.bottom <= screen.bottom - trigger_guard;
+    let margin_x = dp(72, dpi);
+    let margin_top = dp(96, dpi);
+    let margin_bottom = dp(24, dpi);
+    let max_bottom = if preserve_trigger {
+        screen.bottom - trigger_guard
+    } else {
+        screen.bottom
+    };
+    RECT {
+        left: (base.left - margin_x).max(screen.left),
+        right: (base.right + margin_x).min(screen.right),
+        top: (base.top - margin_top).max(screen.top),
+        bottom: (base.bottom + margin_bottom).min(max_bottom).max(base.bottom.min(max_bottom)),
+    }
+}
+
+/// 校验内层目标矩形在向外扩展 `pad` 后是否完全被遮罩矩形覆盖，防止阴影外扩或网格变大导致泄露。
+pub(super) fn rect_covered_by(inner: RECT, cover: RECT, pad: i32) -> bool {
+    inner.right > inner.left
+        && inner.bottom > inner.top
+        && cover.right > cover.left
+        && cover.bottom > cover.top
+        && inner.left - pad >= cover.left
+        && inner.top - pad >= cover.top
+        && inner.right + pad <= cover.right
+        && inner.bottom + pad <= cover.bottom
+}
+
+/// Explorer 展开溢出面板时可能扩大网格尺寸并重新对齐托盘箭头，结合历史展开矩形预留保护边距并避让底边触发条。
 pub(super) fn overflow_cover(
     window: HWND,
+    tray: HWND,
+    cached_rect: Option<RECT>,
     pass_through: bool,
     ctx: CoverContext,
     cancel: Option<Arc<CancelSignal>>,
-) -> Option<DesktopCover> {
-    let mut bounds = RECT::default();
-    unsafe { GetWindowRect(window, &mut bounds).ok()? };
-    let screen = monitor_of_window(window)?.rect;
-    let mut bounds = revealed_bounds(bounds, screen);
-    let dpi = crate::win32::window_dpi(window);
-    let margin_x = crate::win32::dp(72, dpi);
-    let margin_top = crate::win32::dp(96, dpi);
-    let margin_bottom = crate::win32::dp(48, dpi);
-    bounds.left = (bounds.left - margin_x).max(screen.left);
-    bounds.right = (bounds.right + margin_x).min(screen.right);
-    bounds.top = (bounds.top - margin_top).max(screen.top);
-    bounds.bottom = (bounds.bottom + margin_bottom).min(screen.bottom);
-    DesktopCover::new(window, bounds, pass_through, ctx, cancel)
+) -> Option<(DesktopCover, RECT)> {
+    let mut window_rect = RECT::default();
+    let _ = unsafe { GetWindowRect(window, &mut window_rect) };
+    let mut tray_rect = RECT::default();
+    let _ = unsafe { GetWindowRect(tray, &mut tray_rect) };
+    let monitor = monitor_of_window(tray).or_else(|| monitor_of_window(window))?;
+    let screen = monitor.rect;
+    let dpi = monitor.dpi;
+    let bounds = compute_overflow_cover_bounds(window_rect, cached_rect, tray_rect, screen, dpi);
+    let cover = DesktopCover::new(window, bounds, pass_through, true, ctx, cancel)?;
+    Some((cover, bounds))
 }
 
 fn revealed_bounds(bounds: RECT, screen: RECT) -> RECT {
@@ -2212,6 +2467,7 @@ mod tests {
                     },
                     dib.mem_dc.unwrap(),
                     false,
+                    false,
                     CoverContext {
                         main_hwnd: 0,
                         keep_above: vec![dock.0 as isize],
@@ -2282,6 +2538,7 @@ mod tests {
                     bottom: 40,
                 },
                 dib.mem_dc.unwrap(),
+                false,
                 false,
                 CoverContext::default(),
                 Some(cancel.clone()),
@@ -2380,5 +2637,42 @@ mod tests {
             let _ = DestroyWindow(dock_far);
             let _ = DestroyWindow(dock_near);
         }
+    }
+
+    #[test]
+    fn overflow_cover_bounds_handles_empty_union_and_trigger_guard() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let tray = RECT { left: 0, top: 1032, right: 1920, bottom: 1080 };
+
+        // 1. 正常悬空窗口扩展边距；若底边扩展后会碰到底边 4dp 触发条，则自动止步于触发条上方
+        let win = RECT { left: 1640, top: 820, right: 1840, bottom: 1020 };
+        let bounds = compute_overflow_cover_bounds(win, None, tray, screen, 96);
+        assert!(rect_covered_by(win, bounds, 0));
+        assert_eq!(bounds.left, 1640 - 72);
+        assert_eq!(bounds.top, 820 - 96);
+        assert_eq!(bounds.bottom, 1020 + 24);
+
+        let near_bottom = RECT { left: 1640, top: 820, right: 1840, bottom: 1070 };
+        let guarded = compute_overflow_cover_bounds(near_bottom, None, tray, screen, 96);
+        assert!(rect_covered_by(near_bottom, guarded, 0));
+        assert_eq!(guarded.bottom, 1080 - 4);
+
+        // 2. 空矩形（XAML 隐藏未初始化态）自动使用历史有效矩形兜底
+        let empty = RECT::default();
+        let cached = RECT { left: 1580, top: 800, right: 1840, bottom: 1016 };
+        let from_cached = compute_overflow_cover_bounds(empty, Some(cached), tray, screen, 96);
+        assert!(rect_covered_by(cached, from_cached, 0));
+
+        // 3. 历史矩形与当前窗口共存时取外接并集，防止面板扩大或居中对齐导致外泄
+        let expanded = RECT { left: 1500, top: 760, right: 1860, bottom: 1016 };
+        let unioned = compute_overflow_cover_bounds(win, Some(expanded), tray, screen, 96);
+        assert!(rect_covered_by(win, unioned, 0));
+        assert!(rect_covered_by(expanded, unioned, 0));
+
+        // 4. 二者皆为空时回退至通知区锚定区域，绝不返回空矩形
+        let fallback = compute_overflow_cover_bounds(empty, None, tray, screen, 96);
+        assert!(fallback.right > fallback.left && fallback.bottom > fallback.top);
+        assert_eq!(fallback.right, 1920);
+        assert!(fallback.bottom <= 1080 - 4);
     }
 }
