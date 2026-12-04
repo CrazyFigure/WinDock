@@ -367,6 +367,7 @@ pub struct TrayRefreshRequest {
     pub cancel: Arc<CancelSignal>,
     pub overflow: bool,
     pub sample_flash: bool,
+    pub urgent: bool,
     pub pinned: HashSet<String>,
     pub watch_overflow: bool,
     pub cover: CoverContext,
@@ -443,12 +444,19 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
     }
     let target = target.0 as isize;
     let spawn = thread::Builder::new().name("tray-uia".into()).spawn(move || {
-        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, sample_flash, pinned, watch_overflow, cover: cover_ctx } = request;
+        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, sample_flash, urgent, pinned, watch_overflow, cover: cover_ctx } = request;
         let stop = || cancel.is_canceled();
         let generation = bump_generation();
         let snapshot = with_uia(|uia| {
             let Some(tray) = primary_taskbar() else { return TraySnapshot::default() };
-            let registered = read_registrations(tray, &cache, generation, stop);
+            let tray_pid = crate::taskbar::window_pid(tray);
+            // 常规周期轮询复用 4 秒内的新鲜注册快照，避免每轮重复遍历全桌面进程与 WIC 解码
+            let registered = if !read_overflow {
+                cache.fresh_registrations(tray_pid)
+            } else {
+                None
+            }
+            .or_else(|| read_registrations(tray, &cache, generation, stop));
             if stop() {
                 return TraySnapshot { canceled: true, ..Default::default() };
             }
@@ -468,23 +476,39 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             } else {
                 None
             };
-            let (mut main, mut overflow) = scan_buttons(uia, tray);
-            if stop() {
-                return TraySnapshot { canceled: true, ..Default::default() };
-            }
-            if main.as_ref().is_none_or(Vec::is_empty) {
+            let (mut main, mut overflow) = if !surface_on_screen(tray) {
                 if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
                     if cover.wake_without_focus() {
-                        (main, overflow) = wait_for_buttons(
+                        wait_for_buttons(
                             uia,
                             tray,
                             Duration::from_millis(1000),
                             Some(&cancel),
                             |main, _| stop() || main.is_some_and(|buttons| !buttons.is_empty()),
-                        );
+                        )
+                    } else {
+                        scan_buttons(uia, tray)
+                    }
+                } else {
+                    scan_buttons(uia, tray)
+                }
+            } else {
+                let (mut main, mut overflow) = scan_buttons(uia, tray);
+                if !stop() && main.as_ref().is_none_or(Vec::is_empty) {
+                    if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
+                        if cover.wake_without_focus() {
+                            (main, overflow) = wait_for_buttons(
+                                uia,
+                                tray,
+                                Duration::from_millis(1000),
+                                Some(&cancel),
+                                |main, _| stop() || main.is_some_and(|buttons| !buttons.is_empty()),
+                            );
+                        }
                     }
                 }
-            }
+                (main, overflow)
+            };
             if stop() {
                 return TraySnapshot { canceled: true, ..Default::default() };
             }
@@ -516,7 +540,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             let mut hidden = None;
             if (read_overflow || watch_overflow) && overflow.as_ref().is_none_or(Vec::is_empty) && !stop() {
                 if let Some((popup, buttons, overflow_captured, live_changed)) = read_hidden_overflow(
-                    uia, tray, registered.as_deref(), &cache, generation, cover_ctx, &cancel, read_overflow,
+                    uia, tray, registered.as_deref(), &cache, generation, cover_ctx, &cancel, read_overflow, urgent,
                 )
                 {
                     snapshot.overflow_captured |= overflow_captured;
@@ -844,8 +868,8 @@ fn read_registrations(tray: HWND, cache: &TrayIconCache, generation: u64, cancel
     }
     let registered: Arc<[Registration]> = registered.into();
     let mut latest = cache.registrations.lock().unwrap_or_else(|error| error.into_inner());
-    if latest.as_ref().is_none_or(|(_, current, _)| *current <= generation) {
-        *latest = Some((crate::taskbar::window_pid(tray), generation, registered.clone()));
+    if latest.as_ref().is_none_or(|(_, current, _, _)| *current <= generation) {
+        *latest = Some((crate::taskbar::window_pid(tray), generation, Instant::now(), registered.clone()));
     }
     Some(registered)
 }
@@ -883,6 +907,7 @@ fn read_hidden_overflow(
     cover_ctx: CoverContext,
     cancel: &Arc<CancelSignal>,
     explicit: bool,
+    urgent: bool,
 ) -> Option<(HiddenOverflow, Vec<NativeButton>, bool, bool)> {
     let expected = registered.map_or(1, |entries| entries.iter().filter(|entry| entry.overflow).count().max(1));
     let open = |activate| {
@@ -894,7 +919,7 @@ fn read_hidden_overflow(
         // Explorer 一显示面板就把焦点交回应用，后续枚举和抓图可以在后台完成。
         popup.restore_foreground();
         let buttons = wait_for_buttons(
-            uia, tray, Duration::from_millis(if activate { 500 } else { 220 }), Some(cancel),
+            uia, tray, Duration::from_millis(if activate { 500 } else { 100 }), Some(cancel),
             |_, overflow| cancel.is_canceled() || overflow.is_some_and(|buttons| buttons.len() >= expected),
         ).1?;
         if cancel.is_canceled() || buttons.is_empty() {
@@ -911,13 +936,15 @@ fn read_hidden_overflow(
         }
         Some((popup, buttons))
     };
-    // 已初始化的面板延续前台焦点。Explorer 释放面板后，只在低频补抓时重新初始化，被取消时不记入冷却。
+    // 已初始化的面板无焦点直接复用；被 Explorer 释放后在短空闲与 2 秒冷却后快速恢复，urgent 唤醒可跳过冷却。
     let (popup, mut buttons) = open(false).or_else(|| {
-        if cancel.is_canceled() || (!explicit && (!tray_popup::input_idle_for(900) || !cache.can_initialize_overflow())) {
+        let idle_ms = if urgent { 250 } else { 450 };
+        let allow_init = explicit || (tray_popup::input_idle_for(idle_ms) && (urgent || cache.can_initialize_overflow()));
+        if cancel.is_canceled() || !allow_init {
             return None;
         }
         let opened = open(true).or_else(|| (!cancel.is_canceled()).then(|| open(true)).flatten());
-        if !cancel.is_canceled() {
+        if !explicit && !cancel.is_canceled() && opened.is_some() {
             cache.mark_overflow_initialized();
         }
         opened
@@ -1676,8 +1703,19 @@ impl FlashDisplay {
         };
         let (normal, alert) = if latest_is_normal { (latest, alternate) } else { (alternate, latest) };
         if self.epoch.is_none() {
-            self.epoch = Some(latest.since);
-            self.showing_alert = true;
+            if normal.blank && !alert.blank {
+                // “图标 ↔ 空白”闪烁进入前顶栏一直显示实心图标，首帧立即切到空白相位，0ms 给出视觉反馈
+                if let Some(shifted) = latest.since.checked_sub(Duration::from_millis(u64::from(FLASH_PHASE_MS))) {
+                    self.epoch = Some(shifted);
+                    self.showing_alert = false;
+                } else {
+                    self.epoch = Some(latest.since);
+                    self.showing_alert = true;
+                }
+            } else {
+                self.epoch = Some(latest.since);
+                self.showing_alert = true;
+            }
         }
         let animation = FlashAnimation {
             normal: normal.clone(),
@@ -1810,6 +1848,25 @@ impl FlashSample {
             && self.latest.as_ref().is_some_and(|frame| !frame.blank)
     }
 
+    /// 针对“图标 ↔ 空白”型闪烁提供两段快路径：采到一次清晰反差即可立即起闪，无需苦等第 3 段。
+    fn fast_blank_pattern(&self, has_known_icon: bool) -> Option<FlashPattern> {
+        let (Some(prev), Some(latest)) = (self.previous.as_ref(), self.latest.as_ref()) else {
+            return None;
+        };
+        if prev.blank == latest.blank {
+            return None;
+        }
+        if latest.blank || has_known_icon {
+            Some(FlashPattern {
+                latest: latest.clone(),
+                alternate: prev.clone(),
+                interval: latest.since.duration_since(prev.since),
+            })
+        } else {
+            None
+        }
+    }
+
     /// 当前画面持续超过预期切换时刻时，说明本轮看到的动画已停下。
     #[cfg(test)]
     fn confirmed(&self, now: Instant) -> Option<&FlashPattern> {
@@ -1832,7 +1889,15 @@ fn sample_flashing(
 ) {
     let mut samples: Vec<_> = buttons.iter().chain(overflow.into_iter().flat_map(|(_, buttons)| buttons))
         .filter(|button| pinned.contains(&button.item.key))
-        .map(|button| (button, cache.is_flashing(&button.item.key), FlashSample::default())).collect();
+        .map(|button| {
+            (
+                button,
+                cache.is_flashing(&button.item.key),
+                cache.get(&button.item.key).is_some(),
+                FlashSample::default(),
+            )
+        })
+        .collect();
     if samples.is_empty() {
         return;
     }
@@ -1848,7 +1913,7 @@ fn sample_flashing(
         let mut printed = None;
         let mut panel_frame = None;
         let mut changed = false;
-        for (button, was_flashing, sample) in &mut samples {
+        for (button, was_flashing, has_known_icon, sample) in &mut samples {
             let raw = if button.item.overflow {
                 overflow.and_then(|(window, _)| {
                     let (bounds, dib) = panel_frame.get_or_insert_with(|| {
@@ -1905,6 +1970,24 @@ fn sample_flashing(
                     }
                 }
                 false
+            } else if !*was_flashing && !sample.renewed {
+                if let Some(pattern) = sample.fast_blank_pattern(*has_known_icon) {
+                    changed |= cache.update_flash_pattern(&button.item.key, &pattern);
+                    let live_px = if !pattern.latest.blank {
+                        Some(pattern.latest.pixels.clone())
+                    } else if !pattern.alternate.blank {
+                        Some(pattern.alternate.pixels.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(px) = live_px {
+                        changed |= cache.insert_live_if_changed(&button.item.key, px, generation);
+                    }
+                    sample.renewed = true;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1918,7 +2001,7 @@ fn sample_flashing(
         }
         let now = Instant::now();
         // 静止图标在 750ms 后尽早结束；活跃闪烁图标确认续命或连续静止达标后再结束，避免半周期前段误杀。
-        if samples.iter().all(|(_, was_flashing, sample)| {
+        if samples.iter().all(|(_, was_flashing, _, sample)| {
             if *was_flashing {
                 sample.renewed || sample.should_stop_flashing(now)
             } else {
@@ -1933,7 +2016,7 @@ fn sample_flashing(
     }
     let now = Instant::now();
     let mut changed = false;
-    for (button, was_flashing, mut sample) in samples {
+    for (button, was_flashing, _, mut sample) in samples {
         if sample.renewed || sample.ever_changed {
             // 已确认续命或本轮观测到画面变化时保留闪烁动画，等待下一轮复查。
             if !cache.is_live(&button.item.key) {
@@ -2137,7 +2220,7 @@ fn invoke(
     let pid = crate::taskbar::window_pid(tray);
     let registered = registered.or_else(|| {
         let cached = cache.registrations.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
-            .filter(|(owner, _, _)| *owner == pid).map(|(_, _, entries)| entries.clone());
+            .filter(|(owner, _, _, _)| *owner == pid).map(|(_, _, _, entries)| entries.clone());
         cached.filter(|entries| item.registration.is_some_and(|id| {
             entries.iter().find(|entry| entry.id == id).is_some_and(|entry| {
                 entry.current_placement().is_some_and(|(rect, overflow)| {
@@ -2378,12 +2461,17 @@ enum IconSource {
     Live,
 }
 
+/// 注册缓存有效期：常规非溢出轮询复用该缓存，避免每次都枚举全部进程与解码注册表图标。
+const REGISTRATION_CACHE_TTL: Duration = Duration::from_secs(4);
+/// 溢出面板被 Explorer 释放后的后台重建冷却（缩短至 2 秒以消除 8 秒失明盲区）。
+const OVERFLOW_INIT_COOLDOWN: Duration = Duration::from_secs(2);
+
 /// 图标像素缓存（托盘镜像与窗口实时图标，预算 2 MB）。
 pub struct TrayIconCache {
     inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
     bytes: std::sync::atomic::AtomicUsize,
     mouse_menus: Mutex<HashSet<String>>,
-    registrations: Mutex<Option<(u32, u64, Arc<[Registration]>)>>,
+    registrations: Mutex<Option<(u32, u64, Instant, Arc<[Registration]>)>>,
     /// 同路径同 UID 的图标各自保留对应的回调窗口，完整扫描成功后才更新。
     legacy_owners: Mutex<HashMap<u64, (isize, u32)>>,
     flashes: Mutex<FlashDisplay>,
@@ -2419,10 +2507,28 @@ impl Default for TrayIconCache {
 }
 
 impl TrayIconCache {
+    /// 获取 TTL 内仍然新鲜的注册表扫描结果，减少常规轮询的前置耗时。
+    fn fresh_registrations(&self, tray_pid: u32) -> Option<Arc<[Registration]>> {
+        self.fresh_registrations_at(tray_pid, Instant::now())
+    }
+
+    fn fresh_registrations_at(&self, tray_pid: u32, now: Instant) -> Option<Arc<[Registration]>> {
+        let guard = self.registrations.lock().unwrap_or_else(|error| error.into_inner());
+        guard.as_ref().and_then(|(owner, _, saved_at, entries)| {
+            (*owner == tray_pid && now.saturating_duration_since(*saved_at) < REGISTRATION_CACHE_TTL)
+                .then(|| entries.clone())
+        })
+    }
+
+    /// 运行应用列表变动或 Explorer 重建时主动使注册缓存失效，确保新托盘图标立即可见。
+    pub fn invalidate_registrations(&self) {
+        *self.registrations.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
     /// 判断溢出面板是否已过冷却期，允许后台按需初始化（不提前写入冷却时间）。
     pub(crate) fn can_initialize_overflow(&self) -> bool {
         let last = self.last_overflow_initialization.lock().unwrap_or_else(|error| error.into_inner());
-        last.is_none_or(|time| time.elapsed() >= Duration::from_secs(8))
+        last.is_none_or(|time| time.elapsed() >= OVERFLOW_INIT_COOLDOWN)
     }
 
     /// 记录一次未被取消的溢出面板初始化尝试，限制后续后台借用焦点的频率。
@@ -3526,5 +3632,56 @@ mod tests {
         assert!(cache.is_flashing(key));
         cache.sync_active_ids(&HashSet::new());
         assert!(!cache.is_flashing(key));
+    }
+
+    #[test]
+    fn fast_blank_pattern_triggers_immediately_and_starts_on_blank_phase() {
+        let start = Instant::now();
+        let icon_a = solid_icon_32([30, 175, 65, 255]);
+        let blank = solid_icon_32([0, 0, 0, 0]);
+
+        // 1. 已知图标从 实心 -> 空白，仅需 2 段即可触发 fast_blank_pattern，无需等第 3 段
+        let mut s1 = FlashSample::default();
+        assert!(s1.observe(icon_a.clone(), false, start).is_none());
+        assert!(s1.fast_blank_pattern(true).is_none());
+        assert!(s1.observe(blank.clone(), true, start + Duration::from_millis(125)).is_none());
+        let p1 = s1.fast_blank_pattern(true).expect("图标转空白应立刻触发快路径");
+        assert!(p1.latest.blank);
+        assert!(!p1.alternate.blank);
+
+        // 2. 空白 -> 实心：未知图标（冷启动）不误触发，已知图标立刻触发
+        let mut s2 = FlashSample::default();
+        assert!(s2.observe(blank.clone(), true, start).is_none());
+        assert!(s2.observe(icon_a.clone(), false, start + Duration::from_millis(125)).is_none());
+        assert!(s2.fast_blank_pattern(false).is_none());
+        let p2 = s2.fast_blank_pattern(true).expect("已知图标从空白恢复应立刻触发快路径");
+        assert!(!p2.latest.blank);
+        assert!(p2.alternate.blank);
+
+        // 3. FlashDisplay 新建空白型闪烁时首帧即进入空白相位（0ms 视觉反馈），500ms 后翻到亮图标
+        let cache = TrayIconCache::default();
+        let key = "tray:77";
+        cache.insert_live_if_changed(key, icon_a.clone(), 1);
+        let t0 = start + Duration::from_millis(125);
+        assert!(cache.update_flash_pattern(key, &p1));
+        assert!(cache.displayed_icon(key).unwrap().px == blank.px);
+        assert_eq!(cache.flashes.lock().unwrap().advance(t0), (Some(500), false));
+        assert_eq!(cache.flashes.lock().unwrap().advance(t0 + Duration::from_millis(500)), (Some(500), true));
+        assert!(cache.displayed_icon(key).unwrap().px == icon_a.px);
+    }
+
+    #[test]
+    fn registration_cache_reuses_fresh_entries_and_invalidates_on_demand() {
+        let cache = TrayIconCache::default();
+        let now = Instant::now();
+        let entries: Arc<[Registration]> = Vec::new().into();
+        *cache.registrations.lock().unwrap() = Some((42, 1, now, entries));
+
+        assert!(cache.fresh_registrations_at(42, now + Duration::from_secs(2)).is_some());
+        assert!(cache.fresh_registrations_at(99, now + Duration::from_secs(2)).is_none());
+        assert!(cache.fresh_registrations_at(42, now + REGISTRATION_CACHE_TTL).is_none());
+
+        cache.invalidate_registrations();
+        assert!(cache.fresh_registrations_at(42, now).is_none());
     }
 }

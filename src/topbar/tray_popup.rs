@@ -17,12 +17,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::taskbar::{canonical_exe_lower, is_explorer_window, process_image, window_pid};
 use crate::ui::DibTarget;
-use crate::win32::{class_name, monitor_info, monitor_of_window};
+use crate::win32::{class_name, dp, monitor_at_cursor, monitor_info, monitor_of_window, primary_monitor};
 
 /// 托盘遮罩检测到 Z 序高于 Dock / 预览窗时通知主线程立即恢复顶层顺序。
 pub(crate) const WM_APP_TRAY_COVER_ZORDER: u32 = WM_APP + 59;
@@ -45,12 +48,55 @@ pub(crate) fn input_idle_for(milliseconds: u32) -> bool {
     last_input_tick().is_none_or(|tick| unsafe { GetTickCount() }.wrapping_sub(tick) >= milliseconds)
 }
 
+/// 后台采样中的输入状态守护：区分屏幕中上部的轻微鼠标手抖与真实操作。
+#[derive(Clone, Copy, Debug)]
+struct BackgroundInputGuard {
+    last_tick: u32,
+    origin_cursor: POINT,
+    last_cursor: POINT,
+    max_drift_px: i32,
+    bottom_zone_y: i32,
+}
+
+/// 评估后台采样期间新产生的输入事件是否应立即取消采样。
+/// 屏幕中上部 ≤ `max_drift_px` 的纯鼠标微抖允许继续，其余键盘/滚轮/点击/大幅移动/底部接近立刻取消。
+fn eval_background_input_change(
+    guard: &mut BackgroundInputGuard,
+    current_tick: u32,
+    current_cursor: POINT,
+    mouse_button_down: bool,
+) -> bool {
+    if current_tick == guard.last_tick {
+        return false;
+    }
+    if mouse_button_down || current_cursor == guard.last_cursor || current_cursor.y >= guard.bottom_zone_y {
+        return true;
+    }
+    if (current_cursor.x - guard.origin_cursor.x).abs() > guard.max_drift_px
+        || (current_cursor.y - guard.origin_cursor.y).abs() > guard.max_drift_px
+    {
+        return true;
+    }
+    guard.last_tick = current_tick;
+    guard.last_cursor = current_cursor;
+    false
+}
+
+fn any_mouse_button_down() -> bool {
+    unsafe {
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .iter()
+            .any(|&vk| GetAsyncKeyState(i32::from(vk.0)) < 0)
+    }
+}
+
 /// 可立即唤醒等待线程的轻量取消信号，确保 Dock 交互或鼠标移入底部时毫秒级中断后台托盘采样。
 pub(crate) struct CancelSignal {
     canceled: AtomicBool,
     lock: Mutex<bool>,
     cv: Condvar,
-    input_tick: Option<u32>,
+    has_input_guard: bool,
+    input_guard: Mutex<Option<BackgroundInputGuard>>,
     foreground: Option<isize>,
 }
 
@@ -60,14 +106,37 @@ impl CancelSignal {
             canceled: AtomicBool::new(false),
             lock: Mutex::new(false),
             cv: Condvar::new(),
-            input_tick: None,
+            has_input_guard: false,
+            input_guard: Mutex::new(None),
             foreground: None,
         }
     }
 
-    /// 采样中的新输入会使屏幕截图过时，不安装额外的全局键盘钩子。
+    /// 后台采样过滤轻微鼠标手抖；键盘、滚轮、按键点击、大幅移动及底部接近依然毫秒级取消。
     pub fn for_background_capture() -> Self {
-        Self { input_tick: last_input_tick(), foreground: external_foreground(unsafe { GetForegroundWindow() }), ..Self::new() }
+        let mut guard = None;
+        if let Some(last_tick) = last_input_tick() {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor).is_ok() } {
+                let (max_drift_px, bottom_zone_y) = monitor_at_cursor()
+                    .or_else(primary_monitor)
+                    .map(|m| (dp(24, m.dpi), m.rect.bottom - dp(140, m.dpi)))
+                    .unwrap_or((24, i32::MAX));
+                guard = Some(BackgroundInputGuard {
+                    last_tick,
+                    origin_cursor: cursor,
+                    last_cursor: cursor,
+                    max_drift_px,
+                    bottom_zone_y,
+                });
+            }
+        }
+        Self {
+            has_input_guard: guard.is_some(),
+            input_guard: Mutex::new(guard),
+            foreground: external_foreground(unsafe { GetForegroundWindow() }),
+            ..Self::new()
+        }
     }
 
     /// 主动或首屏补采只监听显式取消、鼠标移入遮罩区与外部切窗，避免正常移动鼠标轻抖即中断首次抓图。
@@ -87,13 +156,34 @@ impl CancelSignal {
     }
 
     pub fn is_canceled(&self) -> bool {
-        self.canceled.load(Ordering::Acquire)
-            || self.input_tick.is_some_and(|start| last_input_tick().is_some_and(|current| start != current))
-            || self.foreground.is_some_and(|start| {
-                // 在采样线程检测切窗，避免等待主线程重新枚举整个桌面。
-                let current = unsafe { GetForegroundWindow() };
-                current.0 as isize != start && external_foreground(current).is_some()
-            })
+        if self.canceled.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.has_input_guard {
+            if let Some(current_tick) = last_input_tick() {
+                let mut guard = self.input_guard.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(state) = guard.as_mut() {
+                    if current_tick != state.last_tick {
+                        let mut cursor = POINT::default();
+                        if unsafe { GetCursorPos(&mut cursor).is_err() }
+                            || eval_background_input_change(
+                                state,
+                                current_tick,
+                                cursor,
+                                any_mouse_button_down(),
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        self.foreground.is_some_and(|start| {
+            // 在采样线程检测切窗，避免等待主线程重新枚举整个桌面。
+            let current = unsafe { GetForegroundWindow() };
+            current.0 as isize != start && external_foreground(current).is_some()
+        })
     }
 
     /// 挂起至超时或收到取消信号，返回当前是否已被取消。
@@ -108,7 +198,7 @@ impl CancelSignal {
             if remaining.is_zero() {
                 return false;
             }
-            let interval = if self.input_tick.is_some() || self.foreground.is_some() {
+            let interval = if self.has_input_guard || self.foreground.is_some() {
                 remaining.min(Duration::from_millis(12))
             } else {
                 remaining
@@ -177,6 +267,7 @@ impl DesktopCover {
                     let mut msg = MSG::default();
                     let mut wake = None;
                     let mut wake_timer = 0;
+                    let mut wake_stage: u8 = 0;
                     let mut cancel_timer = cancel.as_ref().map_or(0, |_| SetTimer(None, 0, 15, None));
                     let mut wait_owner_hidden = None;
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -184,8 +275,9 @@ impl DesktopCover {
                             WM_WAKE_TRAY if wake.is_none() => {
                                 wake = AttentionWindow::new(bounds);
                                 if wake.is_some() {
-                                    // 等 Explorer 为临时窗口创建任务栏按钮，再请求一次提示。
-                                    wake_timer = SetTimer(None, 0, 260, None);
+                                    // 两阶段快速唤醒：90ms 首次尝试触发，260ms 兜底补发，缩短自动隐藏任务栏拉出等待
+                                    wake_stage = 1;
+                                    wake_timer = SetTimer(None, 0, 90, None);
                                 }
                             }
                             WM_SYNC_ZORDER => {
@@ -209,7 +301,12 @@ impl DesktopCover {
                                 if let Some(wake) = &wake {
                                     wake.flash(FLASHW_TRAY);
                                 }
-                                wake_timer = 0;
+                                if wake_stage == 1 {
+                                    wake_stage = 2;
+                                    wake_timer = SetTimer(None, 0, 170, None);
+                                } else {
+                                    wake_timer = 0;
+                                }
                             }
                             _ => {
                                 DispatchMessageW(&msg);
@@ -2194,5 +2291,34 @@ mod tests {
 
         assert!(handle.join().unwrap());
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn background_input_guard_ignores_small_upper_jitter_and_cancels_on_keys_clicks_or_bottom_zone() {
+        let mut guard = BackgroundInputGuard {
+            last_tick: 100,
+            origin_cursor: POINT { x: 500, y: 400 },
+            last_cursor: POINT { x: 500, y: 400 },
+            max_drift_px: 24,
+            bottom_zone_y: 940,
+        };
+
+        // 1. 屏幕中上部 ≤ 24px 轻微鼠标手抖不取消，并更新内部游标/时间戳
+        assert!(!eval_background_input_change(&mut guard, 100, POINT { x: 500, y: 400 }, false));
+        assert!(!eval_background_input_change(&mut guard, 105, POINT { x: 504, y: 403 }, false));
+        assert_eq!(guard.last_tick, 105);
+        assert_eq!(guard.last_cursor, POINT { x: 504, y: 403 });
+
+        // 2. 光标坐标不变但输入 tick 变化（键盘/滚轮操作）立即取消
+        assert!(eval_background_input_change(&mut guard, 110, POINT { x: 504, y: 403 }, false));
+
+        // 3. 任意鼠标按键按下立即取消
+        assert!(eval_background_input_change(&mut guard, 115, POINT { x: 506, y: 405 }, true));
+
+        // 4. 累计偏移超出 24px 立即取消
+        assert!(eval_background_input_change(&mut guard, 120, POINT { x: 525, y: 405 }, false));
+
+        // 5. 光标进入底部热区附近立即取消
+        assert!(eval_background_input_change(&mut guard, 125, POINT { x: 508, y: 940 }, false));
     }
 }

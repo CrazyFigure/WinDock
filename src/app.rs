@@ -72,12 +72,16 @@ const TIMER_SLOW: usize = 2;
 const TIMER_EDGE: usize = 3;
 const TIMER_TRAY_CONTEXT: usize = 4;
 const TIMER_TRAY_FLASH: usize = 6;
-/// 以采样结束为起点安排空闲复查，避免等待整秒慢定时器的下一拍。
-const TRAY_FLASH_IDLE_MS: u32 = 1000;
+/// 以采样结束为起点安排空闲复查，降低首次通知盲等。
+const TRAY_FLASH_IDLE_MS: u32 = 750;
 /// 等待滚动或键盘操作暂歇后再借用原生任务栏。
-const TRAY_CAPTURE_IDLE_MS: u32 = 350;
+const TRAY_CAPTURE_IDLE_MS: u32 = 220;
+/// 采样被取消后的快速退避重试间隔。
+const TRAY_CANCELED_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// 活跃闪烁期间适当放宽后台复查间隔，避免频繁重借任务栏与用户输入取消竞争。
 const TRAY_FLASH_RECHECK_DELAY: Duration = Duration::from_millis(1500);
+/// Windows Shell 窗口任务栏闪烁事件码（HSHELL_REDRAW | HSHELL_HIGHBIT）。
+const HSHELL_FLASH_CODE: usize = 0x8006;
 /// 固定溢出项首屏自动补采实时图的最大非取消尝试次数。
 const MAX_OVERFLOW_LIVE_ATTEMPTS: u8 = 3;
 /// 固定溢出项首屏补采重试防抖间隔（秒）。
@@ -138,6 +142,7 @@ const M_OPEN_LAST: usize = M_OPEN_BASE + 5;
 
 static APP_PTR: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static SHELL_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// with_app 重入深度：模态菜单/DestroyWindow 期间同步派发的嵌套消息直接忽略，避免 `&mut` 别名。
     static HANDLER_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -862,6 +867,14 @@ pub struct App {
     tray_details_pending: bool,
     /// 主动点开收纳浮层或悬停查看详情触发的溢出抓取可跳过耗时闪烁采样；首屏同步则保留。
     tray_details_skip_flash: bool,
+    /// 上一次后台采样是否被用户操作/切窗取消（用于缩短退避重抓时间）。
+    tray_last_canceled: bool,
+    /// 收到 HSHELL_FLASH 等紧急提醒事件后待执行的加速复查标记。
+    tray_urgent_pending: bool,
+    /// 是否已向系统注册 Shell Hook 窗口通知。
+    shell_hook_registered: bool,
+    /// 最近一次已知运行应用可执行文件列表（变更时主动刷新托盘注册缓存）。
+    known_running_exes: Vec<String>,
     /// 本会话内各固定溢出项已触发自动补采的非取消尝试次数，避免反复借用溢出面板。
     overflow_live_attempts: HashMap<String, u8>,
     /// 记录固定溢出项上一次是否有可见应用窗口，用于感知应用登录/切窗后重抓一次实时图标
@@ -907,6 +920,8 @@ pub fn run(open_settings: bool) -> i32 {
         let _ = RegisterClassExW(&wc);
         let msg_id = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED.store(msg_id, Ordering::SeqCst);
+        let shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
+        SHELL_HOOK_MSG.store(shell_msg, Ordering::SeqCst);
     }
     let mutex = match acquire_instance() {
         Ok(Instance::Primary(h)) => Some(h),
@@ -1014,6 +1029,10 @@ pub fn run(open_settings: bool) -> i32 {
         last_tray_details: None,
         tray_details_pending: false,
         tray_details_skip_flash: false,
+        tray_last_canceled: false,
+        tray_urgent_pending: false,
+        shell_hook_registered: false,
+        known_running_exes: Vec::new(),
         overflow_live_attempts: HashMap::new(),
         pinned_overflow_window_state: HashMap::new(),
         tray_work: None,
@@ -1083,6 +1102,7 @@ impl App {
         monitor::install(self.hwnd);
         taskbar::install_hook(self.hwnd);
         ime::install(self.hwnd);
+        self.shell_hook_registered = unsafe { RegisterShellHookWindow(self.hwnd).as_bool() };
         self.snap = monitor::snapshot();
         self.register_hotkeys();
         self.rebuild_bars();
@@ -1225,6 +1245,12 @@ impl App {
         self.tray.remove();
         // 撤销 AppBar → 恢复任务栏 → 清除恢复记录
         self.taskbar.restore_all();
+        if self.shell_hook_registered {
+            unsafe {
+                let _ = DeregisterShellHookWindow(self.hwnd);
+            }
+            self.shell_hook_registered = false;
+        }
         taskbar::uninstall_hook();
         ime::uninstall();
         monitor::uninstall();
@@ -2076,6 +2102,7 @@ impl App {
         }
         let peek = self.taskbar.begin_tray_peek();
         let reading_overflow = self.tray_details_pending;
+        let urgent = self.tray_urgent_pending;
         // 用户主动点开收纳格或悬停详情触发溢出抓取时跳过长时闪烁采样，首屏补采则同轮完成静态抓图与闪烁识别
         let sample_flash = !(reading_overflow && self.tray_details_skip_flash);
         let initial_live_sync = reading_overflow || self.has_uncaptured_pinned_live();
@@ -2102,12 +2129,15 @@ impl App {
             cancel: cancel.clone(),
             overflow: reading_overflow,
             sample_flash,
+            urgent,
             pinned,
             watch_overflow,
             cover,
         };
         if tray_mirror::spawn_refresh(self.hwnd, self.tray_icons.clone(), request) {
             self.last_tray_refresh = Some(Instant::now());
+            self.tray_urgent_pending = false;
+            self.tray_last_canceled = false;
             if reading_overflow {
                 self.tray_details_pending = false;
                 self.tray_details_skip_flash = false;
@@ -2127,6 +2157,7 @@ impl App {
         self.last_tray_refresh = Some(Instant::now());
         let canceled = snapshot.canceled;
         let overflow_captured = snapshot.overflow_captured;
+        self.tray_last_canceled = canceled;
         self.apply_tray_snapshot(snapshot);
         if reading_overflow && !pending_overflow_keys.is_empty() {
             let topbar_items = self.topbars.first().map(|bar| &bar.tray_items);
@@ -2147,7 +2178,7 @@ impl App {
         self.schedule_tray_flash();
         if let Some(click) = queued_click {
             self.invoke_tray(click);
-        } else if self.tray_details_pending {
+        } else if self.tray_details_pending || (self.tray_urgent_pending && !canceled) {
             self.refresh_tray();
         }
     }
@@ -2165,6 +2196,79 @@ impl App {
         }
     }
 
+    /// 结合紧急唤醒和上次被取消状态计算当前实际生效的刷新等待间隔。
+    fn effective_tray_refresh_interval(
+        &self,
+        active_flash: bool,
+        tracks_notifications: bool,
+        taskbar_open: bool,
+    ) -> Duration {
+        if self.tray_urgent_pending {
+            Duration::ZERO
+        } else if self.tray_last_canceled {
+            TRAY_CANCELED_RETRY_DELAY
+        } else {
+            Self::tray_refresh_interval(active_flash, tracks_notifications, taskbar_open)
+        }
+    }
+
+    /// 判断来自 Shell Hook 的目标进程是否匹配顶部栏中已固定且尚未进入闪烁的托盘图标。
+    fn matches_unflashed_pinned_item(
+        items: &[TrayItem],
+        pinned: &[String],
+        pid: u32,
+        exe_lower: &str,
+        is_flashing: impl Fn(&str) -> bool,
+    ) -> bool {
+        items.iter().any(|item| {
+            if !pinned.contains(&item.key) || item.uia_key.is_none() {
+                return false;
+            }
+            let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
+            if is_flashing(&item.key) || is_flashing(flash_key) {
+                return false;
+            }
+            item.owner_pid == Some(pid)
+                || item
+                    .app_exe
+                    .as_deref()
+                    .is_some_and(|p| !exe_lower.is_empty() && taskbar::canonical_exe_lower(p) == exe_lower)
+        })
+    }
+
+    /// 接收系统 Shell Hook 通知（如 HSHELL_FLASH 任务栏闪烁），第一时间触发加速采样。
+    fn on_shell_hook(&mut self, event: usize, lparam: isize) {
+        if event != HSHELL_FLASH_CODE
+            || lparam == 0
+            || self.snap.fullscreen
+            || !self.tracks_pinned_tray_notifications()
+        {
+            return;
+        }
+        let hwnd = HWND(lparam as *mut _);
+        let pid = taskbar::window_pid(hwnd);
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let exe_lower = taskbar::process_image(pid);
+        let matched = self.topbars.first().is_some_and(|bar| {
+            Self::matches_unflashed_pinned_item(&bar.tray_items, &bar.pinned, pid, &exe_lower, |k| {
+                self.tray_icons.is_flashing(k)
+            })
+        });
+        if !matched {
+            return;
+        }
+        self.tray_urgent_pending = true;
+        let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
+        let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
+        if self.tray_work.is_none() && !foreground_has_menu() && can_reveal {
+            self.refresh_tray();
+        } else {
+            self.schedule_tray_flash();
+        }
+    }
+
     /// 主托盘和溢出区的固定图标共用通知采样定时器。
     fn tracks_pinned_tray_notifications(&self) -> bool {
         self.topbar_visible && !self.snap.fullscreen && self.topbars.first().is_some_and(|bar| {
@@ -2177,7 +2281,12 @@ impl App {
     /// 按共用相位边界安排下一次重绘。采样周期结束后仍使用原来的时间起点。
     fn schedule_tray_flash(&self) -> bool {
         let (next, changed) = self.tray_icons.advance_flash_frames();
-        let delay = next.or_else(|| self.tracks_pinned_tray_notifications().then_some(TRAY_FLASH_IDLE_MS));
+        let idle_delay = if self.tray_urgent_pending || self.tray_last_canceled {
+            TRAY_CANCELED_RETRY_DELAY.as_millis() as u32
+        } else {
+            TRAY_FLASH_IDLE_MS
+        };
+        let delay = next.or_else(|| self.tracks_pinned_tray_notifications().then_some(idle_delay));
         unsafe {
             if let Some(delay) = delay {
                 let _ = SetTimer(self.hwnd, TIMER_TRAY_FLASH, delay, None);
@@ -2242,6 +2351,13 @@ impl App {
     /// 同步顶部栏与收纳浮层中的应用/托盘图标列表。
     pub fn sync_shelf_items(&mut self) {
         let apps = monitor::running_apps();
+        let mut current_exes: Vec<String> = apps.iter().map(|app| app.key.clone()).collect();
+        current_exes.sort_unstable();
+        current_exes.dedup();
+        if current_exes != self.known_running_exes {
+            self.known_running_exes = current_exes;
+            self.tray_icons.invalidate_registrations();
+        }
         let mut items = tray_mirror::build_shelf_items(&apps, &self.tray_raw_items);
         tray_mirror::restore_legacy_pin_slots(&mut items, &self.config.topbar.pinned_tray_keys, &apps);
         // 应用退到后台后会从可见窗口列表消失，按托盘注册记住上次可确认的窗口。
@@ -2999,7 +3115,7 @@ impl App {
             let tracks_visible_icons = popover_open || !self.config.topbar.pinned_tray_keys.is_empty();
             let samples_notifications = self.tracks_pinned_tray_notifications();
             let active_flash = self.tray_icons.has_active_flashes();
-            let interval = Self::tray_refresh_interval(active_flash, samples_notifications, taskbar_open);
+            let interval = self.effective_tray_refresh_interval(active_flash, samples_notifications, taskbar_open);
             let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
             let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
             let needs_initial_overflow = !taskbar_open && self.can_prepare_uncaptured_overflow();
@@ -3220,8 +3336,9 @@ impl App {
     fn on_taskbar_created(&mut self) {
         self.tray.add();
         self.taskbar.on_taskbar_created();
-        // Explorer 重建会注销旧托盘按钮，清空旧闪烁动画并等待新 Explorer 发布实际条目。
+        // Explorer 重建会注销旧托盘按钮，清空旧闪烁动画与注册缓存并等待新 Explorer 发布实际条目。
         self.tray_icons.clear_flashes();
+        self.tray_icons.invalidate_registrations();
         self.tray_raw_items.clear();
         self.sync_shelf_items();
         self.schedule_tray_flash();
@@ -3271,7 +3388,7 @@ impl App {
                 let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
                 let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
                 let needs_initial_overflow = !taskbar_open && self.can_prepare_uncaptured_overflow();
-                let interval = Self::tray_refresh_interval(active, tracking, taskbar_open);
+                let interval = self.effective_tray_refresh_interval(active, tracking, taskbar_open);
                 let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
                 let ready_regular = tracking
                     && due
@@ -5985,6 +6102,7 @@ impl App {
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let taskbar_created = TASKBAR_CREATED.load(Ordering::SeqCst);
+    let shell_hook = SHELL_HOOK_MSG.load(Ordering::SeqCst);
     match msg {
         WM_APP_IPC => {
             let mut result = LRESULT(0);
@@ -6072,6 +6190,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_DPICHANGED => app.display_dirty_at = Some(Instant::now()),
         _ if msg == taskbar_created && taskbar_created != 0 => app.on_taskbar_created(),
+        _ if msg == shell_hook && shell_hook != 0 => app.on_shell_hook(wparam.0, lparam.0),
         _ => {}
     });
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -6803,6 +6922,10 @@ mod tests {
             last_tray_details: None,
             tray_details_pending: false,
             tray_details_skip_flash: false,
+            tray_last_canceled: false,
+            tray_urgent_pending: false,
+            shell_hook_registered: false,
+            known_running_exes: Vec::new(),
             overflow_live_attempts: HashMap::new(),
             pinned_overflow_window_state: HashMap::new(),
             tray_work: None,
@@ -6927,5 +7050,61 @@ mod tests {
             App::tray_refresh_interval(false, false, false),
             Duration::from_secs(6)
         );
+    }
+
+    #[test]
+    fn shell_flash_matches_only_pinned_unflashed_tray_items() {
+        let exe = r"C:\Apps\Chat\Weixin.exe";
+        let pinned_item = TrayItem {
+            key: "tray:100".into(),
+            name: "微信".into(),
+            native_tip: Some("微信".into()),
+            uia_key: Some("tray:100".into()),
+            registration: Some(100),
+            legacy_slot: None,
+            legacy_keys: Vec::new(),
+            overflow: true,
+            app_exe: Some(exe.into()),
+            owner_pid: Some(1234),
+            app_hwnds: Vec::new(),
+        };
+        let unpinned_item = TrayItem {
+            key: "tray:200".into(),
+            uia_key: Some("tray:200".into()),
+            registration: Some(200),
+            app_exe: Some(r"C:\Apps\Other\Other.exe".into()),
+            owner_pid: Some(5678),
+            ..pinned_item.clone()
+        };
+        let items = [pinned_item, unpinned_item];
+        let pinned = vec!["tray:100".to_string()];
+
+        // 1. 匹配同进程或同路径的未闪烁固定项
+        assert!(App::matches_unflashed_pinned_item(&items, &pinned, 1234, "", |_| false));
+        assert!(App::matches_unflashed_pinned_item(
+            &items,
+            &pinned,
+            9999,
+            r"c:\apps\chat\weixin.exe",
+            |_| false
+        ));
+
+        // 2. 已在闪烁中的固定项不再触发紧急采样
+        assert!(!App::matches_unflashed_pinned_item(
+            &items,
+            &pinned,
+            1234,
+            r"c:\apps\chat\weixin.exe",
+            |k| k == "tray:100"
+        ));
+
+        // 3. 未固定的应用不触发
+        assert!(!App::matches_unflashed_pinned_item(
+            &items,
+            &pinned,
+            5678,
+            r"c:\apps\other\other.exe",
+            |_| false
+        ));
     }
 }
