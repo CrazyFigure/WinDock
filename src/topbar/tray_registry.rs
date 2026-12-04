@@ -374,10 +374,12 @@ fn decode_snapshot(factory: &IWICImagingFactory, data: &[u8]) -> Option<IconPixe
         pixels
             .chunks_exact(4)
             .any(|px| px[3] > 0)
-            .then(|| IconPixels {
-                w,
-                h,
-                px: Arc::new(pixels),
+            .then(|| {
+                crate::dock::icons::defringe_white_matte_edges(IconPixels {
+                    w,
+                    h,
+                    px: Arc::new(pixels),
+                })
             })
     }
 }

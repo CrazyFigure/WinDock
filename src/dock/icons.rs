@@ -779,7 +779,7 @@ pub fn hicon_to_pixels(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, si
                 p[2] = p[2].min(p[3]);
             }
         }
-        return Some(IconPixels { w: rw, h: rh, px: Arc::new(px) });
+        return Some(defringe_white_matte_edges(IconPixels { w: rw, h: rh, px: Arc::new(px) }));
     }
     let premul = to_premul_f32(&raw);
     let mut out = vec![0u8; (target * target * 4) as usize];
@@ -798,7 +798,7 @@ pub fn hicon_to_pixels(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, si
             out[oi + 3] = ai;
         }
     }
-    Some(IconPixels { w: target, h: target, px: Arc::new(out) })
+    Some(defringe_white_matte_edges(IconPixels { w: target, h: target, px: Arc::new(out) }))
 }
 
 /// 截取屏幕矩形为预乘 BGRA 像素（用于托盘图标镜像）。
@@ -1061,20 +1061,10 @@ fn clear_monochrome_enclosed_holes(
     }
 }
 
-/// 阶段 C：基于前景/背景状态图执行颜色线反混合抗锯齿并生成预乘 BGRA 像素。
-fn compose_keyed_icon(
-    px: &[u8],
-    wu: usize,
-    hu: usize,
-    kb: u8,
-    kg: u8,
-    kr: u8,
-    outer_tol: u16,
-    edge_tol: u16,
-    state: &[u8],
-) -> Vec<u8> {
+/// 按 8-邻域距离背景像素的层数对像素分级：0=背景，1=紧邻背景第1圈，2=第2圈，3=深层内部前景。
+fn compute_foreground_rings(is_bg: &[bool], wu: usize, hu: usize) -> Vec<u8> {
     let total = wu * hu;
-    let has_bg_neighbor = |idx: usize| -> bool {
+    let has_match_neighbor = |idx: usize, predicate: &dyn Fn(usize) -> bool| -> bool {
         let cx = idx % wu;
         let cy = idx / wu;
         for dy in -1i32..=1 {
@@ -1090,7 +1080,7 @@ fn compose_keyed_icon(
                 if nx < 0 || nx >= wu as i32 {
                     continue;
                 }
-                if state[ny as usize * wu + nx as usize] == 1 {
+                if predicate(ny as usize * wu + nx as usize) {
                     return true;
                 }
             }
@@ -1098,10 +1088,78 @@ fn compose_keyed_icon(
         false
     };
 
-    // 预标记每个前景像素是否为不接触任何背景像素的“纯内部前景”，供边界颜色线优先参考
-    let pure_inner: Vec<bool> = (0..total)
-        .map(|i| state[i] == 0 && !has_bg_neighbor(i))
-        .collect();
+    let mut ring = vec![0u8; total];
+    for i in 0..total {
+        if !is_bg[i] {
+            ring[i] = if has_match_neighbor(i, &|ni| is_bg[ni]) { 1 } else { 3 };
+        }
+    }
+    for i in 0..total {
+        if ring[i] == 3 && has_match_neighbor(i, &|ni| ring[ni] == 1) {
+            ring[i] = 2;
+        }
+    }
+    ring
+}
+
+/// 在指定邻域半径内寻找满足层级要求且距背景参考色最远的前景像素。
+fn find_keyed_ref_color(
+    px: &[u8],
+    wu: usize,
+    hu: usize,
+    idx: usize,
+    radius: i32,
+    kb: u8,
+    kg: u8,
+    kr: u8,
+    ring: &[u8],
+    min_ring: u8,
+) -> Option<[f32; 3]> {
+    let cx = idx % wu;
+    let cy = idx / wu;
+    let mut best: Option<(u16, [f32; 3])> = None;
+    for dy in -radius..=radius {
+        let ny = cy as i32 + dy;
+        if ny < 0 || ny >= hu as i32 {
+            continue;
+        }
+        for dx in -radius..=radius {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = cx as i32 + dx;
+            if nx < 0 || nx >= wu as i32 {
+                continue;
+            }
+            let ni = ny as usize * wu + nx as usize;
+            if ring[ni] < min_ring {
+                continue;
+            }
+            let dist = bg_manhattan_dist(px, ni, kb, kg, kr);
+            if best.is_none_or(|(bd, _)| dist > bd) {
+                let no = ni * 4;
+                best = Some((dist, [px[no] as f32, px[no + 1] as f32, px[no + 2] as f32]));
+            }
+        }
+    }
+    best.map(|(_, col)| col)
+}
+
+/// 阶段 C：基于前景/背景状态图执行两层外轮廓颜色线反混合抗锯齿并生成预乘 BGRA 像素。
+fn compose_keyed_icon(
+    px: &[u8],
+    wu: usize,
+    hu: usize,
+    kb: u8,
+    kg: u8,
+    kr: u8,
+    outer_tol: u16,
+    edge_tol: u16,
+    state: &[u8],
+) -> Vec<u8> {
+    let total = wu * hu;
+    let is_bg: Vec<bool> = (0..total).map(|i| state[i] == 1).collect();
+    let ring = compute_foreground_rings(&is_bg, wu, hu);
 
     let mut out = vec![0u8; total * 4];
     let bg_f = [kb as f32, kg as f32, kr as f32];
@@ -1109,10 +1167,10 @@ fn compose_keyed_icon(
 
     for i in 0..total {
         let off = i * 4;
-        if state[i] == 1 {
+        if ring[i] == 0 {
             continue;
         }
-        if pure_inner[i] {
+        if ring[i] == 3 {
             out[off] = px[off];
             out[off + 1] = px[off + 1];
             out[off + 2] = px[off + 2];
@@ -1120,43 +1178,18 @@ fn compose_keyed_icon(
             continue;
         }
 
-        // 边缘前景像素：从 8-邻域寻找最优纯前景参考色做颜色线反混合，彻底剥离浅灰/蓝紫亚克力杂边
-        let cx = i % wu;
-        let cy = i / wu;
-        let mut best_pure: Option<(u16, [f32; 3])> = None;
-        let mut best_any: Option<(u16, [f32; 3])> = None;
-        for dy in -1i32..=1 {
-            let ny = cy as i32 + dy;
-            if ny < 0 || ny >= hu as i32 {
-                continue;
-            }
-            for dx in -1i32..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let nx = cx as i32 + dx;
-                if nx < 0 || nx >= wu as i32 {
-                    continue;
-                }
-                let ni = ny as usize * wu + nx as usize;
-                if state[ni] != 0 {
-                    continue;
-                }
-                let dist = bg_manhattan_dist(px, ni, kb, kg, kr);
-                let no = ni * 4;
-                let col = [px[no] as f32, px[no + 1] as f32, px[no + 2] as f32];
-                if pure_inner[ni] {
-                    if best_pure.is_none_or(|(bd, _)| dist > bd) {
-                        best_pure = Some((dist, col));
-                    }
-                } else if best_any.is_none_or(|(bd, _)| dist > bd) {
-                    best_any = Some((dist, col));
-                }
-            }
-        }
+        // 外沿第 1 圈优先向 5×5 内的第 3 层纯内部像素找参考色；第 2 圈仅严格参照第 3 层执行温和反混合
+        let (f_ref_opt, t_min, t_max, max_perp) = if ring[i] == 1 {
+            let r = find_keyed_ref_color(px, wu, hu, i, 2, kb, kg, kr, &ring, 3)
+                .or_else(|| find_keyed_ref_color(px, wu, hu, i, 1, kb, kg, kr, &ring, 1));
+            (r, 0.04f32, 0.96f32, 28.0f32)
+        } else {
+            let r = find_keyed_ref_color(px, wu, hu, i, 1, kb, kg, kr, &ring, 3);
+            (r, 0.12f32, 0.88f32, 18.0f32)
+        };
 
         let mut handled = false;
-        if let Some((_, f_ref)) = best_pure.or(best_any) {
+        if let Some(f_ref) = f_ref_opt {
             let v = [f_ref[0] - bg_f[0], f_ref[1] - bg_f[1], f_ref[2] - bg_f[2]];
             let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
             if len2 >= 36.0 * 36.0 {
@@ -1166,11 +1199,11 @@ fn compose_keyed_icon(
                     px[off + 2] as f32 - bg_f[2],
                 ];
                 let t = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / len2;
-                if t > 0.04 && t < 0.96 {
+                if t > t_min && t < t_max {
                     let perp = (px[off] as f32 - (bg_f[0] + t * v[0])).abs()
                         .max((px[off + 1] as f32 - (bg_f[1] + t * v[1])).abs())
                         .max((px[off + 2] as f32 - (bg_f[2] + t * v[2])).abs());
-                    if perp <= 22.0 {
+                    if perp <= max_perp {
                         let a = (t * 255.0).round().clamp(1.0, 255.0);
                         out[off] = (f_ref[0] * t).round().clamp(0.0, a) as u8;
                         out[off + 1] = (f_ref[1] * t).round().clamp(0.0, a) as u8;
@@ -1187,7 +1220,7 @@ fn compose_keyed_icon(
         }
 
         let dist = bg_manhattan_dist(px, i, kb, kg, kr);
-        if dist < edge_tol {
+        if ring[i] == 1 && dist < edge_tol {
             let t = (dist.saturating_sub(outer_tol) as f32 / ramp_span).clamp(0.0, 1.0);
             let a = (t * 255.0).round().clamp(1.0, 255.0);
             let inv = 1.0 - t;
@@ -1206,7 +1239,263 @@ fn compose_keyed_icon(
     out
 }
 
-/// 将不透明的原生托盘截图转为带透明背景的预乘图标像素（外围连通泛洪抠图、单色封闭空洞清理与颜色线抗锯齿反混合）。
+/// 按白底混色模型 $C = (1 - \beta) F_{\text{ref}} + \beta W$ 反解单像素的保留不透明度、还原纯前景色与投影残差。
+fn solve_white_matte(c: [f32; 3], f_ref: [f32; 3]) -> Option<(f32, [f32; 3], f32, f32)> {
+    let luma_ref = (0.114 * f_ref[0] + 0.587 * f_ref[1] + 0.299 * f_ref[2]) / 255.0;
+    // 内部参考本身已是白色/极浅色（如白卡/白纸/纯白图标）时直接跳过，避免误伤
+    if luma_ref > 0.78 {
+        return None;
+    }
+    let v = [255.0 - f_ref[0], 255.0 - f_ref[1], 255.0 - f_ref[2]];
+    let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if len2 < 45.0 * 45.0 {
+        return None;
+    }
+    let u = [c[0] - f_ref[0], c[1] - f_ref[1], c[2] - f_ref[2]];
+    let beta = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / len2;
+    let luma_c = (0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2]) / 255.0;
+    if luma_c - luma_ref < 0.08 || !(0.16..=0.98).contains(&beta) {
+        return None;
+    }
+    let perp = (c[0] - (f_ref[0] + beta * v[0])).abs()
+        .max((c[1] - (f_ref[1] + beta * v[1])).abs())
+        .max((c[2] - (f_ref[2] + beta * v[2])).abs());
+    if perp > 26.0 {
+        return None;
+    }
+    let keep = (1.0 - beta).clamp(0.0, 0.88);
+    let clean_fg = if beta <= 0.65 {
+        let denom = (1.0 - beta).max(0.35);
+        [
+            (((c[0] - beta * 255.0) / denom).clamp(0.0, 255.0)) * 0.65 + f_ref[0] * 0.35,
+            (((c[1] - beta * 255.0) / denom).clamp(0.0, 255.0)) * 0.65 + f_ref[1] * 0.35,
+            (((c[2] - beta * 255.0) / denom).clamp(0.0, 255.0)) * 0.65 + f_ref[2] * 0.35,
+        ]
+    } else {
+        f_ref
+    };
+    Some((keep, clean_fg, beta, perp))
+}
+
+/// 在 5×5 邻域中为指定外沿像素搜索最小投影残差的白底混色反解（优先选用深层第 3 圈参考像素）。
+fn best_white_matte_match(
+    straight: &[[f32; 3]],
+    alpha: &[u8],
+    ring: &[u8],
+    wu: usize,
+    hu: usize,
+    idx: usize,
+    target_ring: u8,
+    min_alpha: u8,
+    max_perp: f32,
+    min_beta: f32,
+) -> Option<(f32, [f32; 3], f32)> {
+    let cx = idx % wu;
+    let cy = idx / wu;
+    let mut best: Option<(f32, f32, [f32; 3], f32)> = None;
+    for dy in -2i32..=2 {
+        let ny = cy as i32 + dy;
+        if ny < 0 || ny >= hu as i32 {
+            continue;
+        }
+        for dx in -2i32..=2 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = cx as i32 + dx;
+            if nx < 0 || nx >= wu as i32 {
+                continue;
+            }
+            let ni = ny as usize * wu + nx as usize;
+            if ring[ni] < target_ring || alpha[ni] < min_alpha {
+                continue;
+            }
+            if let Some((keep, clean_fg, beta, perp)) = solve_white_matte(straight[idx], straight[ni]) {
+                if perp <= max_perp && beta >= min_beta && best.is_none_or(|(bp, _, _, _)| perp < bp) {
+                    best = Some((perp, keep, clean_fg, beta));
+                }
+            }
+        }
+    }
+    best.map(|(_, keep, clean_fg, beta)| (keep, clean_fg, beta))
+}
+
+/// 面向自带浅色/白底抗锯齿毛边的透明异形图标（如旧式 `.ico` / 浅色画布导出图标）做通用外轮廓反混合清理。
+/// 通过全轮廓比例门槛与内部亮度检查，100% 保护白底卡片、干净彩色图标、单色图标与局部白色高光。
+pub fn defringe_white_matte_edges(icon: IconPixels) -> IconPixels {
+    let (wu, hu) = (icon.w as usize, icon.h as usize);
+    let Some(total) = wu.checked_mul(hu) else { return icon };
+    if wu < 8 || hu < 8 || icon.px.len() < total * 4 {
+        return icon;
+    }
+    let src = icon.px.as_slice();
+    let mut alpha = Vec::with_capacity(total);
+    let mut straight = Vec::with_capacity(total);
+    let mut is_bg = Vec::with_capacity(total);
+    let mut trans = 0usize;
+    for i in 0..total {
+        let off = i * 4;
+        let a = src[off + 3];
+        alpha.push(a);
+        if a <= 20 {
+            trans += 1;
+            is_bg.push(true);
+            straight.push([0.0, 0.0, 0.0]);
+        } else {
+            is_bg.push(false);
+            let af = a as f32 / 255.0;
+            straight.push([
+                (src[off] as f32 / af).clamp(0.0, 255.0),
+                (src[off + 1] as f32 / af).clamp(0.0, 255.0),
+                (src[off + 2] as f32 / af).clamp(0.0, 255.0),
+            ]);
+        }
+    }
+    // 满幅实心卡片（透明留白不足 12%）直接跳过
+    if trans * 100 < total * 12 {
+        return icon;
+    }
+
+    let ring = compute_foreground_rings(&is_bg, wu, hu);
+    let mut r1_matches: Vec<Option<(f32, [f32; 3], f32)>> = vec![None; total];
+    let mut edge_cnt = 0usize;
+    let mut fringe_cnt = 0usize;
+
+    for i in 0..total {
+        if ring[i] != 1 {
+            continue;
+        }
+        edge_cnt += 1;
+        let matched = best_white_matte_match(&straight, &alpha, &ring, wu, hu, i, 3, 200, 26.0, 0.16)
+            .or_else(|| best_white_matte_match(&straight, &alpha, &ring, wu, hu, i, 2, 200, 26.0, 0.16));
+        if matched.is_some() {
+            fringe_cnt += 1;
+            r1_matches[i] = matched;
+        }
+    }
+
+    // 仅当至少 24% 的外轮廓系统性出现白底混色时才清理，避免局部高光误触发
+    if edge_cnt < 8 || fringe_cnt * 100 < edge_cnt * 24 {
+        return icon;
+    }
+
+    let mut out = icon.px.as_ref().clone();
+    let mut cleaned_r1 = vec![false; total];
+    let mut cleaned_r1_fg: Vec<Option<[f32; 3]>> = vec![None; total];
+
+    let write_premul = |buf: &mut [u8], idx: usize, fg: [f32; 3], new_a: u8| {
+        let off = idx * 4;
+        if new_a <= 20 {
+            buf[off..off + 4].fill(0);
+        } else {
+            let af = new_a as f32 / 255.0;
+            let a_max = new_a as f32;
+            buf[off] = (fg[0] * af).round().clamp(0.0, a_max) as u8;
+            buf[off + 1] = (fg[1] * af).round().clamp(0.0, a_max) as u8;
+            buf[off + 2] = (fg[2] * af).round().clamp(0.0, a_max) as u8;
+            buf[off + 3] = new_a;
+        }
+    };
+
+    // 1. 清理第 1 圈命中白底混色的外沿像素
+    for i in 0..total {
+        if let Some((keep, clean_fg, _)) = r1_matches[i] {
+            let new_a = (alpha[i] as f32 * keep).round().clamp(0.0, 255.0) as u8;
+            write_premul(&mut out, i, clean_fg, new_a);
+            cleaned_r1[i] = true;
+            if new_a > 20 {
+                cleaned_r1_fg[i] = Some(clean_fg);
+            }
+        }
+    }
+
+    // 2. 柔化或清除紧邻已清理白边的孤立浅灰白外沿碎渣
+    for i in 0..total {
+        if ring[i] != 1 || cleaned_r1[i] {
+            continue;
+        }
+        let c = straight[i];
+        let luma = (0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2]) / 255.0;
+        let sat = (c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])) / 255.0;
+        if luma <= 0.76 || sat >= 0.14 {
+            continue;
+        }
+        let cx = i % wu;
+        let cy = i / wu;
+        let mut adj_cleaned = false;
+        let mut ref_fg: Option<[f32; 3]> = None;
+        for dy in -1i32..=1 {
+            let ny = cy as i32 + dy;
+            if ny < 0 || ny >= hu as i32 {
+                continue;
+            }
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = cx as i32 + dx;
+                if nx < 0 || nx >= wu as i32 {
+                    continue;
+                }
+                let ni = ny as usize * wu + nx as usize;
+                if cleaned_r1[ni] {
+                    adj_cleaned = true;
+                    if ref_fg.is_none() {
+                        ref_fg = cleaned_r1_fg[ni];
+                    }
+                }
+            }
+        }
+        if adj_cleaned {
+            if let Some(fg) = ref_fg {
+                let new_a = (alpha[i] as f32 * 0.35).round().clamp(0.0, 255.0) as u8;
+                write_premul(&mut out, i, fg, new_a);
+            } else {
+                out[i * 4..i * 4 + 4].fill(0);
+            }
+        }
+    }
+
+    // 3. 对紧邻已清理第 1 圈的第 2 圈外沿做严格反混合，收敛 2px 浅白残留圈
+    for i in 0..total {
+        if ring[i] != 2 {
+            continue;
+        }
+        let cx = i % wu;
+        let cy = i / wu;
+        let mut adj_cleaned = false;
+        'chk: for dy in -1i32..=1 {
+            let ny = cy as i32 + dy;
+            if ny < 0 || ny >= hu as i32 {
+                continue;
+            }
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = cx as i32 + dx;
+                if nx < 0 || nx >= wu as i32 {
+                    continue;
+                }
+                if cleaned_r1[ny as usize * wu + nx as usize] {
+                    adj_cleaned = true;
+                    break 'chk;
+                }
+            }
+        }
+        if !adj_cleaned {
+            continue;
+        }
+        if let Some((_, clean_fg, beta)) = best_white_matte_match(&straight, &alpha, &ring, wu, hu, i, 3, 220, 20.0, 0.22) {
+            let new_a = (alpha[i] as f32 * (1.0 - beta * 0.85)).round().clamp(1.0, 255.0) as u8;
+            write_premul(&mut out, i, clean_fg, new_a);
+        }
+    }
+
+    IconPixels { w: icon.w, h: icon.h, px: Arc::new(out) }
+}
+
+/// 将不透明的原生托盘截图转为带透明背景的预乘图标像素（外围连通泛洪抠图、单色封闭空洞清理、两层抗锯齿反混合与白底去毛边）。
 pub fn key_out_icon_background(mut px: Vec<u8>, w: i32, h: i32) -> Option<IconPixels> {
     let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
     let total = wu.checked_mul(hu)?;
@@ -1227,7 +1516,7 @@ pub fn key_out_icon_background(mut px: Vec<u8>, w: i32, h: i32) -> Option<IconPi
 
     clear_monochrome_enclosed_holes(&px, wu, hu, kb, kg, kr, spread, edge_tol, &mut state);
     let out = compose_keyed_icon(&px, wu, hu, kb, kg, kr, outer_tol, edge_tol, &state);
-    Some(IconPixels { w: w as u32, h: h as u32, px: Arc::new(out) })
+    Some(defringe_white_matte_edges(IconPixels { w: w as u32, h: h as u32, px: Arc::new(out) }))
 }
 
 /// 检测 32bpp BGRA 像素缓冲是否为未预乘（straight alpha）。
@@ -2417,5 +2706,158 @@ mod tests {
         let card_white = ((5 * w + 5) * 4) as usize;
         assert_eq!(px[card_white + 3], 255, "白卡内部纯白区域应保持不透明");
         assert!(px[card_white] > 245 && px[card_white + 1] > 245 && px[card_white + 2] > 245);
+    }
+
+    #[test]
+    fn defringe_removes_white_matte_halo_on_irregular_colorful_icon() {
+        // 构造带透明留白与 1~2px 不透明白底混色毛边的异形彩色图标（深青主体 #5e7c6f + 暖黄头部 #c3ae6d）
+        let (w, h) = (26u32, 26u32);
+        let teal = [0x6f, 0x7c, 0x5e, 255]; // BGRA
+        let gold = [0x6d, 0xae, 0xc3, 255];
+        let mix_white = |c: [u8; 4], beta: f32| -> [u8; 4] {
+            [
+                (c[0] as f32 * (1.0 - beta) + 255.0 * beta).round() as u8,
+                (c[1] as f32 * (1.0 - beta) + 255.0 * beta).round() as u8,
+                (c[2] as f32 * (1.0 - beta) + 255.0 * beta).round() as u8,
+                255,
+            ]
+        };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 4..=21 {
+            for x in 5..=20 {
+                let i = ((y * w + x) * 4) as usize;
+                let base = if y <= 10 { gold } else { teal };
+                let on_r1 = x == 5 || x == 20 || y == 4 || y == 21;
+                let on_r2 = !on_r1 && (x == 6 || x == 19 || y == 5 || y == 20);
+                let col = if on_r1 {
+                    mix_white(base, 0.55)
+                } else if on_r2 {
+                    mix_white(base, 0.30)
+                } else {
+                    base
+                };
+                px[i..i + 4].copy_from_slice(&col);
+            }
+        }
+        let cleaned = defringe_white_matte_edges(IconPixels { w, h, px: Arc::new(px) });
+        let out = cleaned.px.as_slice();
+        // 1. 第 1 圈毛边像素应剥离白底并降至半透明过渡区间（约 80..175）
+        let r1_teal = ((15 * w + 5) * 4) as usize;
+        assert!((80..=175).contains(&out[r1_teal + 3]), "青色外沿第 1 圈应降为半透明: {:?}", &out[r1_teal..r1_teal + 4]);
+        let r1_gold = ((4 * w + 12) * 4) as usize;
+        assert!((80..=175).contains(&out[r1_gold + 3]), "暖黄外沿第 1 圈应降为半透明: {:?}", &out[r1_gold..r1_gold + 4]);
+        // 2. 第 2 圈白边也应得到收敛，同时内部深层主体保持原色不透明
+        let r2_teal = ((15 * w + 6) * 4) as usize;
+        assert!(out[r2_teal + 3] < 230, "第 2 圈混白过渡应温和收敛: {:?}", &out[r2_teal..r2_teal + 4]);
+        let inner_teal = ((15 * w + 12) * 4) as usize;
+        assert_eq!(&out[inner_teal..inner_teal + 4], &teal);
+        let inner_gold = ((7 * w + 12) * 4) as usize;
+        assert_eq!(&out[inner_gold..inner_gold + 4], &gold);
+        // 3. 严格满足预乘 Alpha 不变量
+        for p in out.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
+    }
+
+    #[test]
+    fn defringe_preserves_white_cards_clean_colorful_icons_and_local_highlights() {
+        let (w, h) = (24u32, 24u32);
+        // 1. 白底圆角方卡（如喜鹊 / 百度网盘）必须逐字节原样保留
+        let mut white_card = vec![0u8; (w * h * 4) as usize];
+        for y in 4..20 {
+            for x in 4..20 {
+                let i = ((y * w + x) * 4) as usize;
+                if (9..15).contains(&x) && (9..15).contains(&y) {
+                    white_card[i..i + 4].copy_from_slice(&[20, 20, 22, 255]);
+                } else {
+                    white_card[i..i + 4].copy_from_slice(&[250, 250, 252, 255]);
+                }
+            }
+        }
+        let res_card = defringe_white_matte_edges(IconPixels { w, h, px: Arc::new(white_card.clone()) });
+        assert_eq!(res_card.px.as_slice(), white_card.as_slice());
+
+        // 2. 干净无白边的纯绿方块 & 纯白单色线稿必须逐字节原样保留
+        let mut green_clean = vec![0u8; (w * h * 4) as usize];
+        let mut white_mono = vec![0u8; (w * h * 4) as usize];
+        for y in 4..20 {
+            for x in 4..20 {
+                let i = ((y * w + x) * 4) as usize;
+                green_clean[i..i + 4].copy_from_slice(&[90, 210, 12, 255]);
+                if x == 4 || x == 19 || y == 4 || y == 19 {
+                    white_mono[i..i + 4].copy_from_slice(&[248, 248, 250, 255]);
+                }
+            }
+        }
+        let res_green = defringe_white_matte_edges(IconPixels { w, h, px: Arc::new(green_clean.clone()) });
+        assert_eq!(res_green.px.as_slice(), green_clean.as_slice());
+        let res_mono = defringe_white_matte_edges(IconPixels { w, h, px: Arc::new(white_mono.clone()) });
+        assert_eq!(res_mono.px.as_slice(), white_mono.as_slice());
+
+        // 3. 仅左上角 4px 含局部白色高光的彩色图标（占比远低于 24%）必须原样保留
+        let mut local_hl = vec![0u8; (w * h * 4) as usize];
+        for y in 4..20 {
+            for x in 4..20 {
+                let i = ((y * w + x) * 4) as usize;
+                if x < 7 && y == 4 {
+                    local_hl[i..i + 4].copy_from_slice(&[225, 235, 220, 255]);
+                } else {
+                    local_hl[i..i + 4].copy_from_slice(&[50, 120, 40, 255]);
+                }
+            }
+        }
+        let res_hl = defringe_white_matte_edges(IconPixels { w, h, px: Arc::new(local_hl.clone()) });
+        assert_eq!(res_hl.px.as_slice(), local_hl.as_slice());
+    }
+
+    #[test]
+    fn key_out_handles_two_pixel_light_antialiased_fringe() {
+        // 浅色任务栏背景 (244,244,246) 下含 2px 浅白过渡带的彩色图标
+        let (w, h) = (26i32, 26i32);
+        let bg = [246u8, 244, 244, 255];
+        let body = [110u8, 125, 92, 255];
+        let mix = |beta: f32| -> [u8; 4] {
+            [
+                (body[0] as f32 * (1.0 - beta) + bg[0] as f32 * beta).round() as u8,
+                (body[1] as f32 * (1.0 - beta) + bg[1] as f32 * beta).round() as u8,
+                (body[2] as f32 * (1.0 - beta) + bg[2] as f32 * beta).round() as u8,
+                255,
+            ]
+        };
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (4..=21).contains(&x) && (4..=21).contains(&y) {
+                    if x == 4 || x == 21 || y == 4 || y == 21 {
+                        raw.extend_from_slice(&mix(0.60));
+                    } else if x == 5 || x == 20 || y == 5 || y == 20 {
+                        raw.extend_from_slice(&mix(0.32));
+                    } else if (10..=15).contains(&x) && (10..=15).contains(&y) {
+                        // 内部白色徽标必须保留
+                        raw.extend_from_slice(&[255, 255, 255, 255]);
+                    } else {
+                        raw.extend_from_slice(&body);
+                    }
+                } else {
+                    raw.extend_from_slice(&bg);
+                }
+            }
+        }
+        let keyed = key_out_icon_background(raw, w, h).expect("应成功抠出含 2px 浅白过渡带的图标");
+        let px = keyed.px.as_slice();
+        assert_eq!(px[3], 0);
+        // 外圈两层均应反混合剥离浅白底（不会保持 255 不透明白边）
+        let ring1 = ((12 * w + 4) * 4) as usize;
+        let ring2 = ((12 * w + 5) * 4) as usize;
+        assert!(px[ring1 + 3] < 140, "第 1 圈浅白过渡应降为低透明: {:?}", &px[ring1..ring1 + 4]);
+        assert!(px[ring2 + 3] < 210, "第 2 圈浅白过渡也应反混合收敛: {:?}", &px[ring2..ring2 + 4]);
+        // 内部白色徽标与主体颜色完整保留
+        let inner_white = ((12 * w + 12) * 4) as usize;
+        assert_eq!(&px[inner_white..inner_white + 4], &[255, 255, 255, 255]);
+        let inner_body = ((8 * w + 8) * 4) as usize;
+        assert_eq!(&px[inner_body..inner_body + 4], &body);
+        for p in px.chunks_exact(4) {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        }
     }
 }
