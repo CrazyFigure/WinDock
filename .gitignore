@@ -3,3 +3,4 @@
 *.pdb
 /.qoder-input-images
 .openidea/
+.codebuddy/
