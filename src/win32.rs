@@ -363,12 +363,14 @@ pub fn topmost_visible_app_window() -> Option<HWND> {
 
 /// 把前台窗口切到指定窗口，返回是否最终成功。
 ///
-/// 依次尝试：Alt 假按键绕过前台锁 → 临时挂接前台/目标线程输入队列 → `HWND_TOP` 兜底，
+/// 依次尝试：挂接当前前台线程与目标线程的输入队列 → `SwitchToThisWindow` → `HWND_TOP` 兜底，
 /// 并做有限次带短延迟的重试。WinDock 自身窗口都是 `WS_EX_NOACTIVATE`，
 /// 目标应用往往不是"最后输入接收进程"，单次 `SetForegroundWindow` 经常被前台锁拒绝。
+///
+/// 全程**不注入任何键盘事件**：历史实现靠 `keybd_event(VK_MENU)` 假按键解除前台锁，
+/// 但重试时会在几十毫秒内连发两次 Alt，正好命中腾讯电脑管家"桌面加速"的 Alt+Alt 全局快捷键。
 pub fn bring_to_front(hwnd: HWND) -> bool {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     if hwnd.0.is_null() {
         return false;
@@ -378,29 +380,44 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
             // 目标窗口无响应时任何同步调用都会把本线程拖死，直接放弃。
             return false;
         }
+        let self_thread = GetCurrentThreadId();
         for attempt in 0..2 {
             if GetForegroundWindow() == hwnd {
                 return true;
             }
-            // 第一手段：Alt 假按键让系统认为用户刚有输入，解除前台锁。
-            keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-            let _ = SetForegroundWindow(hwnd);
-            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-            if GetForegroundWindow() == hwnd {
-                return true;
-            }
-            // 第二手段：临时把本线程输入队列挂到目标线程上，等价于"用户刚操作过本进程"。
+            // 第一手段：把本线程输入队列同时挂到**当前前台线程**与目标线程上。
+            // 挂接前台线程才是绕过前台锁的关键（只挂目标线程无法解除锁），且不产生任何输入事件。
             let target_thread = GetWindowThreadProcessId(hwnd, None);
-            let self_thread = GetCurrentThreadId();
-            let attached = target_thread != 0
-                && target_thread != self_thread
-                && AttachThreadInput(self_thread, target_thread, true).as_bool();
+            let foreground = GetForegroundWindow();
+            let foreground_thread = if foreground.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(foreground, None)
+            };
+            let mut attached: Vec<u32> = Vec::with_capacity(2);
+            for thread in [foreground_thread, target_thread] {
+                if thread != 0
+                    && thread != self_thread
+                    && !attached.contains(&thread)
+                    && AttachThreadInput(self_thread, thread, true).as_bool()
+                {
+                    attached.push(thread);
+                }
+            }
             let _ = SetForegroundWindow(hwnd);
-            if attached {
-                let _ = AttachThreadInput(self_thread, target_thread, false);
+            // 必须成对解除挂接，否则会把目标线程的输入队列长期挂在本线程上。
+            for thread in attached {
+                let _ = AttachThreadInput(self_thread, thread, false);
             }
             if GetForegroundWindow() == hwnd {
                 return true;
+            }
+            // 第二手段：系统直接切换，同样不产生输入事件；仅在目标未挂起时调用。
+            if !IsHungAppWindow(hwnd).as_bool() {
+                SwitchToThisWindow(hwnd, BOOL(1));
+                if GetForegroundWindow() == hwnd {
+                    return true;
+                }
             }
             // HWND_TOP 兜底只提升 Z 序，不留下 TOPMOST，也不抢焦点。
             let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

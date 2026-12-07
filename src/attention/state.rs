@@ -17,6 +17,36 @@ pub const SAFETY_TIMEOUT: Duration = Duration::from_secs(90);
 pub const BURST_WINDOW: Duration = Duration::from_millis(400);
 /// 突发抑制阈值：窗口内不同图标数超过该值（默认 3 个及以上）才检查是否跨进程。
 pub const BURST_LIMIT: usize = 2;
+/// 起闪前需要的连续确认轮次。
+///
+/// 单帧像素偏差可能只是抓图噪声、遮挡或一次过渡帧，直接起闪会在没有真实提醒时闪红点。
+pub const ALERT_CONFIRM_ROUNDS: u32 = 2;
+
+/// 单个键的连续确认计数：达到阈值才允许进入提醒态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlertConfirm {
+    /// 连续判定为提醒态的次数。
+    pub streak: u32,
+    /// 达到该次数才允许起闪。
+    pub required: u32,
+}
+
+impl AlertConfirm {
+    pub fn new(required: u32) -> Self {
+        Self { streak: 0, required: required.max(1) }
+    }
+
+    /// 记录一次"判定为提醒态"，返回本次是否允许进入提醒态。
+    pub fn note_alert(&mut self) -> bool {
+        self.streak = self.streak.saturating_add(1);
+        self.streak >= self.required
+    }
+
+    /// 观察到常态或用户已读时立即清零。
+    pub fn reset(&mut self) {
+        self.streak = 0;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionReason {
@@ -56,6 +86,8 @@ struct Entry {
 #[derive(Default)]
 pub struct AttentionState {
     entries: HashMap<String, Entry>,
+    /// 起闪前的连续确认计数（按 key）。
+    confirms: HashMap<String, AlertConfirm>,
     /// 最近起闪记录，用于突发抑制。
     recent_raises: Vec<(Instant, String, Option<u32>)>,
     epoch: Option<Instant>,
@@ -100,6 +132,24 @@ impl AttentionState {
         self.entries
             .contains_key(key)
             .then_some(AttentionVisual { showing_alert: self.showing_alert })
+    }
+
+    /// 记录一次"当前像素偏离常态"的观测，返回本次是否允许进入提醒态。
+    ///
+    /// 只有连续 `ALERT_CONFIRM_ROUNDS` 轮都判定为提醒态才放行，
+    /// 单帧偏差（抓图噪声、遮挡、过渡帧）不会起闪。
+    pub fn confirm_alert(&mut self, key: &str) -> bool {
+        self.confirms
+            .entry(key.to_string())
+            .or_insert_with(|| AlertConfirm::new(ALERT_CONFIRM_ROUNDS))
+            .note_alert()
+    }
+
+    /// 观察到常态、用户点击或切入前台时立即清零确认计数。
+    pub fn reset_confirm(&mut self, key: &str) {
+        if let Some(confirm) = self.confirms.get_mut(key) {
+            confirm.reset();
+        }
     }
 
     /// 记录一次图标更新事件进入提醒态。
@@ -177,6 +227,7 @@ impl AttentionState {
     pub fn clear(&mut self, key: &str) -> bool {
         let removed = self.entries.remove(key).is_some();
         self.recent_raises.retain(|(_, other, _)| other != key);
+        self.reset_confirm(key);
         if self.entries.is_empty() {
             self.epoch = None;
             self.showing_alert = false;
@@ -200,6 +251,7 @@ impl AttentionState {
     pub fn clear_all(&mut self) -> bool {
         let changed = !self.entries.is_empty() || self.epoch.is_some();
         self.entries.clear();
+        self.confirms.clear();
         self.recent_raises.clear();
         self.epoch = None;
         self.showing_alert = false;
@@ -385,5 +437,54 @@ mod tests {
         assert!(changed);
         assert!(state.visual("a").is_some_and(|v| !v.showing_alert));
         assert!(state.visual("missing").is_none());
+    }
+
+    #[test]
+    fn a_single_deviating_frame_never_raises_attention() {
+        let mut state = AttentionState::default();
+        // 第一轮偏差不放行：单帧可能是抓图噪声或遮挡。
+        assert!(!state.confirm_alert("a"));
+        assert!(!state.is_active("a"));
+    }
+
+    #[test]
+    fn consecutive_deviating_rounds_allow_attention() {
+        let mut state = AttentionState::default();
+        assert!(!state.confirm_alert("a"));
+        assert!(state.confirm_alert("a"));
+        assert_eq!(state.raise("a", Some(1), AttentionReason::IconUpdate, Instant::now()), Outcome::Raised);
+        assert!(state.is_active("a"));
+    }
+
+    #[test]
+    fn observing_the_normal_icon_resets_the_confirmation() {
+        let mut state = AttentionState::default();
+        assert!(!state.confirm_alert("a"));
+        state.reset_confirm("a");
+        // 计数清零后需要重新连续确认，间歇性偏差不会起闪。
+        assert!(!state.confirm_alert("a"));
+        assert!(!state.is_active("a"));
+    }
+
+    #[test]
+    fn stopping_attention_also_clears_pending_confirmation() {
+        let start = Instant::now();
+        let mut state = AttentionState::default();
+        assert!(!state.confirm_alert("a"));
+        state.raise("a", Some(1), AttentionReason::IconUpdate, at(start, 0));
+        assert!(state.clear("a"));
+        assert!(!state.confirm_alert("a"), "用户已读后不应残留确认计数");
+    }
+
+    #[test]
+    fn alert_confirm_counts_streaks_without_overflow() {
+        let mut confirm = AlertConfirm::new(2);
+        assert!(!confirm.note_alert());
+        assert!(confirm.note_alert());
+        assert!(confirm.note_alert());
+        confirm.reset();
+        assert_eq!(confirm.streak, 0);
+        // 阈值为 0 时退化为单次即放行。
+        assert!(AlertConfirm::new(0).note_alert());
     }
 }

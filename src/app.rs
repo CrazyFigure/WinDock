@@ -415,7 +415,16 @@ impl DockOpen {
 enum TrayWork {
     // 图标采样中的用户点击排在其后，避免两个后台线程同时操作同一个原生托盘。
     Refresh { cancel: Arc<CancelSignal>, reading_overflow: bool, queued_click: Option<TrayClick> },
-    Click { right: bool, screen: POINT, anchor: Option<RECT>, owner: HWND, is_popover: bool, dock_open: Option<DockOpen>, queued_click: Option<TrayClick> },
+    Click {
+        cancel: Arc<CancelSignal>,
+        right: bool,
+        screen: POINT,
+        anchor: Option<RECT>,
+        owner: HWND,
+        is_popover: bool,
+        dock_open: Option<DockOpen>,
+        queued_click: Option<TrayClick>,
+    },
 }
 
 /// 判断光标是否正处于指定显示器底部任务栏与 Dock 交互热区（用于延后后台托盘遮罩采样）。
@@ -2223,6 +2232,10 @@ impl App {
                     if !attention_on {
                         continue;
                     }
+                    // 单帧偏差可能是抓图噪声或遮挡：连续确认后才起闪，避免没有真实提醒时闪红点。
+                    if !self.tray_icons.confirm_alert(&key) {
+                        continue;
+                    }
                     if self.tray_icons.raise_attention(&key, owner_pid, AttentionReason::IconUpdate) == Outcome::Raised {
                         self.note_attention_change("图标偏离常态，起闪", Some(&key));
                         changed = true;
@@ -2230,12 +2243,16 @@ impl App {
                 }
                 crate::topbar::tray_mirror::IconState::Normal => {
                     self.pending_learn.remove(&key);
+                    self.tray_icons.reset_alert_confirm(&key);
                     if self.tray_icons.stop_flash(&key) {
                         self.note_attention_change("图标恢复常态，停闪", Some(&key));
                         changed = true;
                     }
                 }
-                crate::topbar::tray_mirror::IconState::Unknown => {}
+                // 本轮无法判定（尚无同源实时基线或像素缺失）：清零确认计数，避免跨轮累计误起闪。
+                crate::topbar::tray_mirror::IconState::Unknown => {
+                    self.tray_icons.reset_alert_confirm(&key);
+                }
             }
         }
         if changed {
@@ -2450,6 +2467,8 @@ impl App {
     }
 
     /// 记录提醒状态变化（60 秒内只写一条，避免高频事件刷屏）。
+    ///
+    /// 起闪时一并记录基线来源与当前像素偏差，便于核对红点是否由真实未读引起。
     fn note_attention_change(&mut self, cause: &str, key: Option<&str>) {
         let now = Instant::now();
         if self
@@ -2463,7 +2482,11 @@ impl App {
             .and_then(|key| self.tray_icons.attention_reason(key))
             .map(|reason| format!(" {reason:?}"))
             .unwrap_or_default();
-        crate::log::log(&format!("托盘提醒状态变化: {cause}{reason}"));
+        let baseline = key
+            .and_then(|key| self.tray_icons.baseline_debug(key))
+            .map(|(source, deviation)| format!(" 基线={source} 偏差={:.1}%", deviation * 100.0))
+            .unwrap_or_default();
+        crate::log::log(&format!("托盘提醒状态变化: {cause}{reason}{baseline}"));
     }
 
     /// 立即停止指定托盘项的提醒（用户已点击该图标）。
@@ -5085,12 +5108,14 @@ impl App {
                     cancel.cancel();
                     queued_click
                 }
-                TrayWork::Click { dock_open, queued_click, .. } => {
+                TrayWork::Click { cancel, dock_open, queued_click, .. } => {
                     if let TrayClickTarget::Dock(open) = &target {
                         if dock_open.as_ref().is_some_and(|pending| pending.exe == open.exe) {
                             return;
                         }
                     }
+                    // 新的点击到来时让在途点击尽快收尾，避免排在其后长时间等待。
+                    cancel.cancel();
                     queued_click
                 }
             };
@@ -5111,8 +5136,9 @@ impl App {
         };
         let peek = self.taskbar.begin_tray_peek();
         let cover = self.tray_cover_context();
-        if tray_mirror::spawn_invocation(self.hwnd, request, anchor, peek, self.tray_icons.clone(), cover) {
-            self.tray_work = Some(TrayWork::Click { right, screen, anchor, owner, is_popover, dock_open, queued_click: None });
+        let cancel = Arc::new(CancelSignal::new());
+        if tray_mirror::spawn_invocation(self.hwnd, request, anchor, peek, self.tray_icons.clone(), cover, Some(cancel.clone())) {
+            self.tray_work = Some(TrayWork::Click { cancel, right, screen, anchor, owner, is_popover, dock_open, queued_click: None });
         } else {
             self.taskbar.end_tray_peek();
             if is_popover {
@@ -5124,7 +5150,7 @@ impl App {
     }
 
     fn on_tray_invoked(&mut self, result: TrayInvocation) {
-        let Some(TrayWork::Click { right, screen, anchor, owner, is_popover, dock_open, queued_click }) = self.tray_work.take() else { return };
+        let Some(TrayWork::Click { right, screen, anchor, owner, is_popover, dock_open, queued_click, .. }) = self.tray_work.take() else { return };
         self.taskbar.end_tray_peek();
         self.apply_tray_snapshot(result.snapshot);
         if let Some(open) = dock_open {

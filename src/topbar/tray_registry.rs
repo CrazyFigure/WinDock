@@ -282,45 +282,73 @@ fn executable_path(raw: String) -> String {
 }
 
 /// 通知图标的回调窗口可以是普通隐藏窗或消息窗。每个进程只查一次实际映像路径。
-fn windows_by_exe() -> HashMap<String, Vec<HWND>> {
-    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
-        let windows = &mut *(data.0 as *mut HashMap<u32, Vec<HWND>>);
-        windows.entry(window_pid(hwnd)).or_default().push(hwnd);
-        true.into()
-    }
-    let mut by_pid = HashMap::<u32, Vec<HWND>>::new();
-    unsafe {
-        let data = LPARAM(&mut by_pid as *mut _ as isize);
-        let _ = EnumWindows(Some(collect), data);
-        let mut previous = HWND::default();
-        while let Ok(hwnd) = FindWindowExW(HWND_MESSAGE, previous, None, None) {
-            let _ = collect(hwnd, data);
-            previous = hwnd;
-        }
-    }
-    let mut paths = HashMap::<String, Vec<HWND>>::new();
-    for (pid, windows) in by_pid {
-        let exe = process_image(pid);
-        if !exe.is_empty() {
-            paths.entry(exe).or_default().extend(windows);
-        }
-    }
-    paths
+unsafe extern "system" fn collect_window_pid(hwnd: HWND, data: LPARAM) -> BOOL {
+    let windows = &mut *(data.0 as *mut HashMap<u32, Vec<HWND>>);
+    windows.entry(window_pid(hwnd)).or_default().push(hwnd);
+    true.into()
 }
 
-/// 按可执行文件路径收集当前拥有窗口的进程 ID，供未绑定注册项的托盘回退识别归属。
-pub(super) fn exe_pids(exe: &str) -> Vec<u32> {
-    let key = canonical_exe_lower(exe);
-    let mut pids: Vec<u32> = windows_by_exe()
-        .get(&key)
-        .into_iter()
-        .flatten()
-        .map(|&hwnd| window_pid(hwnd))
-        .filter(|&pid| pid != 0)
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+/// 一次扫描/点击内复用的窗口索引。
+///
+/// 历史实现里 `active_registrations` 与每次 `exe_pids` 调用都会各自重新枚举全桌面窗口、
+/// 并对每个进程查询一次映像路径；一次托盘点击可能触发多轮，是点击明显变慢的主要来源。
+pub(super) struct WindowIndex {
+    /// 小写规范化 exe 路径 → 该 exe 拥有的全部窗口（含消息窗口）。
+    by_exe: HashMap<String, Vec<HWND>>,
+    /// 窗口句柄 → 进程 ID，避免重复 `GetWindowThreadProcessId`。
+    pid_of: HashMap<isize, u32>,
+}
+
+impl WindowIndex {
+    /// 枚举当前会话全部顶层窗口与消息窗口，并按进程映像归组。
+    pub(super) fn capture() -> Self {
+        let mut by_pid = HashMap::<u32, Vec<HWND>>::new();
+        unsafe {
+            let data = LPARAM(&mut by_pid as *mut _ as isize);
+            let _ = EnumWindows(Some(collect_window_pid), data);
+            let mut previous = HWND::default();
+            while let Ok(hwnd) = FindWindowExW(HWND_MESSAGE, previous, None, None) {
+                let _ = collect_window_pid(hwnd, data);
+                previous = hwnd;
+            }
+        }
+        let mut by_exe = HashMap::<String, Vec<HWND>>::new();
+        let mut pid_of = HashMap::<isize, u32>::new();
+        for (pid, windows) in by_pid {
+            let exe = process_image(pid);
+            if exe.is_empty() {
+                continue;
+            }
+            for &hwnd in &windows {
+                pid_of.insert(hwnd.0 as isize, pid);
+            }
+            by_exe.entry(exe).or_default().extend(windows);
+        }
+        Self { by_exe, pid_of }
+    }
+
+    /// 指定 exe 当前拥有的全部窗口。
+    pub(super) fn windows(&self, exe: &str) -> &[HWND] {
+        self.by_exe.get(&canonical_exe_lower(exe)).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// 指定 exe 当前拥有的全部进程 ID（去重排序）。
+    pub(super) fn exe_pids(&self, exe: &str) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .windows(exe)
+            .iter()
+            .filter_map(|hwnd| self.pid_of.get(&(hwnd.0 as isize)).copied())
+            .filter(|&pid| pid != 0)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    /// 窗口句柄对应的进程 ID；索引里没有时回退到实时查询。
+    pub(super) fn pid_of(&self, hwnd: HWND) -> u32 {
+        self.pid_of.get(&(hwnd.0 as isize)).copied().unwrap_or_else(|| window_pid(hwnd))
+    }
 }
 
 fn active_rect(hwnd: HWND, uid: u32, guid: GUID) -> Option<RECT> {
@@ -389,8 +417,11 @@ fn decode_snapshot(factory: &IWICImagingFactory, data: &[u8]) -> Option<IconPixe
 }
 
 /// 从 Explorer 的设置读取候选项，再由 Shell 查询实际注册状态，避免把历史图标当成活动项。
+///
+/// `windows_index` 由调用方在一次扫描/点击内构建一次并复用，避免重复全量枚举窗口与进程映像。
 pub(super) fn active_registrations(
     tray: HWND,
+    windows_index: &WindowIndex,
     legacy_owners: &mut HashMap<u64, (isize, u32)>,
     snapshot_unchanged: impl Fn(u64, u64) -> bool,
     canceled: impl Fn() -> bool,
@@ -399,7 +430,6 @@ pub(super) fn active_registrations(
         return None;
     }
     let key = settings()?;
-    let by_exe = windows_by_exe();
     let order: HashMap<_, _> = binary(key.0, PCWSTR::null(), w!("UIOrderList"), MAX_SETTINGS * 8)
         .unwrap_or_default()
         .chunks_exact(8)
@@ -450,7 +480,7 @@ pub(super) fn active_registrations(
         if matches!(file, "windock.exe" | "windockfinder.exe") {
             continue;
         }
-        let windows = by_exe.get(&exe_key).map(Vec::as_slice).unwrap_or_default();
+        let windows = windows_index.windows(&exe);
         let parsed_guid = string(key.0, child, w!("IconGuid"))
             .as_deref()
             .and_then(parse_guid)
@@ -462,7 +492,7 @@ pub(super) fn active_registrations(
             if !seen.insert((0, u128::from(guid))) {
                 continue;
             }
-            let mut pids: Vec<_> = windows.iter().map(|&hwnd| window_pid(hwnd)).filter(|&pid| pid != 0).collect();
+            let mut pids: Vec<_> = windows.iter().map(|&hwnd| windows_index.pid_of(hwnd)).filter(|&pid| pid != 0).collect();
             pids.sort_unstable();
             pids.dedup();
             let owner = pids.first().copied().filter(|_| pids.len() == 1);
@@ -473,7 +503,7 @@ pub(super) fn active_registrations(
             };
             // 同路径的多开进程可能共用一条 UID 设置，Shell 通过回调 HWND 区分实际图标。
             let callbacks: Vec<_> = windows.iter().filter_map(|&hwnd| {
-                let pid = window_pid(hwnd);
+                let pid = windows_index.pid_of(hwnd);
                 let rect = active_rect(hwnd, uid, GUID::zeroed())?;
                 let handle = hwnd.0 as isize;
                 (pid != 0 && seen.insert((handle, u128::from(uid)))).then_some(((handle, pid), rect))
@@ -482,16 +512,25 @@ pub(super) fn active_registrations(
                 continue;
             }
             active_legacy_ids.insert(id);
-            let primary = *legacy_owners.entry(id).or_insert_with(|| {
-                // 首次扫描已存在多个实例时，将原固定项交给最早启动的实例。
+            // 原固定键跟随"仍然存活的最早实例"：记录在案的 primary 一旦退出（多开实例被关掉一个），
+            // 必须从当前存活的回调里重新选举，否则原固定键会指向已死实例，点击只能走溢出面板慢路径。
+            let elect = || {
                 if callbacks.len() == 1 {
                     return callbacks[0].0;
                 }
                 callbacks.iter().map(|&(owner, _)| owner)
                     .min_by_key(|&(hwnd, pid)| (process_started_at(pid), pid, hwnd)).unwrap()
-            });
+            };
+            let primary = match legacy_owners.get(&id).copied() {
+                Some(existing) if callbacks.iter().any(|&(owner, _)| owner == existing) => existing,
+                _ => {
+                    let elected = elect();
+                    legacy_owners.insert(id, elected);
+                    elected
+                }
+            };
             callbacks.into_iter().map(|(owner @ (hwnd, pid), rect)| {
-                // 首个实例退出后保留原固定键的归属，直到这组回调全部注销。
+                // 首个实例退出后原固定键改绑到存活实例，直到这组回调全部注销。
                 let key = legacy_icon_id(id, primary, owner);
                 (key, rect, vec![pid], Some(pid), (hwnd, uid, GUID::zeroed()))
             }).collect()

@@ -451,7 +451,7 @@ pub fn spawn_seed(target: HWND, cache: Arc<TrayIconCache>) -> bool {
         let generation = bump_generation();
         let registered = with_com(|| {
             let tray = primary_taskbar()?;
-            read_registrations(tray, &cache, generation, || false)
+            read_registrations(tray, &cache, generation, || false, None)
         }).flatten();
         post_result(HWND(target as *mut _), WM_APP_TRAY_SEED, TraySnapshot {
             registered: registrations_as_items(registered.as_deref()),
@@ -479,7 +479,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             } else {
                 None
             }
-            .or_else(|| read_registrations(tray, &cache, generation, stop));
+            .or_else(|| read_registrations(tray, &cache, generation, stop, None));
             if stop() {
                 return TraySnapshot { canceled: true, ..Default::default() };
             }
@@ -610,6 +610,20 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
     spawn.is_ok()
 }
 
+/// 单次托盘点击的总时长上限：超出后不再探索溢出面板等慢路径，按当前最优候选派发。
+const CLICK_BUDGET: Duration = Duration::from_millis(1500);
+/// 单阶段耗时超过该值才写日志，避免正常点击刷屏。
+const CLICK_STAGE_LOG_MS: u128 = 200;
+/// 整次点击耗时超过该值才写日志。
+const CLICK_TOTAL_LOG_MS: u128 = 800;
+
+/// 记录点击阶段耗时：只有超过阈值才落盘，用于定位残余慢点而不刷屏。
+fn log_click_stage(stage: &str, elapsed: Duration) {
+    if elapsed.as_millis() > CLICK_STAGE_LOG_MS {
+        crate::log::log(&format!("托盘点击阶段 {stage} 耗时 {}ms", elapsed.as_millis()));
+    }
+}
+
 /// 按刚刚扫描到的原生按钮执行点击，并把临时显示期间看到的图标同步给顶部栏。
 pub fn spawn_invocation(
     target: HWND,
@@ -618,15 +632,21 @@ pub fn spawn_invocation(
     peek: Option<TrayPeek>,
     cache: Arc<TrayIconCache>,
     cover: CoverContext,
+    cancel: Option<Arc<CancelSignal>>,
 ) -> bool {
     let target = target.0 as isize;
     thread::Builder::new().name("tray-click".into()).spawn(move || {
+        let started = Instant::now();
         let result = match request {
-            TrayTarget::Shelf(item) => invoke_item(item, anchor, peek, &cache, cover, None, true),
+            TrayTarget::Shelf(item) => invoke_item(item, anchor, peek, &cache, cover, None, true, cancel.as_deref()),
             TrayTarget::Dock { exe, recent_window } => {
-                invoke_dock_tray(&exe, recent_window, peek, &cache, cover)
+                invoke_dock_tray(&exe, recent_window, peek, &cache, cover, cancel.as_deref())
             }
         };
+        let elapsed = started.elapsed();
+        if elapsed.as_millis() > CLICK_TOTAL_LOG_MS {
+            crate::log::log(&format!("托盘点击总耗时 {}ms", elapsed.as_millis()));
+        }
         post_result(HWND(target as *mut _), WM_APP_TRAY_INVOKED, result);
     }).is_ok()
 }
@@ -634,9 +654,14 @@ pub fn spawn_invocation(
 /// Dock 的后台检查无需先显示任务栏。只有确认存在原生图标时才借用任务栏执行点击。
 fn invoke_dock_tray(
     exe: &str, recent: Option<(isize, u32)>, peek: Option<TrayPeek>, cache: &TrayIconCache, cover: CoverContext,
+    cancel: Option<&CancelSignal>,
 ) -> TrayInvocation {
     let generation = bump_generation();
-    let registered = with_com(|| read_registrations(primary_taskbar()?, cache, generation, || false)).flatten();
+    // Dock 侧必须先确认存在原生图标才能点击，扫描只允许被显式取消打断。
+    let stop = || cancel.is_some_and(CancelSignal::is_canceled);
+    let scan_started = Instant::now();
+    let registered = with_com(|| read_registrations(primary_taskbar()?, cache, generation, stop, None)).flatten();
+    log_click_stage("注册扫描", scan_started.elapsed());
     let snapshot = TraySnapshot { registered: registrations_as_items(registered.as_deref()), generation, ..Default::default() };
     let Some(entries) = snapshot.registered.as_deref() else {
         return TrayInvocation { outcome: TrayOutcome::Unavailable, snapshot, menu: None };
@@ -657,7 +682,7 @@ fn invoke_dock_tray(
             return TrayInvocation { outcome: TrayOutcome::DockHiddenWindow(handle, pid), snapshot, menu: None };
         }
     }
-    let mut result = invoke_item(item.clone(), None, peek, cache, cover, registered, false);
+    let mut result = invoke_item(item.clone(), None, peek, cache, cover, registered, false, cancel);
     if result.snapshot.registered.is_none() {
         result.snapshot.registered = snapshot.registered;
         result.snapshot.generation = result.snapshot.generation.max(generation);
@@ -668,8 +693,9 @@ fn invoke_dock_tray(
 fn invoke_item(
     item: TrayItem, anchor: Option<RECT>, peek: Option<TrayPeek>, cache: &TrayIconCache,
     cover: CoverContext, registered: Option<Arc<[Registration]>>, toggle_window: bool,
+    cancel: Option<&CancelSignal>,
 ) -> TrayInvocation {
-    let (ordinary_window, snapshot, menu) = with_uia(|uia| invoke(uia, &item, anchor, peek, cache, cover, registered, toggle_window))
+    let (ordinary_window, snapshot, menu) = with_uia(|uia| invoke(uia, &item, anchor, peek, cache, cover, registered, toggle_window, cancel))
         .unwrap_or_else(|| (item.uia_key.is_none(), TraySnapshot::default(), None));
     let outcome = if ordinary_window { TrayOutcome::Window(item) } else { TrayOutcome::Native(item) };
     TrayInvocation { outcome, snapshot, menu }
@@ -937,11 +963,26 @@ fn registration_item(entry: &Registration) -> TrayItem {
     }
 }
 
-fn read_registrations(tray: HWND, cache: &TrayIconCache, generation: u64, canceled: impl Fn() -> bool) -> Option<Arc<[Registration]>> {
+fn read_registrations(
+    tray: HWND,
+    cache: &TrayIconCache,
+    generation: u64,
+    canceled: impl Fn() -> bool,
+    windows_index: Option<&tray_registry::WindowIndex>,
+) -> Option<Arc<[Registration]>> {
     let mut legacy_owners = cache.legacy_owners.lock().unwrap_or_else(|error| error.into_inner());
     let mut next_owners = legacy_owners.clone();
+    let owned_index;
+    let windows_index = match windows_index {
+        Some(index) => index,
+        None => {
+            owned_index = tray_registry::WindowIndex::capture();
+            &owned_index
+        }
+    };
     let mut registered = tray_registry::active_registrations(
         tray,
+        windows_index,
         &mut next_owners,
         |id, snap_hash| cache.snapshot_unchanged(id, snap_hash),
         canceled,
@@ -1831,13 +1872,32 @@ fn wait_until_timeout(cancel: Option<&CancelSignal>, timeout: Duration, test: im
     }
 }
 
+/// 注册项命中规则：归属进程精确命中优先；否则该注册项只剩唯一候选时按注册项兜底。
+///
+/// 多开实例关掉一个后，固定项记录的归属进程可能已经失效，此时若直接判为"找不到目标"，
+/// 就会掉进"展开原生溢出面板再枚举"的慢路径，点击因此明显变慢。
+fn pick_registered_candidate<T>(
+    candidates: impl Iterator<Item = (T, Option<u32>)> + Clone,
+    owner_pid: Option<u32>,
+) -> Option<T> {
+    let exact = candidates.clone().find(|(_, pid)| owner_pid.is_none_or(|expected| *pid == Some(expected)));
+    if exact.is_some() {
+        return exact.map(|(found, _)| found);
+    }
+    let mut rest = candidates;
+    rest.next().map(|(found, _)| found).filter(|_| rest.next().is_none())
+}
+
 fn find_target<'a>(
     item: &TrayItem,
     buttons: impl Iterator<Item = &'a NativeButton> + Clone,
 ) -> Option<&'a NativeButton> {
     if let Some(id) = item.registration {
-        return buttons.filter(|button| button.item.registration == Some(id)
-            && item.owner_pid.is_none_or(|pid| button.item.owner_pid == Some(pid))).next();
+        return pick_registered_candidate(
+            buttons.filter(|button| button.item.registration == Some(id))
+                .map(|button| (button, button.item.owner_pid)),
+            item.owner_pid,
+        );
     }
     if let Some(key) = item.uia_key.as_deref() {
         let mut matches = buttons.clone().filter(|button| {
@@ -1963,11 +2023,20 @@ fn invoke(
     cover_ctx: CoverContext,
     registered: Option<Arc<[Registration]>>,
     toggle_window: bool,
+    cancel: Option<&CancelSignal>,
 ) -> (bool, TraySnapshot, Option<isize>) {
     let Some(tray) = primary_taskbar() else { return (item.uia_key.is_none(), TraySnapshot::default(), None) };
     let right = anchor.is_some();
     let generation = bump_generation();
     let pid = crate::taskbar::window_pid(tray);
+    // 整次点击共享一份窗口索引：注册扫描与后续的进程归属兜底都不再重复全量枚举。
+    let windows_index = std::cell::OnceCell::new();
+    let index = || windows_index.get_or_init(tray_registry::WindowIndex::capture);
+    let deadline = Instant::now() + CLICK_BUDGET;
+    let over_budget = || cancel.is_some_and(CancelSignal::is_canceled) || Instant::now() >= deadline;
+    // 注册扫描只允许被"用户再次点击"显式打断：若按总预算中断，扫描半途而废会让点击直接落空。
+    let scan_stop = || cancel.is_some_and(CancelSignal::is_canceled);
+    let scan_started = Instant::now();
     let registered = registered.or_else(|| {
         let cached = cache.registrations.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
             .filter(|(owner, _, _, _)| *owner == pid).map(|(_, _, _, entries)| entries.clone());
@@ -1978,12 +2047,14 @@ fn invoke(
                 })
             })
         }))
-    }).or_else(|| read_registrations(tray, cache, generation, || false));
+    }).or_else(|| read_registrations(tray, cache, generation, scan_stop, Some(index())));
+    log_click_stage("注册扫描", scan_started.elapsed());
     if right {
         // 顶部栏在按下时收到点击，交接前等待物理右键释放，避免释放消息关掉原生菜单。
         wait_until(|| unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) >= 0 });
     }
     let foreground = unsafe { GetForegroundWindow() };
+    let reveal_started = Instant::now();
     let mut reveal = if let Some(peek) = peek {
         let Some(reveal) = TrayReveal::start(peek, true, true, cover_ctx.clone(), None) else {
             return (false, TraySnapshot::default(), None);
@@ -1997,12 +2068,14 @@ fn invoke(
     if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
         cover.sync_zorder();
     }
+    let enum_started = Instant::now();
     let mut buttons = scan_buttons(uia, tray);
     let revealed = buttons.0.as_ref().is_none_or(Vec::is_empty) || (right && reveal.is_some());
     if revealed {
         // Win+B 让 Explorer 展开自动隐藏的任务栏。
         send_chord(VK_LWIN, VK_B);
-        buttons = wait_for_buttons(uia, tray, Duration::from_millis(500), None, |main, _| {
+        let remain = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
+        buttons = wait_for_buttons(uia, tray, remain, cancel, |main, _| {
             main.is_some_and(|buttons| !buttons.is_empty())
         });
         if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
@@ -2019,8 +2092,12 @@ fn invoke(
             cache.record_learned_tips(buttons);
         }
     }
+    log_click_stage("借用任务栏并枚举按钮", enum_started.elapsed());
+    log_click_stage("借用任务栏", reveal_started.elapsed());
     let mut opened_overflow = None;
-    if find_target(item, main.iter().flatten().chain(overflow.iter().flatten())).is_none()
+    // 展开原生溢出面板是最慢的一段：超出总预算后直接放弃，按当前最优候选派发。
+    if !over_budget()
+        && find_target(item, main.iter().flatten().chain(overflow.iter().flatten())).is_none()
         && overflow.as_ref().is_none_or(Vec::is_empty)
     {
         // 溢出列表只有展开时才发布 UIA 元素，使用原生箭头打开并重新枚举。
@@ -2031,12 +2108,18 @@ fn invoke(
         }
         // 后台曾无焦点借用面板时，第一次调用箭头可能只清理 Explorer 的旧展开状态。
         for attempt in 0..2 {
+            if over_budget() {
+                break;
+            }
             if !overflow_chevron(uia, tray).is_some_and(|chevron| invoke_element(&chevron)) {
                 break;
             }
             let expected = registered.as_ref().map_or(1, |entries| entries.iter().filter(|entry| entry.overflow).count().max(1));
             let registration = registered.as_deref().and_then(|entries| entries.iter().find(|entry| Some(entry.id) == item.registration));
-            (main, overflow) = wait_for_buttons(uia, tray, Duration::from_millis(if attempt == 0 { 290 } else { 500 }), None, |_, overflow| {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(if attempt == 0 { 290 } else { 500 }));
+            (main, overflow) = wait_for_buttons(uia, tray, wait, cancel, |_, overflow| {
                 overflow.is_some_and(|buttons| {
                     // 动画中 Shell 的实际槽位与 UIA 坐标可能差一整行，等两者对齐后再派发。
                     if let Some(rect) = registration.and_then(Registration::live_rect) {
@@ -2108,7 +2191,7 @@ fn invoke(
         }
         if granted.is_empty() {
             if let Some(exe) = item.app_exe.as_deref() {
-                granted.extend(tray_registry::exe_pids(exe));
+                granted.extend(index().exe_pids(exe));
             }
         }
         for owner_pid in granted {
@@ -2117,11 +2200,12 @@ fn invoke(
             }
         }
     }
+    let dispatch_started = Instant::now();
     let invoked = clicked_overflow || target.is_some_and(|button| {
         let Some(anchor) = anchor else { return click_button(button, false).0 };
         let exe_hint = item.app_exe.as_deref().or(button.item.app_exe.as_deref());
         let fallback_pids = if button.owner_pids.is_empty() {
-            exe_hint.map(tray_registry::exe_pids).unwrap_or_default()
+            exe_hint.map(|exe| index().exe_pids(exe)).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -2170,6 +2254,7 @@ fn invoke(
         }
         opened.dispatched
     });
+    log_click_stage("派发点击", dispatch_started.elapsed());
     // 左键已交给 Windows：先等目标应用接管前台，再撤掉借用面板。
     // 任务栏显隐瞬间 Explorer 可能短暂接管前台，过早撤掉遮罩会与目标应用的夺焦竞争。
     let pending_reveal = if !right { reveal.take() } else { None };
@@ -2178,12 +2263,15 @@ fn invoke(
             // 左键后留出应用更新通知图标的时间。
             thread::sleep(Duration::from_millis(180));
             let learn_window = dispatch_from_shell && item.registration.is_some() && item.app_exe.is_some();
+            let wait_started = Instant::now();
             if reactivating_foreground || learn_window {
-                wait_until(|| {
+                let remain = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
+                let _ = wait_until_timeout(cancel, remain, || {
                     let active = unsafe { GetForegroundWindow() };
                     !active.0.is_null() && crate::taskbar::window_pid(active) != pid
                 });
             }
+            log_click_stage("等待目标接管前台", wait_started.elapsed());
             // Explorer 交回前台后核对实际应用与回调进程，记住本次真正恢复的窗口。
             if learn_window {
                 let active = unsafe { GetForegroundWindow() };
@@ -2278,6 +2366,30 @@ pub fn icons_look_same(a: &IconPixels, b: &IconPixels) -> bool {
     changed_pixels <= (pixel_count / 100).max(1) && total_diff < pixel_count * 2
 }
 
+/// 当前像素相对基线的偏差度量：明显变化的像素占比（0.0~1.0），仅用于日志核对误闪来源。
+pub fn icon_deviation_ratio(a: &IconPixels, b: &IconPixels) -> f32 {
+    if a.w != b.w || a.h != b.h {
+        return 1.0;
+    }
+    let pixel_count = (a.w as usize).saturating_mul(a.h as usize);
+    let len = pixel_count.saturating_mul(4);
+    if pixel_count == 0 || a.px.len() < len || b.px.len() < len {
+        return 1.0;
+    }
+    let changed = a.px[..len]
+        .chunks_exact(4)
+        .zip(b.px[..len].chunks_exact(4))
+        .filter(|(pa, pb)| {
+            let diff = pa[0].abs_diff(pb[0]) as u16
+                + pa[1].abs_diff(pb[1]) as u16
+                + pa[2].abs_diff(pb[2]) as u16
+                + pa[3].abs_diff(pb[3]) as u16;
+            diff >= 48
+        })
+        .count();
+    changed as f32 / pixel_count as f32
+}
+
 /// 注册缓存有效期：常规非溢出轮询复用该缓存，避免每次都枚举全部进程与解码注册表图标。
 const REGISTRATION_CACHE_TTL: Duration = Duration::from_secs(4);
 /// 实时抓图超过这么久没有成功抓取过，判定抓图路径失效，允许注册表快照覆盖。
@@ -2309,6 +2421,8 @@ pub struct TrayIconCache {
     live_written_at: Mutex<HashMap<String, Instant>>,
     /// 每个缓存键连续"抓图成功但像素未变"的次数。
     live_same_frame: Mutex<HashMap<String, u32>>,
+    /// 每个缓存键最近一次实时抓图的像素哈希与"连续相同帧"次数，用于基线学习的稳定性门禁。
+    live_stable: Mutex<HashMap<String, (u64, u32)>>,
     /// 收到过图标更新事件、等待抓图跟上的键（值为标记时刻，过期后不再怀疑）。
     suspect_keys: Mutex<HashMap<String, Instant>>,
     /// 每个缓存键的常态图标基线，用于判定图标当前是否处于提醒态。
@@ -2341,6 +2455,7 @@ impl Default for TrayIconCache {
             registry_hashes: Default::default(),
             live_written_at: Default::default(),
             live_same_frame: Default::default(),
+            live_stable: Default::default(),
             suspect_keys: Default::default(),
             baselines: Default::default(),
             active_reg_ids: Default::default(),
@@ -2523,6 +2638,10 @@ impl TrayIconCache {
     fn insert_with_source(&self, key: &str, px: IconPixels, generation: u64, source: IconSource) -> bool {
         let hash = fnv1a64(&px.px);
         let cost = px.px.len() + 64;
+        if source == IconSource::Live {
+            // 稳定性计数必须覆盖"像素未变"的重复抓图，因此要在任何早退之前记录。
+            self.note_live_frame(key, hash);
+        }
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = map.get_mut(key) {
             if cur.1 > generation {
@@ -2578,6 +2697,7 @@ impl TrayIconCache {
         self.registry_hashes.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         self.live_written_at.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         self.live_same_frame.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.live_stable.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         self.suspect_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         // 基线持有完整像素克隆，必须一并释放，否则随历史图标单调增长。
         self.baselines.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
@@ -2590,6 +2710,28 @@ impl TrayIconCache {
     /// 从而放行陈旧的注册表快照覆盖实时画面。
     fn note_live_write(&self, key: &str) {
         self.live_written_at.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), Instant::now());
+    }
+
+    /// 记录一次实时抓图的像素哈希，累计"连续相同帧"次数。
+    ///
+    /// 基线学习要求图标已经稳定（连续两帧一致），避免把还在变化的过渡帧学成常态。
+    fn note_live_frame(&self, key: &str, hash: u64) {
+        let mut frames = self.live_stable.lock().unwrap_or_else(|e| e.into_inner());
+        match frames.get_mut(key) {
+            Some(entry) if entry.0 == hash => entry.1 = entry.1.saturating_add(1),
+            _ => {
+                frames.insert(key.to_string(), (hash, 1));
+            }
+        }
+    }
+
+    /// 该键最近连续多少次实时抓图的像素完全一致。
+    fn live_stable_frames(&self, key: &str) -> u32 {
+        self.live_stable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .map_or(0, |(_, count)| *count)
     }
 
     /// 实时抓图是否已失效：超过 `LIVE_STALE` 没有成功抓取过。
@@ -2616,26 +2758,62 @@ impl TrayIconCache {
     /// 把该键当前缓存的像素学习为常态基线（应用稳定在前台后调用），优先于注册表快照。
     ///
     /// 只学习实时抓图结果：注册表快照可能是陈旧的离线图标，学成基线会永久错误。
+    /// 另外两道门禁避免把"提醒态"学成常态：
+    /// * 该键正处于提醒态时不学习；
+    /// * 最近连续两次实时抓图像素必须一致（图标还在变化时学到的基线不可信）。
     pub fn learn_baseline(&self, key: &str) -> bool {
         if !self.is_live(key) {
             return false;
         }
+        if self.is_flashing(key) {
+            return false;
+        }
+        if self.live_stable_frames(key) < 2 {
+            return false;
+        }
         let Some(pixels) = self.get(key) else { return false };
-        self.baselines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string(), Baseline { pixels, learned: true });
+        {
+            let mut baselines = self.baselines.lock().unwrap_or_else(|e| e.into_inner());
+            baselines.insert(key.to_string(), Baseline { pixels, learned: true });
+        }
+        // 基线已刷新，残留的偏差确认计数必须清零，否则下一轮会立刻放行起闪。
+        // 注意不能与 baselines 同持：`sync_active_ids` 是 attention → baselines 的顺序。
+        self.attention.lock().unwrap_or_else(|e| e.into_inner()).reset_confirm(key);
         true
     }
 
     /// 当前缓存像素相对常态基线的状态。
+    ///
+    /// 只有**同源的实时基线**才参与判定：注册表 `IconSnapshot` 与实时抓图不是同一渲染产物，
+    /// 拿它当基线会把常态图标判成提醒态，这是红点误闪的直接来源。
     pub fn classify_icon(&self, key: &str) -> IconState {
         // 必须先取出基线并释放锁再读缓存：`insert_with_source` 是 inner → baselines，
         // 这里反过来会构成 AB-BA 死锁（工作线程写图标时主线程正在判定）。
         let baseline = self.baselines.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned();
         let Some(baseline) = baseline else { return IconState::Unknown };
+        if !baseline.learned {
+            return IconState::Unknown;
+        }
         let Some(current) = self.get(key) else { return IconState::Unknown };
         if icons_look_same(&baseline.pixels, &current) { IconState::Normal } else { IconState::Alert }
+    }
+
+    /// 记录一次"当前像素偏离常态"的观测，返回本次是否允许进入提醒态。
+    pub fn confirm_alert(&self, key: &str) -> bool {
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).confirm_alert(key)
+    }
+
+    /// 观察到常态或用户已读时清零该键的确认计数。
+    pub fn reset_alert_confirm(&self, key: &str) {
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).reset_confirm(key);
+    }
+
+    /// 该键基线的来源与当前像素偏差，仅用于日志核对误闪来源。
+    pub fn baseline_debug(&self, key: &str) -> Option<(&'static str, f32)> {
+        let baseline = self.baselines.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()?;
+        let current = self.get(key)?;
+        let source = if baseline.learned { "实时学习" } else { "注册表快照" };
+        Some((source, icon_deviation_ratio(&baseline.pixels, &current)))
     }
 
     /// 写入静态注册快照或常规图标并在像素哈希变化时返回 true，避免重复触发重绘。
@@ -3540,16 +3718,18 @@ mod tests {
         cache.insert_live_if_changed(key, normal.clone(), 1);
         assert_eq!(cache.classify_icon(key), IconState::Unknown);
 
-        // 学习当前图标为常态基线后，一致即已读。
+        // 学习当前图标为常态基线后，一致即已读（基线学习要求连续两帧稳定）。
+        assert!(!cache.learn_baseline(key), "图标尚未稳定时不学习基线");
+        assert!(!cache.insert_live_if_changed(key, normal.clone(), 2));
         assert!(cache.learn_baseline(key));
         assert_eq!(cache.classify_icon(key), IconState::Normal);
 
         // 图标换成提醒态：与基线不同即提醒。
-        assert!(cache.insert_live_if_changed(key, avatar.clone(), 2));
+        assert!(cache.insert_live_if_changed(key, avatar.clone(), 3));
         assert_eq!(cache.classify_icon(key), IconState::Alert);
 
         // 图标改回常态：立即回到已读。
-        assert!(cache.insert_live_if_changed(key, normal.clone(), 3));
+        assert!(cache.insert_live_if_changed(key, normal.clone(), 4));
         assert_eq!(cache.classify_icon(key), IconState::Normal);
     }
 
@@ -3561,14 +3741,65 @@ mod tests {
         let learned = solid_icon_32([20, 20, 20, 255]);
 
         cache.insert_if_changed(key, registry.clone(), 1);
-        assert_eq!(cache.classify_icon(key), IconState::Normal);
+        // 注册表快照不是判定基线：不同源的像素不能互相比较。
+        assert_eq!(cache.classify_icon(key), IconState::Unknown);
         // 动态学习值优先于注册表快照。
-        cache.insert_live_if_changed(key, learned.clone(), 2);
+        assert!(cache.insert_live_if_changed(key, learned.clone(), 2));
+        assert!(!cache.insert_live_if_changed(key, learned.clone(), 3));
         assert!(cache.learn_baseline(key));
         assert_eq!(cache.classify_icon(key), IconState::Normal);
         // 注册表快照不得覆盖已学习的基线。
-        assert!(!cache.insert_if_changed(key, registry.clone(), 3));
+        assert!(!cache.insert_if_changed(key, registry.clone(), 4));
         assert_eq!(cache.classify_icon(key), IconState::Normal);
+    }
+
+    #[test]
+    fn a_registry_baseline_never_raises_attention() {
+        let cache = TrayIconCache::default();
+        let key = "tray:305";
+        let registry = solid_icon_32([90, 90, 90, 255]);
+        let live = solid_icon_32([30, 175, 65, 255]);
+
+        cache.insert_if_changed(key, registry.clone(), 1);
+        cache.insert_live_if_changed(key, live.clone(), 2);
+        // 实时画面与注册表快照不同，但快照不参与判定，不能因此起闪。
+        assert_eq!(cache.classify_icon(key), IconState::Unknown);
+    }
+
+    #[test]
+    fn baseline_is_not_learned_while_the_icon_is_alerting() {
+        let cache = TrayIconCache::default();
+        let key = "tray:306";
+        let normal = solid_icon_32([30, 175, 65, 255]);
+        let avatar = solid_icon_32([200, 40, 40, 255]);
+
+        cache.insert_live_if_changed(key, avatar.clone(), 1);
+        assert!(!cache.insert_live_if_changed(key, avatar.clone(), 2));
+        // 提醒态下学习会把角标当成常态，之后常态图标反而被判为提醒。
+        cache.raise_attention(key, Some(7), crate::attention::AttentionReason::IconUpdate);
+        assert!(!cache.learn_baseline(key));
+        cache.stop_flash(key);
+        assert!(cache.learn_baseline(key));
+        assert_eq!(cache.classify_icon(key), IconState::Normal);
+        assert!(cache.insert_live_if_changed(key, normal.clone(), 3));
+        assert_eq!(cache.classify_icon(key), IconState::Alert);
+    }
+
+    #[test]
+    fn registered_candidates_fall_back_to_the_only_surviving_instance() {
+        // 归属进程精确命中优先。
+        let exact = [(1u32, Some(10u32)), (2, Some(20))];
+        assert_eq!(pick_registered_candidate(exact.iter().copied(), Some(20)), Some(2));
+        // 多开实例关掉一个后归属失效：该注册项只剩唯一候选时按注册项兜底。
+        let survivor = [(2u32, Some(20u32))];
+        assert_eq!(pick_registered_candidate(survivor.iter().copied(), Some(10)), Some(2));
+        // 仍有多个候选且归属都不匹配时不能乱猜。
+        let ambiguous = [(1u32, Some(10u32)), (2, Some(20))];
+        assert_eq!(pick_registered_candidate(ambiguous.iter().copied(), Some(30)), None);
+        // 归属未知时任意候选都算精确命中。
+        assert_eq!(pick_registered_candidate(survivor.iter().copied(), None), Some(2));
+        let empty: [(u32, Option<u32>); 0] = [];
+        assert_eq!(pick_registered_candidate(empty.iter().copied(), Some(10)), None);
     }
 
     #[test]
@@ -3615,7 +3846,7 @@ mod tests {
         cache.insert_if_changed(key, registry.clone(), 1);
         // 只有实时抓图才能学成基线，避免把陈旧的离线图标当成常态。
         assert!(!cache.learn_baseline(key));
-        assert_eq!(cache.classify_icon(key), IconState::Normal);
+        assert_eq!(cache.classify_icon(key), IconState::Unknown);
     }
 
     #[test]
