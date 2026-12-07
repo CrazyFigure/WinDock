@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod attention;
 mod config;
 mod dock;
 mod guard;

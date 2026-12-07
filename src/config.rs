@@ -164,6 +164,16 @@ pub struct TopbarCfg {
     pub brightness_status_migrated: bool,
     pub pinned_tray_keys: Vec<String>,
     pub fullscreen_yield: bool,
+    /// 托盘提醒（闪烁）总开关。
+    #[serde(default = "default_true")]
+    pub tray_attention: bool,
+    /// 事件完全缺失时的安全过期时长（秒），避免永久闪烁。
+    #[serde(default = "default_attention_safety_secs")]
+    pub tray_attention_safety_secs: u64,
+}
+
+fn default_attention_safety_secs() -> u64 {
+    90
 }
 
 impl Default for TopbarCfg {
@@ -181,6 +191,8 @@ impl Default for TopbarCfg {
             brightness_status_migrated: false,
             pinned_tray_keys: Vec::new(),
             fullscreen_yield: true,
+            tray_attention: true,
+            tray_attention_safety_secs: default_attention_safety_secs(),
         }
     }
 }
@@ -196,6 +208,7 @@ impl TopbarCfg {
             self.clock_format = "M月d日 E HH:mm".into();
         }
         self.status_items.retain(|s| matches!(s.as_str(), "ime" | "network" | "volume" | "brightness" | "battery"));
+        self.tray_attention_safety_secs = self.tray_attention_safety_secs.clamp(10, 600);
         // 旧版配置未包含顶部栏亮度按钮时自动补齐到音量与电量之间
         if !self.brightness_status_migrated {
             self.brightness_status_migrated = true;

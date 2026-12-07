@@ -1105,7 +1105,7 @@ mod tests {
             overflow: false,
             app_exe: None,
             owner_pid: None,
-            app_hwnds: Vec::new(),
+            app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
         bar.tray_items = vec![mk_item("a"), mk_item("b"), mk_item("c")];
         // topbar.layout 按 pinned.iter().rev() 从右往左排，因此 pinned=["a","b","c"] 时屏幕从左到右正好为 ["a","b","c"]

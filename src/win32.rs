@@ -337,16 +337,79 @@ pub fn window_rect(hwnd: HWND) -> Option<RECT> {
     Some(r)
 }
 
-/// 把前台窗口切到指定窗口（绕过前台锁定的常见技巧：先按一下 Alt）。
-pub fn bring_to_front(hwnd: HWND) {
-    unsafe {
-        use windows::Win32::UI::Input::KeyboardAndMouse::*;
-        let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-        if fg != hwnd {
-            keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+/// 找出当前 Z 序最上层的可见普通应用窗口。
+///
+/// 上层窗口最小化或销毁后，下层应用会露出来但不一定成为前台，
+/// 需要按 Z 序重新确认"用户此刻看得到哪个应用"。
+pub fn topmost_visible_app_window() -> Option<HWND> {
+    unsafe extern "system" fn scan(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let slot = lparam.0 as *mut Option<HWND>;
+        if crate::monitor::is_restorable_app_window(hwnd) {
+            // EnumWindows 按 Z 序从最上层开始枚举，命中第一个即可停止。
+            unsafe { *slot = Some(hwnd) };
+            return BOOL(0);
         }
+        BOOL(1)
+    }
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
+            Some(scan),
+            LPARAM(&mut found as *mut Option<HWND> as isize),
+        );
+    }
+    found
+}
+
+/// 把前台窗口切到指定窗口，返回是否最终成功。
+///
+/// 依次尝试：Alt 假按键绕过前台锁 → 临时挂接前台/目标线程输入队列 → `HWND_TOP` 兜底，
+/// 并做有限次带短延迟的重试。WinDock 自身窗口都是 `WS_EX_NOACTIVATE`，
+/// 目标应用往往不是"最后输入接收进程"，单次 `SetForegroundWindow` 经常被前台锁拒绝。
+pub fn bring_to_front(hwnd: HWND) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            // 目标窗口无响应时任何同步调用都会把本线程拖死，直接放弃。
+            return false;
+        }
+        for attempt in 0..2 {
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            // 第一手段：Alt 假按键让系统认为用户刚有输入，解除前台锁。
+            keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+            let _ = SetForegroundWindow(hwnd);
+            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            // 第二手段：临时把本线程输入队列挂到目标线程上，等价于"用户刚操作过本进程"。
+            let target_thread = GetWindowThreadProcessId(hwnd, None);
+            let self_thread = GetCurrentThreadId();
+            let attached = target_thread != 0
+                && target_thread != self_thread
+                && AttachThreadInput(self_thread, target_thread, true).as_bool();
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(self_thread, target_thread, false);
+            }
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            // HWND_TOP 兜底只提升 Z 序，不留下 TOPMOST，也不抢焦点。
+            let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if GetForegroundWindow() == hwnd || attempt == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        GetForegroundWindow() == hwnd
     }
 }
 

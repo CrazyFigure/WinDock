@@ -10,7 +10,7 @@ use windows::Win32::UI::Shell::{
     FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_NOASYNC,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, ShowWindowAsync, SC_MINIMIZE, SC_RESTORE,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, ShowWindowAsync, SC_MINIMIZE, SC_RESTORE,
     SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_SYSCOMMAND,
 };
 
@@ -345,13 +345,23 @@ fn change_window_state(hwnd: HWND, state: SHOW_WINDOW_CMD, command: u32) {
 }
 
 /// 激活有效窗口，最小化时先请求还原。
+///
+/// 还原请求是异步的，窗口尚未真正脱离最小化状态时 `SetForegroundWindow` 会被系统拒绝，
+/// 因此这里轮询等待窗口可见且非最小化后再夺焦。
 pub fn activate_window(hwnd: HWND) {
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
             return;
         }
         if IsIconic(hwnd).as_bool() {
             change_window_state(hwnd, SW_RESTORE, SC_RESTORE);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+            while std::time::Instant::now() < deadline {
+                if !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
         }
     }
     bring_to_front(hwnd);

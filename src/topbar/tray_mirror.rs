@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG,
     SW_SHOWNOACTIVATE, WM_GETICON,
 };
+use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW};
 
 use crate::ui::{DibTarget, IconPixels};
 use crate::win32::fnv1a64;
@@ -44,8 +45,6 @@ pub const WM_APP_TRAY_ITEMS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_A
 pub const WM_APP_LIVE_ICON_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 56;
 pub const WM_APP_TRAY_INVOKED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 57;
 pub const WM_APP_TRAY_SEED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 58;
-/// 采样线程发现固定图标的画面变化，直接通知顶部栏重绘。
-pub const WM_APP_TRAY_FLASH_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 65;
 
 /// 收纳项只保存可跨线程传递的标识，点击时重新定位当前的原生控件。
 #[derive(Clone, PartialEq, Eq)]
@@ -63,6 +62,19 @@ pub struct TrayItem {
     /// 已确认的回调窗口进程。GUID 图标不一定能从 Shell 查询到进程。
     pub owner_pid: Option<u32>,
     pub app_hwnds: Vec<isize>,
+    /// 注册项的回调窗口句柄（旧式 UID 图标），用于区分同名多开实例。
+    pub callback_hwnd: Option<isize>,
+    /// 注册项的图标 UID（旧式 UID 图标）。
+    pub callback_uid: Option<u32>,
+    /// 注册项归属的全部进程（GUID 图标可能是多进程）。
+    pub owner_pids: Vec<u32>,
+}
+
+impl TrayItem {
+    /// 该实例是否精确归属指定窗口（回调窗口或已确认的应用窗口）。
+    pub fn belongs_to_hwnd(&self, hwnd: isize) -> bool {
+        self.callback_hwnd == Some(hwnd) || self.app_hwnds.contains(&hwnd)
+    }
 }
 
 impl TrayItem {
@@ -85,7 +97,8 @@ impl TrayItem {
     }
 }
 
-fn stable_tray_base_name(name: &str) -> &str {
+/// 去掉提示文字里的状态前后缀，只保留应用基础名。
+pub(crate) fn stable_tray_base_name(name: &str) -> &str {
     let line = name.lines().map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
     let base = line.split(" - ").next().unwrap_or(line).trim();
     if base.is_empty() { line } else { base }
@@ -149,6 +162,9 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
         app_exe: Some(app.exe.clone()),
         owner_pid: None,
         app_hwnds: app.windows.iter().map(|w| w.hwnd.0 as isize).collect(),
+        callback_hwnd: None,
+        callback_uid: None,
+        owner_pids: Vec::new(),
     }).collect();
     let app_count = items.len();
     for tray in uia_items {
@@ -309,7 +325,10 @@ impl TraySnapshot {
                     // 未打开的区域沿用上次看到的提示文字，同时更新其注册布局。
                     let item = items.iter().find(|item| item.key == fallback.key)
                         .map(|old| TrayItem { overflow: fallback.overflow, owner_pid: fallback.owner_pid,
-                            legacy_slot: fallback.legacy_slot, ..old.clone() })
+                            legacy_slot: fallback.legacy_slot,
+                            // 实例身份必须跟随注册项刷新，否则多开实例会沿用上一轮的错误归属。
+                            callback_hwnd: fallback.callback_hwnd, callback_uid: fallback.callback_uid,
+                            owner_pids: fallback.owner_pids.clone(), ..old.clone() })
                         .unwrap_or(fallback);
                     next.push(item);
                 }
@@ -371,7 +390,6 @@ pub struct TrayRefreshRequest {
     pub peek: Option<TrayPeek>,
     pub cancel: Arc<CancelSignal>,
     pub overflow: bool,
-    pub sample_flash: bool,
     pub pinned: HashSet<String>,
     pub cover: CoverContext,
 }
@@ -383,6 +401,8 @@ struct NativeButton {
     button_rect: RECT,
     image_rect: RECT,
     owner_pids: Vec<u32>,
+    /// 元素实例身份，用于提醒事件精确区分同名多开实例。
+    runtime_id: Vec<i32>,
 }
 
 const OVERFLOW_CLASSES: &[&str] = &["TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow", "Xaml_WindowedPopupClass"];
@@ -447,7 +467,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
     }
     let target = target.0 as isize;
     let spawn = thread::Builder::new().name("tray-uia".into()).spawn(move || {
-        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, sample_flash, pinned, cover: cover_ctx } = request;
+        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, pinned, cover: cover_ctx } = request;
         let stop = || cancel.is_canceled();
         let generation = bump_generation();
         let snapshot = with_uia(|uia| {
@@ -528,6 +548,28 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                 return TraySnapshot { canceled: true, ..Default::default() };
             }
             let covered = reveal.is_some();
+            // 借用被隐藏的任务栏时走 PrintWindow，它对尚未重绘的窗口会返回上一帧。
+            // 抓图前强制重绘并等待合成，避免顶部栏长期停留在旧画面。
+            if covered {
+                unsafe {
+                    let _ = RedrawWindow(
+                        tray,
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                    );
+                    let _ = DwmFlush();
+                }
+                // 分片等待并响应取消信号，避免遮罩长时间悬挂。
+                for _ in 0..4 {
+                    if cancel.wait_timeout(Duration::from_millis(10)) {
+                        break;
+                    }
+                }
+                unsafe {
+                    let _ = DwmFlush();
+                }
+            }
             let overflow_win = overflow.as_ref().and_then(|_| overflow_window(tray, true));
             let mut snapshot = collect_snapshot(
                 uia,
@@ -538,28 +580,21 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                 generation,
                 covered,
                 registered.as_deref(),
-                (!read_overflow).then_some(&pinned),
             );
-            let mut hidden = None;
             // 后台周期轮询绝不再借用/展开原生折叠面板，仅显式刷新时才允许读取未打开的溢出面板
             if read_overflow && overflow.as_ref().is_none_or(Vec::is_empty) && !stop() {
-                if let Some((popup, buttons, overflow_captured, live_changed)) = read_hidden_overflow(
+                if let Some((_popup, buttons, overflow_captured, live_changed)) = read_hidden_overflow(
                     uia, tray, registered.as_deref(), &cache, generation, cover_ctx, &cancel, read_overflow,
                 )
                 {
                     snapshot.overflow_captured |= overflow_captured;
                     snapshot.icons_changed |= live_changed;
                     snapshot.overflow = Some(buttons.iter().map(|button| button.item.clone()).collect());
-                    hidden = Some(popup);
                     overflow = Some(buttons);
                 }
             }
-            if sample_flash && !stop() {
-                let panel = hidden.as_ref().map(|popup| popup.window).or(overflow_win);
-                sample_flashing(
-                    HWND(target as *mut _), main.as_deref().unwrap_or_default(), panel.zip(overflow.as_deref()),
-                    &pinned, &cache, &cancel, generation,
-                );
+            if !stop() {
+                publish_attention_targets(main.as_deref(), overflow.as_deref(), &pinned);
             }
             if stop() {
                 snapshot.canceled = true;
@@ -737,6 +772,39 @@ fn overflow_window(tray: HWND, visible: bool) -> Option<HWND> {
     fallback
 }
 
+/// 提醒事件订阅需要覆盖的托盘窗口：主任务栏与溢出面板（隐藏时也要订阅）。
+pub(crate) fn attention_roots() -> Vec<HWND> {
+    let mut roots = Vec::new();
+    if let Some(tray) = primary_taskbar() {
+        roots.push(tray);
+        if let Some(overflow) = overflow_window(tray, false) {
+            roots.push(overflow);
+        }
+    }
+    roots
+}
+
+/// 把已固定图标的原生按钮发布给提醒子系统，用于把 UIA 事件定位到具体条目。
+fn publish_attention_targets(
+    main: Option<&[NativeButton]>,
+    overflow: Option<&[NativeButton]>,
+    pinned: &HashSet<String>,
+) {
+    let targets = main
+        .into_iter()
+        .chain(overflow)
+        .flatten()
+        .filter(|button| pinned.contains(&button.item.key))
+        .map(|button| crate::attention::Target {
+            // 绑定注册项后 name 是注册表标题，实时提示单独发布，两者都参与名称过滤。
+            name: button.item.name.clone(),
+            live_tip: button.item.native_tip.clone(),
+            runtime_id: button.runtime_id.clone(),
+        })
+        .collect();
+    crate::attention::update_targets(targets);
+}
+
 /// 只调用 Explorer 的隐藏图标箭头，避免误触输入法、快捷设置等同级控件。
 fn overflow_chevron(uia: &IUIAutomation, tray: HWND) -> Option<IUIAutomationElement> {
     unsafe {
@@ -830,9 +898,11 @@ fn enumerate_surface(
             let ordinal = ordinals.entry(base).or_default();
             let key = tray_key(&name, *ordinal);
             *ordinal += 1;
+            let runtime_id = crate::attention::element_runtime_id(&element);
             let item = TrayItem { key: key.clone(), native_tip: Some(name.clone()), name, uia_key: Some(key), registration: None, legacy_slot: None, legacy_keys: Vec::new(),
-                overflow, app_exe: None, owner_pid: None, app_hwnds: Vec::new() };
-            items.push(NativeButton { item, element, root: hwnd, button_rect, image_rect, owner_pids: Vec::new() });
+                overflow, app_exe: None, owner_pid: None, app_hwnds: Vec::new(),
+                callback_hwnd: None, callback_uid: None, owner_pids: Vec::new() };
+            items.push(NativeButton { item, element, root: hwnd, button_rect, image_rect, owner_pids: Vec::new(), runtime_id });
         }
         Some(items)
     }
@@ -847,6 +917,7 @@ fn registration_item(entry: &Registration) -> TrayItem {
             legacy_keys.push(format!("app:{}", canonical_exe_lower(exe)));
         }
     }
+    let (callback_hwnd, callback_uid, _) = entry.identity;
     TrayItem {
         key: key.clone(),
         name: entry.title().to_string(),
@@ -859,6 +930,10 @@ fn registration_item(entry: &Registration) -> TrayItem {
         app_exe,
         owner_pid: entry.owner_pid,
         app_hwnds: Vec::new(),
+        // 实例身份：同名多开实例靠回调窗口 + uid + 进程集合区分。
+        callback_hwnd: (callback_hwnd != 0).then_some(callback_hwnd),
+        callback_uid: (callback_hwnd != 0).then_some(callback_uid),
+        owner_pids: entry.pids.clone(),
     }
 }
 
@@ -1008,7 +1083,7 @@ fn read_hidden_overflow(
     }
     // 主动刷新稳定采一张全图；后台通知采样路径则先刷新一次最新图片坐标避免滑入动画坐标偏移。
     let (overflow_captured, live_changed) = if explicit {
-        capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel), None)
+        capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel))
     } else {
         refresh_button_image_rects(uia, &mut buttons);
         (false, false)
@@ -1535,7 +1610,6 @@ fn capture_overflow_buttons(
     cache: &TrayIconCache,
     generation: u64,
     cancel: Option<&CancelSignal>,
-    sampled_keys: Option<&HashSet<String>>,
 ) -> (bool, bool) {
     if buttons.is_empty() || overflow_hwnd.0.is_null() {
         return (false, false);
@@ -1602,9 +1676,6 @@ fn capture_overflow_buttons(
             completed = false;
             break;
         }
-        if sampled_keys.is_some_and(|keys| keys.contains(&button.item.key)) {
-            continue;
-        }
         let icon = button.image_rect;
         let width = icon.right - icon.left;
         let height = icon.bottom - icon.top;
@@ -1644,7 +1715,6 @@ fn collect_snapshot(
     generation: u64,
     covered: bool,
     registered: Option<&[Registration]>,
-    sampled_keys: Option<&HashSet<String>>,
 ) -> TraySnapshot {
     let mut icons_changed = false;
     let main = main.map(|buttons| {
@@ -1652,10 +1722,6 @@ fn collect_snapshot(
         buttons
             .iter()
             .map(|button| {
-                // 通知采样接管固定项，避免先把单次快照作为独立的闪烁帧绘制。
-                if sampled_keys.is_some_and(|keys| keys.contains(&button.item.key)) {
-                    return button.item.clone();
-                }
                 if let Some(pixels) = capture_button(button, covered, &mut printed)
                     .as_ref()
                     .and_then(crop_opaque)
@@ -1670,7 +1736,7 @@ fn collect_snapshot(
     });
     let mut overflow_captured = false;
     if let (Some(buttons), Some(hwnd)) = (overflow.as_deref_mut(), overflow_win) {
-        let (captured, changed) = capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None, sampled_keys);
+        let (captured, changed) = capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None);
         overflow_captured |= captured;
         icons_changed |= changed;
     }
@@ -1713,465 +1779,6 @@ fn capture_button(button: &NativeButton, covered: bool, printed: &mut Option<Opt
         }
     }
     None
-}
-
-/// 每个采样周期共用一次任务栏抓图。静止图标约 750ms 早退，活跃闪烁最长采到 1375ms。
-const FLASH_SAMPLE_STEP: Duration = Duration::from_millis(125);
-const FLASH_SAMPLE_TICKS: u32 = 11;
-/// 未观测到变化且尚未出现闪烁时的最早退步数（6 * 125ms = 750ms）。
-const FLASH_IDLE_EARLY_EXIT_TICK: u32 = 6;
-/// 活跃闪烁在复查中需连续静止达到该时长及有效帧数后才认定已停止闪烁。
-const FLASH_STOP_HOLD_MIN: Duration = Duration::from_millis(900);
-const FLASH_STOP_MIN_FRAMES: u32 = 6;
-/// 防止 125ms 采样量化低估原始切换间隔，导致在同一轮采样内刚建好的动画又被判定失效。
-#[cfg_attr(not(test), allow(dead_code))]
-const FLASH_MIN_CONFIRM_INTERVAL: Duration = Duration::from_millis(450);
-/// 顶部栏的通知图标共用半周期，第一张有效通知帧作为整组的相位起点。
-const FLASH_PHASE_MS: u32 = 500;
-/// 延长闪烁重放有效期至 12 秒，跨过 8 秒溢出冷却与用户连续操作间隙，避免断断续续。
-const FLASH_REPLAY_LIMIT: Duration = Duration::from_secs(12);
-
-#[derive(Clone)]
-struct FlashFrame {
-    pixels: IconPixels,
-    hash: u64,
-    since: Instant,
-    blank: bool,
-}
-
-/// 比较两张图标像素在视觉上是否实质一致（容忍抗锯齿边缘或半透明底色抠图造成的极少数像素微差）。
-fn pixels_similar(a: &IconPixels, b: &IconPixels) -> bool {
-    if a.w != b.w || a.h != b.h {
-        return false;
-    }
-    let pixel_count = (a.w as usize).saturating_mul(a.h as usize);
-    if pixel_count < 16 {
-        return a.px == b.px;
-    }
-    let len = pixel_count.saturating_mul(4);
-    if a.px.len() < len || b.px.len() < len {
-        return a.px == b.px;
-    }
-    let mut changed_pixels = 0usize;
-    let mut total_diff = 0usize;
-    for (pa, pb) in a.px[..len].chunks_exact(4).zip(b.px[..len].chunks_exact(4)) {
-        let diff = pa[0].abs_diff(pb[0]) as u16
-            + pa[1].abs_diff(pb[1]) as u16
-            + pa[2].abs_diff(pb[2]) as u16
-            + pa[3].abs_diff(pb[3]) as u16;
-        if diff >= 48 {
-            changed_pixels += 1;
-            total_diff += diff as usize;
-        }
-    }
-    let max_changed = (pixel_count / 100).max(1);
-    let max_total_diff = pixel_count * 2;
-    changed_pixels <= max_changed && total_diff < max_total_diff
-}
-
-/// 判断两个采样帧是否视觉一致（空帧只与空帧相似，非空帧先走快速哈希再回退像素容差）。
-fn frames_similar(a: &FlashFrame, b: &FlashFrame) -> bool {
-    if a.blank != b.blank {
-        return false;
-    }
-    if a.blank {
-        return true;
-    }
-    if a.hash == b.hash {
-        return true;
-    }
-    pixels_similar(&a.pixels, &b.pixels)
-}
-
-struct FlashPattern {
-    latest: FlashFrame,
-    alternate: FlashFrame,
-    #[cfg_attr(not(test), allow(dead_code))]
-    interval: Duration,
-}
-
-/// 每个应用保留自己的两张原生画面，只共享切换时间。
-struct FlashAnimation {
-    normal: FlashFrame,
-    alert: FlashFrame,
-    expires: Instant,
-}
-
-#[derive(Default)]
-struct FlashDisplay {
-    epoch: Option<Instant>,
-    showing_alert: bool,
-    animations: HashMap<String, FlashAnimation>,
-}
-
-impl FlashAnimation {
-    fn frame(&self, showing_alert: bool) -> &FlashFrame {
-        if showing_alert { &self.alert } else { &self.normal }
-    }
-}
-
-impl FlashDisplay {
-    /// 空帧统一放在普通相位。有静态图或历史配对时，用视觉相似度区分默认图标和提醒图标。
-    fn update(&mut self, key: &str, pattern: &FlashPattern, static_icon: Option<&IconPixels>) -> bool {
-        let previous = self.animations.get(key);
-        let latest = &pattern.latest;
-        let alternate = &pattern.alternate;
-        let latest_is_normal = if latest.blank != alternate.blank {
-            latest.blank
-        } else if let Some(previous) = previous.filter(|p| {
-            frames_similar(&p.normal, latest) || frames_similar(&p.normal, alternate)
-        }) {
-            frames_similar(&previous.normal, latest)
-        } else if let Some(previous) = previous.filter(|p| {
-            frames_similar(&p.alert, latest) || frames_similar(&p.alert, alternate)
-        }) {
-            frames_similar(&previous.alert, alternate)
-        } else {
-            !latest.blank && static_icon.is_some_and(|s| pixels_similar(s, &latest.pixels))
-        };
-        let (normal, alert) = if latest_is_normal { (latest, alternate) } else { (alternate, latest) };
-        if self.epoch.is_none() {
-            if normal.blank && !alert.blank {
-                // “图标 ↔ 空白”闪烁进入前顶栏一直显示实心图标，首帧立即切到空白相位，0ms 给出视觉反馈
-                if let Some(shifted) = latest.since.checked_sub(Duration::from_millis(u64::from(FLASH_PHASE_MS))) {
-                    self.epoch = Some(shifted);
-                    self.showing_alert = false;
-                } else {
-                    self.epoch = Some(latest.since);
-                    self.showing_alert = true;
-                }
-            } else {
-                self.epoch = Some(latest.since);
-                self.showing_alert = true;
-            }
-        }
-        let animation = FlashAnimation {
-            normal: normal.clone(),
-            alert: alert.clone(),
-            expires: latest.since + FLASH_REPLAY_LIMIT,
-        };
-        let changed = previous.is_none_or(|old| {
-            !frames_similar(old.frame(self.showing_alert), animation.frame(self.showing_alert))
-        });
-        self.animations.insert(key.into(), animation);
-        changed
-    }
-
-    fn is_active(&self, key: &str) -> bool {
-        self.animations.contains_key(key)
-    }
-
-    fn has_active(&self) -> bool {
-        !self.animations.is_empty()
-    }
-
-    /// 活跃动画在复查期间只需观测到一次与当前双帧相符的切换即可无感续命，不打断原有相位节奏。
-    fn renew_if_matches(&mut self, key: &str, prev: &FlashFrame, latest: &FlashFrame) -> bool {
-        let Some(anim) = self.animations.get_mut(key) else {
-            return false;
-        };
-        let matches = (frames_similar(prev, &anim.normal) && frames_similar(latest, &anim.alert))
-            || (frames_similar(prev, &anim.alert) && frames_similar(latest, &anim.normal));
-        if matches {
-            anim.expires = latest.since + FLASH_REPLAY_LIMIT;
-        }
-        matches
-    }
-
-    fn remove(&mut self, key: &str) -> bool {
-        let removed = self.animations.remove(key).is_some();
-        if self.animations.is_empty() {
-            self.epoch = None;
-        }
-        removed
-    }
-
-    fn clear(&mut self) -> bool {
-        if self.animations.is_empty() && self.epoch.is_none() {
-            return false;
-        }
-        self.animations.clear();
-        self.epoch = None;
-        true
-    }
-
-    /// 只在主线程一次性更新整组的可见相位，避免同一帧绘制中各图标跨过不同的时间点。
-    fn advance(&mut self, now: Instant) -> (Option<u32>, bool) {
-        let count = self.animations.len();
-        self.animations.retain(|_, animation| now < animation.expires);
-        let removed = count != self.animations.len();
-        if self.animations.is_empty() {
-            self.epoch = None;
-            return (None, removed);
-        }
-        let elapsed = now.saturating_duration_since(self.epoch.unwrap_or(now)).as_millis();
-        let phase_ms = u128::from(FLASH_PHASE_MS);
-        let showing_alert = (elapsed / phase_ms).is_multiple_of(2);
-        let changed = removed || showing_alert != self.showing_alert;
-        self.showing_alert = showing_alert;
-        (Some(FLASH_PHASE_MS - (elapsed % phase_ms) as u32), changed)
-    }
-}
-
-#[derive(Default)]
-struct FlashSample {
-    previous: Option<FlashFrame>,
-    latest: Option<FlashFrame>,
-    pattern: Option<FlashPattern>,
-    last_visible: Option<IconPixels>,
-    /// 连续两拍出现同一有效非空帧时的像素哈希，用于提前升级 Live 缓存。
-    stable_visible_hash: Option<u64>,
-    first_observed: Option<Instant>,
-    valid_frames: u32,
-    ever_changed: bool,
-    renewed: bool,
-}
-
-impl FlashSample {
-    /// 只记录画面实际切换的时刻。确认 A、B、A 后加入顶栏的统一节奏。
-    fn observe(&mut self, pixels: IconPixels, blank: bool, since: Instant) -> Option<&FlashPattern> {
-        self.valid_frames = self.valid_frames.saturating_add(1);
-        self.first_observed.get_or_insert(since);
-        let hash = fnv1a64(&pixels.px);
-        let frame = FlashFrame { pixels, hash, since, blank };
-        if self.latest.as_ref().is_some_and(|last| frames_similar(last, &frame)) {
-            if !blank && self.latest.as_ref().is_some_and(|last| !last.blank) {
-                self.stable_visible_hash = Some(hash);
-            } else {
-                self.stable_visible_hash = None;
-            }
-            return None;
-        }
-        if self.latest.is_some() {
-            self.ever_changed = true;
-        }
-        self.stable_visible_hash = None;
-        if !blank {
-            self.last_visible = Some(frame.pixels.clone());
-        }
-        self.pattern = self.previous.as_ref().filter(|previous| frames_similar(previous, &frame))
-            .zip(self.latest.as_ref()).map(|(_, alternate)| FlashPattern {
-                latest: frame.clone(),
-                alternate: alternate.clone(),
-                interval: since.duration_since(alternate.since),
-            });
-        self.previous = self.latest.replace(frame);
-        self.pattern.as_ref()
-    }
-
-    /// 判断当前是否已连续两拍稳定观测到同一有效非空图标。
-    fn is_stable_visible(&self) -> bool {
-        self.stable_visible_hash.is_some()
-    }
-
-    /// 判断处于活跃闪烁中的图标在本轮是否已连续静止超过停闪阈值且采到足够非空帧。
-    fn should_stop_flashing(&self, now: Instant) -> bool {
-        if self.renewed || self.ever_changed || self.valid_frames < FLASH_STOP_MIN_FRAMES {
-            return false;
-        }
-        let Some(first) = self.first_observed else {
-            return false;
-        };
-        now.saturating_duration_since(first) >= FLASH_STOP_HOLD_MIN
-            && self.latest.as_ref().is_some_and(|frame| !frame.blank)
-    }
-
-    /// 针对“图标 ↔ 空白”型闪烁提供两段快路径：采到一次清晰反差即可立即起闪，无需苦等第 3 段。
-    fn fast_blank_pattern(&self, has_known_icon: bool) -> Option<FlashPattern> {
-        let (Some(prev), Some(latest)) = (self.previous.as_ref(), self.latest.as_ref()) else {
-            return None;
-        };
-        if prev.blank == latest.blank {
-            return None;
-        }
-        if latest.blank || has_known_icon {
-            Some(FlashPattern {
-                latest: latest.clone(),
-                alternate: prev.clone(),
-                interval: latest.since.duration_since(prev.since),
-            })
-        } else {
-            None
-        }
-    }
-
-    /// 当前画面持续超过预期切换时刻时，说明本轮看到的动画已停下。
-    #[cfg(test)]
-    fn confirmed(&self, now: Instant) -> Option<&FlashPattern> {
-        self.pattern.as_ref().filter(|pattern| {
-            let hold = pattern.interval.max(FLASH_MIN_CONFIRM_INTERVAL) + FLASH_SAMPLE_STEP;
-            now.saturating_duration_since(pattern.latest.since) <= hold
-        })
-    }
-}
-
-/// 在受控借用期间确认原生动画，让主托盘和折叠区的固定图标加入同一个相位。
-fn sample_flashing(
-    target: HWND,
-    buttons: &[NativeButton],
-    overflow: Option<(HWND, &[NativeButton])>,
-    pinned: &HashSet<String>,
-    cache: &TrayIconCache,
-    cancel: &CancelSignal,
-    generation: u64,
-) {
-    let mut samples: Vec<_> = buttons.iter().chain(overflow.into_iter().flat_map(|(_, buttons)| buttons))
-        .filter(|button| pinned.contains(&button.item.key))
-        .map(|button| {
-            (
-                button,
-                cache.is_flashing(&button.item.key),
-                cache.get(&button.item.key).is_some(),
-                FlashSample::default(),
-            )
-        })
-        .collect();
-    if samples.is_empty() {
-        return;
-    }
-    let started = Instant::now();
-    let blank = IconPixels { w: 32, h: 32, px: Arc::new(vec![0; 32 * 32 * 4]) };
-    for tick in 0..=FLASH_SAMPLE_TICKS {
-        let next = started + FLASH_SAMPLE_STEP * tick;
-        let wait = next.saturating_duration_since(Instant::now());
-        if cancel.wait_timeout(wait) {
-            break;
-        }
-        // 每拍复用一张任务栏截图，过滤隐藏动画产生的细线等无效画面。
-        let mut printed = None;
-        let mut panel_frame = None;
-        let mut changed = false;
-        for (button, was_flashing, has_known_icon, sample) in &mut samples {
-            let raw = if button.item.overflow {
-                overflow.and_then(|(window, _)| {
-                    let (bounds, dib) = panel_frame.get_or_insert_with(|| {
-                        let mut bounds = RECT::default();
-                        if !surface_on_screen(window) || unsafe { GetWindowRect(window, &mut bounds).is_err() } {
-                            return None;
-                        }
-                        tray_popup::capture_screen_excluding_own(bounds)
-                            .map(|dib| (bounds, dib))
-                            .or_else(|| print_surface(window))
-                    }).as_ref()?;
-                    let area = complete_overflow_icon_area(button.image_rect, button.button_rect, *bounds)?;
-                    if tray_popup::is_occluded_by_external_window(window, area) {
-                        return None;
-                    }
-                    icon_from_surface(bounds, dib, area)
-                })
-            } else {
-                capture_button(button, true, &mut printed)
-            };
-            let Some(raw) = raw else { continue };
-            if cancel.is_canceled() {
-                break;
-            }
-            let cropped = crop_opaque(&raw);
-            let is_blank = cropped.is_none();
-            let pixels = match cropped {
-                None => blank.clone(),
-                Some(icon) if looks_like_real_icon(&icon) => {
-                    let Some(pixels) = normalize_square(&icon, 32) else { continue };
-                    pixels
-                }
-                Some(_) => continue,
-            };
-            let pattern_updated = if let Some(pattern) = sample.observe(pixels.clone(), is_blank, Instant::now()) {
-                changed |= cache.update_flash_pattern(&button.item.key, pattern);
-                // 闪烁图标在首轮捕获到双帧时同步将可见帧升级为 Live，避免反复触发首屏溢出补采
-                let live_px = if !pattern.latest.blank {
-                    Some(pattern.latest.pixels.clone())
-                } else if !pattern.alternate.blank {
-                    Some(pattern.alternate.pixels.clone())
-                } else {
-                    None
-                };
-                if let Some(px) = live_px {
-                    changed |= cache.insert_live_if_changed(&button.item.key, px, generation);
-                }
-                sample.renewed = true;
-                true
-            } else if *was_flashing && !sample.renewed {
-                if let (Some(prev), Some(latest)) = (sample.previous.as_ref(), sample.latest.as_ref()) {
-                    if cache.renew_flash_if_matches(&button.item.key, prev, latest) {
-                        sample.renewed = true;
-                    }
-                }
-                false
-            } else if !*was_flashing && !sample.renewed {
-                if let Some(pattern) = sample.fast_blank_pattern(*has_known_icon) {
-                    changed |= cache.update_flash_pattern(&button.item.key, &pattern);
-                    let live_px = if !pattern.latest.blank {
-                        Some(pattern.latest.pixels.clone())
-                    } else if !pattern.alternate.blank {
-                        Some(pattern.alternate.pixels.clone())
-                    } else {
-                        None
-                    };
-                    if let Some(px) = live_px {
-                        changed |= cache.insert_live_if_changed(&button.item.key, px, generation);
-                    }
-                    sample.renewed = true;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !pattern_updated && !is_blank && sample.is_stable_visible() && !cache.is_live(&button.item.key) {
-                // 连续两拍有效画面一致且尚未拥有实时图时立即升级为 Live，避免等待整轮结束或中途取消丢失
-                changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
-            }
-        }
-        if changed {
-            unsafe { let _ = PostMessageW(target, WM_APP_TRAY_FLASH_CHANGED, WPARAM(0), LPARAM(0)); }
-        }
-        let now = Instant::now();
-        // 静止图标在 750ms 后尽早结束；活跃闪烁图标确认续命或连续静止达标后再结束，避免半周期前段误杀。
-        if samples.iter().all(|(_, was_flashing, _, sample)| {
-            if *was_flashing {
-                sample.renewed || sample.should_stop_flashing(now)
-            } else {
-                sample.renewed || (tick >= FLASH_IDLE_EARLY_EXIT_TICK && !sample.ever_changed)
-            }
-        }) {
-            break;
-        }
-    }
-    if cancel.is_canceled() {
-        return;
-    }
-    let now = Instant::now();
-    let mut changed = false;
-    for (button, was_flashing, _, mut sample) in samples {
-        if sample.renewed || sample.ever_changed {
-            // 已确认续命或本轮观测到画面变化时保留闪烁动画，等待下一轮复查。
-            if !cache.is_live(&button.item.key) {
-                if let Some(pixels) = sample.last_visible.take() {
-                    changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
-                }
-            }
-            continue;
-        }
-        if was_flashing {
-            // 仅当本轮持续采到足够非空稳定帧且跨过阈值时，才判定原生闪烁已经停止。
-            if sample.should_stop_flashing(now) {
-                if let Some(pixels) = sample.last_visible.take() {
-                    changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
-                }
-                changed |= cache.finish_flash_sample(&button.item.key);
-            }
-            continue;
-        }
-        // 原本静止且整轮无变化，刷新静态实时缓存。
-        if let Some(pixels) = sample.last_visible.take() {
-            changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
-        }
-    }
-    if changed {
-        unsafe { let _ = PostMessageW(target, WM_APP_TRAY_FLASH_CHANGED, WPARAM(0), LPARAM(0)); }
-    }
 }
 
 fn invoke_element(element: &IUIAutomationElement) -> bool {
@@ -2489,6 +2096,27 @@ fn invoke(
             && item.owner_pid.is_none_or(|pid| entry.owner_pid == Some(pid)));
         entry.zip(overflow_window(tray, true)).is_some_and(|(entry, window)| click_registered_overflow(window, entry, entries))
     });
+    // 左键注入的输入落在 Explorer 上，目标应用不是"最后输入接收进程"，前台锁会拒绝它自发的
+    // SetForegroundWindow。必须在派发点击之前就把前台权限交给归属进程。
+    if !right {
+        let mut granted = Vec::new();
+        if let Some(button) = target.as_ref() {
+            granted.extend(button.owner_pids.iter().copied());
+        }
+        if let Some(pid) = item.owner_pid {
+            granted.push(pid);
+        }
+        if granted.is_empty() {
+            if let Some(exe) = item.app_exe.as_deref() {
+                granted.extend(tray_registry::exe_pids(exe));
+            }
+        }
+        for owner_pid in granted {
+            unsafe {
+                let _ = AllowSetForegroundWindow(owner_pid);
+            }
+        }
+    }
     let invoked = clicked_overflow || target.is_some_and(|button| {
         let Some(anchor) = anchor else { return click_button(button, false).0 };
         let exe_hint = item.app_exe.as_deref().or(button.item.app_exe.as_deref());
@@ -2542,15 +2170,9 @@ fn invoke(
         }
         opened.dispatched
     });
-    // 左键已交给 Windows 时立即撤掉借用面板，再等待应用恢复。旧桌面的截图不应覆盖新前台。
-    if !right {
-        if let Some(reveal) = reveal.take() {
-            drop(reveal);
-        } else if let Some(window) = opened_overflow {
-            crate::taskbar::hide_window(window);
-        }
-        opened_overflow = None;
-    }
+    // 左键已交给 Windows：先等目标应用接管前台，再撤掉借用面板。
+    // 任务栏显隐瞬间 Explorer 可能短暂接管前台，过早撤掉遮罩会与目标应用的夺焦竞争。
+    let pending_reveal = if !right { reveal.take() } else { None };
     if invoked {
         if !right {
             // 左键后留出应用更新通知图标的时间。
@@ -2583,16 +2205,16 @@ fn invoke(
                 }
             }
         }
-    } else {
-        if revealed {
-            unsafe { let _ = SetForegroundWindow(foreground); }
-        }
+    } else if revealed {
+        // 点击未被确认派发：只有前台仍被 Explorer 的临时面板占着时才还原，
+        // 绝不把已经自行到前台的目标应用又压回去。
+        restore_tray_foreground(tray, foreground);
     }
-    // 任务栏原本可见时也必须收好本次展开的面板，同时保留用户已打开的原生面板。
-    if reveal.is_none() {
-        if let Some(window) = opened_overflow {
-            crate::taskbar::hide_window(window);
-        }
+    // 目标应用已接管前台（或确认未派发）后再收尾隐藏借用面板。
+    if let Some(reveal) = pending_reveal {
+        drop(reveal);
+    } else if let Some(window) = opened_overflow {
+        crate::taskbar::hide_window(window);
     }
     // 找到原生托盘时，即使系统拒绝派发输入，也不以窗口系统菜单代替托盘菜单。
     (target.is_none() && item.uia_key.is_none(), snapshot, menu)
@@ -2605,8 +2227,64 @@ enum IconSource {
     Live,
 }
 
+/// 某个缓存键的常态图标基线，用于判定图标当前是否处于提醒态。
+#[derive(Clone)]
+pub struct Baseline {
+    pixels: IconPixels,
+    /// true = 由"应用稳定在前台时抓到的图标"学习得到，优先于注册表快照。
+    learned: bool,
+}
+
+/// 当前图标相对常态基线的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconState {
+    /// 与常态不同：处于提醒态。
+    Alert,
+    /// 与常态一致：已读。
+    Normal,
+    /// 缺少基线或当前像素，无法判定。
+    Unknown,
+}
+
+/// 像素级"看起来是否一致"：哈希相等快路径 + 容差比较，容忍抗锯齿边缘与抠图微差。
+pub fn icons_look_same(a: &IconPixels, b: &IconPixels) -> bool {
+    if a.w != b.w || a.h != b.h {
+        return false;
+    }
+    let pixel_count = (a.w as usize).saturating_mul(a.h as usize);
+    if pixel_count < 16 {
+        return a.px == b.px;
+    }
+    let len = pixel_count.saturating_mul(4);
+    if a.px.len() < len || b.px.len() < len {
+        return a.px == b.px;
+    }
+    if a.px[..len] == b.px[..len] {
+        return true;
+    }
+    let mut changed_pixels = 0usize;
+    let mut total_diff = 0usize;
+    for (pa, pb) in a.px[..len].chunks_exact(4).zip(b.px[..len].chunks_exact(4)) {
+        let diff = pa[0].abs_diff(pb[0]) as u16
+            + pa[1].abs_diff(pb[1]) as u16
+            + pa[2].abs_diff(pb[2]) as u16
+            + pa[3].abs_diff(pb[3]) as u16;
+        if diff >= 48 {
+            changed_pixels += 1;
+            total_diff += diff as usize;
+        }
+    }
+    // 容忍 1% 像素的抗锯齿/抠图差异，总量上限约为每像素 2。
+    changed_pixels <= (pixel_count / 100).max(1) && total_diff < pixel_count * 2
+}
+
 /// 注册缓存有效期：常规非溢出轮询复用该缓存，避免每次都枚举全部进程与解码注册表图标。
 const REGISTRATION_CACHE_TTL: Duration = Duration::from_secs(4);
+/// 实时抓图超过这么久没有成功抓取过，判定抓图路径失效，允许注册表快照覆盖。
+///
+/// 只看"是否成功抓取"，不看"像素是否变化"：图标本来就不该变，
+/// 按像素变化计时会把稳定图标误判为失效，从而放行陈旧快照覆盖实时画面。
+const LIVE_STALE: Duration = Duration::from_secs(20);
 /// 溢出面板被 Explorer 释放后的初始化冷却（仅显式同步使用，防止反复借用）。
 #[cfg_attr(not(test), allow(dead_code))]
 const OVERFLOW_INIT_COOLDOWN: Duration = Duration::from_secs(8);
@@ -2621,9 +2299,20 @@ pub struct TrayIconCache {
     registrations: Mutex<Option<(u32, u64, Instant, Arc<[Registration]>)>>,
     /// 同路径同 UID 的图标各自保留对应的回调窗口，完整扫描成功后才更新。
     legacy_owners: Mutex<HashMap<u64, (isize, u32)>>,
-    flashes: Mutex<FlashDisplay>,
+    /// 事件驱动的提醒状态机（取代原有的像素采样闪烁）。
+    attention: Mutex<crate::attention::AttentionState>,
     /// 注册表 `IconSnapshot` 原始字节哈希（id -> (hash, generation)），用于感知图标动态更新并避免重复 WIC 解码。
     snapshot_hashes: Mutex<HashMap<u64, (u64, u64)>>,
+    /// 每个缓存键上一次写入的注册表图标像素哈希，用于判断快照是否真的变了。
+    registry_hashes: Mutex<HashMap<String, u64>>,
+    /// 每个缓存键最近一次实时抓图**像素发生变化**的时间，用于判断实时画面是否已陈旧。
+    live_written_at: Mutex<HashMap<String, Instant>>,
+    /// 每个缓存键连续"抓图成功但像素未变"的次数。
+    live_same_frame: Mutex<HashMap<String, u32>>,
+    /// 收到过图标更新事件、等待抓图跟上的键（值为标记时刻，过期后不再怀疑）。
+    suspect_keys: Mutex<HashMap<String, Instant>>,
+    /// 每个缓存键的常态图标基线，用于判定图标当前是否处于提醒态。
+    baselines: Mutex<HashMap<String, Baseline>>,
     /// 上一次扫描仍然活跃的注册 ID 集合，用于在应用退出重启后重置 `Live` 标记。
     active_reg_ids: Mutex<HashSet<u64>>,
     /// 溢出区已成功认领的动态提示缓存（reg_id -> 最近绑定的 UIA 文本），协助后续扫描直接按提示对齐。
@@ -2647,8 +2336,13 @@ impl Default for TrayIconCache {
             mouse_menus: Default::default(),
             registrations: Default::default(),
             legacy_owners: Default::default(),
-            flashes: Default::default(),
+            attention: Default::default(),
             snapshot_hashes: Default::default(),
+            registry_hashes: Default::default(),
+            live_written_at: Default::default(),
+            live_same_frame: Default::default(),
+            suspect_keys: Default::default(),
+            baselines: Default::default(),
             active_reg_ids: Default::default(),
             learned_tips: Default::default(),
             invoked_windows: Default::default(),
@@ -2753,20 +2447,25 @@ impl TrayIconCache {
         // 已退出应用的注册项再次启动时，解除旧 Live 锁并清理快照哈希，允许重新拉取最新注册快照与实时画面
         let mut hashes = self.snapshot_hashes.lock().unwrap_or_else(|error| error.into_inner());
         let mut map = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        let mut flashes = self.flashes.lock().unwrap_or_else(|error| error.into_inner());
+        let mut attention = self.attention.lock().unwrap_or_else(|error| error.into_inner());
         for id in disappeared {
             hashes.remove(&id);
             let key = format!("tray:{id}");
-            flashes.remove(&key);
+            attention.clear(&key);
             if let Some(entry) = map.get_mut(&key) {
                 entry.3 = IconSource::Registry;
             }
+            // 已退出的图标不会再来写入，派生状态必须一并丢弃，否则随历史图标无限增长。
+            self.forget_key(&key);
         }
     }
 
     fn snapshot_unchanged(&self, id: u64, hash: u64) -> bool {
-        let has_px = self.get(&format!("tray:{id}")).is_some();
+        let key = format!("tray:{id}");
+        let has_px = self.get(&key).is_some();
+        // 实时画面已判定失效时必须重新解码，否则注册表通道连写入都不会发生，旧画面永久锁死。
         has_px
+            && !self.live_is_stale(&key)
             && self
                 .snapshot_hashes
                 .lock()
@@ -2787,14 +2486,17 @@ impl TrayIconCache {
     }
 
     fn record_learned_tips(&self, buttons: &[NativeButton]) {
+        // "本轮仍然存在"的注册项必须包含主区与溢出区两边：只按传入的 buttons 判定，
+        // 会让另一个区域里的同名实例被当作已消失而清除 learned tip，绑定随之偏向某一个实例。
+        let mut live_ids: HashSet<u64> = buttons.iter().filter_map(|button| button.item.registration).collect();
+        live_ids.extend(self.active_reg_ids.lock().unwrap_or_else(|error| error.into_inner()).iter().copied());
         let mut tips = self.learned_tips.lock().unwrap_or_else(|error| error.into_inner());
         for button in buttons {
             let Some(reg_id) = button.item.registration else { continue };
             if let Some(tip) = button.item.native_tip.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                // 若多个注册项先后声明相同提示，先移除旧认领避免歧义
                 let dup_ids: Vec<u64> = tips
                     .iter()
-                    .filter(|(&k, v)| k != reg_id && v.as_str() == tip)
+                    .filter(|(&k, v)| k != reg_id && v.as_str() == tip && !live_ids.contains(&k))
                     .map(|(&k, _)| k)
                     .collect();
                 for old_id in dup_ids {
@@ -2824,31 +2526,116 @@ impl TrayIconCache {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = map.get_mut(key) {
             if cur.1 > generation {
+                // 落后代的快照不能污染"注册表快照是否变了"的判定，否则会误放行陈旧图标。
                 return false;
             }
-            // 已采集的实时屏幕图标不可被注册表陈旧快照（如 QQ 离线灰企鹅）覆盖回退
+            // 已采集的实时屏幕图标不可被注册表陈旧快照（如 QQ 离线灰企鹅）覆盖回退；
+            // 但注册表快照确实更新过、或实时抓图已长期失败时必须放行，否则旧画面会永久锁死。
             if cur.3 == IconSource::Live && source == IconSource::Registry {
-                return false;
+                let registry_changed = self.note_registry_hash(key, hash);
+                if !registry_changed && !self.live_is_stale(key) {
+                    return false;
+                }
             }
             if cur.2 == hash {
                 cur.1 = generation;
                 if source == IconSource::Live {
                     cur.3 = IconSource::Live;
+                    self.note_live_write(key);
                 }
                 return false;
             }
+        }
+        if source == IconSource::Registry {
+            self.note_registry_hash(key, hash);
+            self.note_registry_baseline(key, &px);
         }
         if let Some(old) = map.insert(key.to_string(), (px, generation, hash, source)) {
             let _ = self.bytes.fetch_sub(old.0.px.len() + 64, Ordering::SeqCst);
         }
         let _ = self.bytes.fetch_add(cost, Ordering::SeqCst);
+        if source == IconSource::Live {
+            self.note_live_write(key);
+        }
         while self.bytes.load(Ordering::SeqCst) > TRAY_ICON_BUDGET {
             let Some(k) = map.iter().min_by_key(|(_, (_, g, _, _))| *g).map(|(k, _)| k.clone()) else { break };
             if let Some(old) = map.remove(&k) {
                 let _ = self.bytes.fetch_sub(old.0.px.len() + 64, Ordering::SeqCst);
             }
+            self.forget_key(&k);
         }
         true
+    }
+
+    /// 记住最新观测到的注册表快照哈希，返回它相对上次是否确实变化。
+    fn note_registry_hash(&self, key: &str, hash: u64) -> bool {
+        let mut seen = self.registry_hashes.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert(key.to_string(), hash).is_some_and(|previous| previous != hash)
+    }
+
+    /// 丢弃某个键的全部派生状态，避免随历史图标无限增长。
+    fn forget_key(&self, key: &str) {
+        self.registry_hashes.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.live_written_at.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.live_same_frame.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.suspect_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        // 基线持有完整像素克隆，必须一并释放，否则随历史图标单调增长。
+        self.baselines.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+
+    /// 记录一次成功的实时抓图写入时间。
+    ///
+    /// 无论像素是否变化都要记录：这里的"陈旧"只表示**抓图路径本身失败**，
+    /// 而不是"图标本来就不变"。若按像素变化计时，稳定图标会被误判为抓图失效，
+    /// 从而放行陈旧的注册表快照覆盖实时画面。
+    fn note_live_write(&self, key: &str) {
+        self.live_written_at.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), Instant::now());
+    }
+
+    /// 实时抓图是否已失效：超过 `LIVE_STALE` 没有成功抓取过。
+    fn live_is_stale(&self, key: &str) -> bool {
+        self.live_written_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_none_or(|at| at.elapsed() > LIVE_STALE)
+    }
+
+    /// 以注册表快照作为初始常态基线；已有动态学习值时不得覆盖。
+    fn note_registry_baseline(&self, key: &str, pixels: &IconPixels) {
+        let mut baselines = self.baselines.lock().unwrap_or_else(|e| e.into_inner());
+        if baselines.get(key).is_some_and(|baseline| baseline.learned) {
+            return;
+        }
+        baselines.insert(
+            key.to_string(),
+            Baseline { pixels: pixels.clone(), learned: false },
+        );
+    }
+
+    /// 把该键当前缓存的像素学习为常态基线（应用稳定在前台后调用），优先于注册表快照。
+    ///
+    /// 只学习实时抓图结果：注册表快照可能是陈旧的离线图标，学成基线会永久错误。
+    pub fn learn_baseline(&self, key: &str) -> bool {
+        if !self.is_live(key) {
+            return false;
+        }
+        let Some(pixels) = self.get(key) else { return false };
+        self.baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), Baseline { pixels, learned: true });
+        true
+    }
+
+    /// 当前缓存像素相对常态基线的状态。
+    pub fn classify_icon(&self, key: &str) -> IconState {
+        // 必须先取出基线并释放锁再读缓存：`insert_with_source` 是 inner → baselines，
+        // 这里反过来会构成 AB-BA 死锁（工作线程写图标时主线程正在判定）。
+        let baseline = self.baselines.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned();
+        let Some(baseline) = baseline else { return IconState::Unknown };
+        let Some(current) = self.get(key) else { return IconState::Unknown };
+        if icons_look_same(&baseline.pixels, &current) { IconState::Normal } else { IconState::Alert }
     }
 
     /// 写入静态注册快照或常规图标并在像素哈希变化时返回 true，避免重复触发重绘。
@@ -2879,94 +2666,84 @@ impl TrayIconCache {
     }
 
     pub fn displayed_icon(&self, key: &str) -> Option<IconPixels> {
-        let display = self.flashes.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(animation) = display.animations.get(key) {
-            return Some(animation.frame(display.showing_alert).pixels.clone());
-        }
-        drop(display);
         self.get(key)
     }
 
-    /// 判断指定图标当前是否正处于通知闪烁动画中。
+    /// 提醒视觉状态：处于提醒态时返回当前相位，供渲染层叠加强调色角标。
+    pub fn attention_visual(&self, key: &str) -> Option<crate::attention::AttentionVisual> {
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).visual(key)
+    }
+
+    /// 记录一次托盘图标更新事件；达到确认次数后进入提醒态。
+    /// 直接登记一次图标更新事件进入提醒态（现由基线判定驱动，保留供测试使用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn note_attention_event(&self, key: &str, owner_pid: Option<u32>) -> crate::attention::Outcome {
+        self.attention
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .note_event(key, owner_pid, Instant::now())
+    }
+
+    /// 由外部事件直接进入提醒态（系统外壳报告该应用窗口正在闪烁）。
+    pub fn raise_attention(&self, key: &str, owner_pid: Option<u32>, reason: crate::attention::AttentionReason) -> crate::attention::Outcome {
+        self.attention
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .raise(key, owner_pid, reason, Instant::now())
+    }
+
+    /// 判断指定图标当前是否正处于提醒态（渲染与停闪都走 `attention_visual` / `stop_flash`）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_flashing(&self, key: &str) -> bool {
-        self.flashes.lock().unwrap_or_else(|error| error.into_inner()).is_active(key)
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).is_active(key)
     }
 
-    /// 判断当前是否存在任意正在闪烁的通知图标。
+    /// 指定图标进入提醒态的原因（供日志使用）。
+    pub fn attention_reason(&self, key: &str) -> Option<crate::attention::AttentionReason> {
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).reason(key)
+    }
+
+    /// 判断当前是否存在任意处于提醒态的图标。
     pub fn has_active_flashes(&self) -> bool {
-        self.flashes.lock().unwrap_or_else(|error| error.into_inner()).has_active()
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).has_active()
     }
 
-    /// 原生采样只更新参与提醒的图标内容与有效期，相位由顶栏统一推进。
-    fn update_flash_pattern(&self, key: &str, pattern: &FlashPattern) -> bool {
-        let static_icon = self.inner.lock().unwrap_or_else(|error| error.into_inner())
-            .get(key).map(|(px, _, _, _)| px.clone());
-        self.flashes.lock().unwrap_or_else(|error| error.into_inner()).update(key, pattern, static_icon.as_ref())
-    }
-
-    /// 活跃闪烁图标在复查中只要观察到一次匹配原双帧的切换即可续命，保持既有相位不断闪。
-    fn renew_flash_if_matches(&self, key: &str, prev: &FlashFrame, latest: &FlashFrame) -> bool {
-        self.flashes.lock().unwrap_or_else(|error| error.into_inner()).renew_if_matches(key, prev, latest)
-    }
-
-    /// 停止单个图标的提醒，其余图标继续沿用当前节奏。
-    fn finish_flash_sample(&self, key: &str) -> bool {
-        self.stop_flash(key)
-    }
-
-    /// 供外部事件驱动停止单个托盘图标的闪烁提醒（如用户点击图标或切入应用前台窗口）。
+    /// 供外部事件驱动停止单个托盘图标的提醒（如用户点击图标或切入应用前台窗口）。
     pub fn stop_flash(&self, key: &str) -> bool {
-        self.flashes.lock().unwrap_or_else(|error| error.into_inner()).remove(key)
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).clear(key)
     }
 
-    /// 为极少数仍留在溢出区、无法直接像素采样的固定项，通过外部 Shell 事件直接驱动闪烁提醒。
-    pub fn trigger_external_flash(&self, key: &str) -> bool {
-        if self.is_flashing(key) {
-            return false;
-        }
-        let Some(icon) = self.get(key) else {
-            return false;
-        };
-        let now = Instant::now();
-        let icon_pixels = if icon.w == 32 && icon.h == 32 {
-            icon
-        } else {
-            let Some(norm) = normalize_square(&icon, 32) else {
-                return false;
-            };
-            norm
-        };
-        let blank = IconPixels { w: 32, h: 32, px: Arc::new(vec![0; 32 * 32 * 4]) };
-        let icon_frame = FlashFrame {
-            hash: fnv1a64(&icon_pixels.px),
-            pixels: icon_pixels,
-            since: now.checked_sub(Duration::from_millis(500)).unwrap_or(now),
-            blank: false,
-        };
-        let blank_frame = FlashFrame {
-            hash: fnv1a64(&blank.px),
-            pixels: blank,
-            since: now,
-            blank: true,
-        };
-        let pattern = FlashPattern {
-            latest: blank_frame,
-            alternate: icon_frame,
-            interval: Duration::from_millis(500),
-        };
-        self.update_flash_pattern(key, &pattern)
+    /// 停止归属指定进程的全部提醒（用户已切到该应用）。
+    pub fn stop_flash_for_pid(&self, pid: u32) -> bool {
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).clear_for_pid(pid)
     }
 
-    /// 清空所有闪烁状态（如 Explorer 重建后重置托盘动画与溢出窗口几何缓存）。
+    /// 进入全局抑制期：遮罩/临时显示任务栏、主题切换、Explorer 重建期间丢弃所有触发。
+    pub fn suppress_attention(&self, duration: Duration) {
+        self.attention
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .suppress_for(duration, Instant::now());
+    }
+
+    /// 覆盖提醒的安全过期时长（来自用户配置）。
+    pub fn set_attention_safety_timeout(&self, timeout: Duration) {
+        self.attention
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_safety_timeout(timeout);
+    }
+
+    /// 清空所有提醒状态（如 Explorer 重建后重置托盘动画与溢出窗口几何缓存）。
     pub fn clear_flashes(&self) -> bool {
         *self.last_overflow_rect.lock().unwrap_or_else(|error| error.into_inner()) = None;
         self.clear_overflow_reuse_backoff();
-        self.flashes.lock().unwrap_or_else(|error| error.into_inner()).clear()
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).clear_all()
     }
 
     /// 返回整组下一次切换还需等待的毫秒数，以及本次是否需要重绘。
     pub fn advance_flash_frames(&self) -> (Option<u32>, bool) {
-        self.flashes.lock().unwrap_or_else(|error| error.into_inner()).advance(Instant::now())
+        self.attention.lock().unwrap_or_else(|error| error.into_inner()).advance(Instant::now())
     }
 
     pub fn len(&self) -> usize {
@@ -3190,7 +2967,7 @@ mod tests {
             overflow,
             app_exe: None,
             owner_pid: None,
-            app_hwnds: Vec::new(),
+            app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         }
     }
 
@@ -3205,68 +2982,6 @@ mod tests {
             legacy_keys: vec![format!("app:{}", canonical_exe_lower(exe))],
             ..tray_item("微信", true)
         }
-    }
-
-    fn flash_pixels(value: u8) -> IconPixels {
-        IconPixels { w: 1, h: 1, px: Arc::new(vec![value; 4]) }
-    }
-
-    #[test]
-    fn flash_needs_a_repeated_native_frame() {
-        let start = Instant::now();
-        let mut sample = FlashSample::default();
-        assert!(sample.observe(flash_pixels(1), false, start).is_none());
-        assert!(sample.observe(flash_pixels(2), false, start + Duration::from_millis(150)).is_none());
-        assert!(sample.observe(flash_pixels(2), false, start + Duration::from_millis(300)).is_none());
-        assert!(sample.confirmed(start + Duration::from_millis(300)).is_none());
-        assert!(sample.observe(flash_pixels(1), false, start + Duration::from_millis(600)).is_some());
-        let pattern = sample.confirmed(start + Duration::from_millis(600)).unwrap();
-        assert_eq!(pattern.latest.pixels.px[0], 1);
-        assert_eq!(pattern.alternate.pixels.px[0], 2);
-        assert_eq!(pattern.interval, Duration::from_millis(450));
-        // 同一画面持续超过一个预计的切换间隔时，采样结束便不再重放。
-        let stopped = start + Duration::from_millis(1200);
-        assert!(sample.observe(flash_pixels(1), false, stopped).is_none());
-        assert!(sample.confirmed(stopped).is_none());
-    }
-
-    #[test]
-    fn different_native_intervals_and_late_arrivals_share_the_same_phase() {
-        let cache = TrayIconCache::default();
-        let start = Instant::now();
-        let before = |ms| start - Duration::from_millis(ms);
-        let after = |ms| start + Duration::from_millis(ms);
-        let advance = |now| cache.flashes.lock().unwrap().advance(now);
-        let shown = |key| cache.displayed_icon(key).unwrap().px[0];
-
-        // 第一项原生节奏每 300 ms 切换一次，普通相位使用原来的应用图标。
-        cache.insert_live_if_changed("first", flash_pixels(1), 1);
-        let mut first = FlashSample::default();
-        first.observe(flash_pixels(2), false, before(600));
-        first.observe(flash_pixels(1), false, before(300));
-        assert!(cache.update_flash_pattern("first", first.observe(flash_pixels(2), false, start).unwrap()));
-        assert_eq!(shown("first"), 2);
-        assert_eq!(advance(after(500)), (Some(500), true));
-
-        // 第二项在普通相位加入，原生节奏为 750 ms，空帧和第一项的默认图标共用相位。
-        let mut second = FlashSample::default();
-        second.observe(flash_pixels(0), true, before(900));
-        second.observe(flash_pixels(3), false, before(150));
-        assert!(cache.update_flash_pattern("second", second.observe(flash_pixels(0), true, after(600)).unwrap()));
-        assert_eq!((shown("first"), shown("second")), (1, 0));
-        assert_eq!(advance(after(999)), (Some(1), false));
-        assert_eq!(advance(after(1000)), (Some(500), true));
-        assert_eq!((shown("first"), shown("second")), (2, 3));
-
-        // 新一轮采到相反顺序，仍沿用已有相位。单项停止时不重置整组时钟。
-        assert!(!cache.update_flash_pattern("first", first.observe(flash_pixels(1), false, after(1100)).unwrap()));
-        cache.insert_live_if_changed("first", flash_pixels(4), 2);
-        assert!(cache.finish_flash_sample("first"));
-        assert_eq!(shown("first"), 4);
-        assert_eq!(advance(after(1500)), (Some(500), true));
-        assert_eq!(shown("second"), 0);
-        assert_eq!(advance(after(2000)), (Some(500), true));
-        assert_eq!(shown("second"), 3);
     }
 
     #[test]
@@ -3629,7 +3344,7 @@ mod tests {
             overflow: true,
             app_exe: None,
             owner_pid: None,
-            app_hwnds: Vec::new(),
+            app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         }];
         let mut gen = 1;
         let bound = TrayItem {
@@ -3643,7 +3358,7 @@ mod tests {
             overflow: true,
             app_exe: Some(r"C:\BaiduNetdiskUnite.exe".into()),
             owner_pid: Some(42),
-            app_hwnds: Vec::new(),
+            app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
         let snap = TraySnapshot {
             main: Some(Vec::new()),
@@ -3698,33 +3413,6 @@ mod tests {
     }
 
     #[test]
-    fn flash_sample_marks_two_consecutive_visible_frames_as_stable_without_triggering_on_blank() {
-        let start = Instant::now();
-        let mut sample = FlashSample::default();
-        let blank = flash_pixels(0);
-        let icon_a = flash_pixels(10);
-        let icon_b = flash_pixels(20);
-
-        // 连续两帧空帧不触发稳定有效图标判定
-        assert!(sample.observe(blank.clone(), true, start).is_none());
-        assert!(!sample.is_stable_visible());
-        assert!(sample.observe(blank, true, start + Duration::from_millis(125)).is_none());
-        assert!(!sample.is_stable_visible());
-
-        // 单帧有效画面尚未稳定，连续两拍相同有效画面立即判定稳定
-        assert!(sample.observe(icon_a.clone(), false, start + Duration::from_millis(250)).is_none());
-        assert!(!sample.is_stable_visible());
-        assert!(sample.observe(icon_a.clone(), false, start + Duration::from_millis(375)).is_none());
-        assert!(sample.is_stable_visible());
-
-        // 图标切换到另一帧（闪烁或状态变更）时清除稳定标记，直到新画面连续两拍稳定
-        assert!(sample.observe(icon_b.clone(), false, start + Duration::from_millis(500)).is_none());
-        assert!(!sample.is_stable_visible());
-        assert!(sample.observe(icon_b, false, start + Duration::from_millis(625)).is_none());
-        assert!(sample.is_stable_visible());
-    }
-
-    #[test]
     fn overflow_initialization_cooldown_only_activates_after_explicit_mark() {
         let cache = TrayIconCache::default();
         assert!(cache.can_initialize_overflow());
@@ -3740,165 +3428,6 @@ mod tests {
             chunk.copy_from_slice(&bgra);
         }
         IconPixels { w: 32, h: 32, px: Arc::new(px) }
-    }
-
-    #[test]
-    fn flash_sample_tolerates_subtle_pixel_jitter_and_detects_small_badge() {
-        let icon_a1 = solid_icon_32([30, 180, 60, 255]);
-        let mut icon_a2 = icon_a1.clone();
-        // 仅在 2 个边缘像素加入 3 个通道轻微抗锯齿抖动（总量远低于 1% 与 2048 阈值）
-        let mut buf2 = (*icon_a2.px).clone();
-        for idx in [0usize, 4usize] {
-            buf2[idx] = buf2[idx].saturating_add(20);
-            buf2[idx + 1] = buf2[idx + 1].saturating_sub(18);
-            buf2[idx + 2] = buf2[idx + 2].saturating_add(16);
-        }
-        icon_a2.px = Arc::new(buf2);
-        assert!(pixels_similar(&icon_a1, &icon_a2));
-
-        // 4x4 红色未读角标（16 个像素大幅变色）必须被准确识别为不同帧
-        let mut with_badge = (*icon_a1.px).clone();
-        for y in 0..4usize {
-            for x in 28..32usize {
-                let i = (y * 32 + x) * 4;
-                with_badge[i..i + 4].copy_from_slice(&[30, 30, 240, 255]);
-            }
-        }
-        let icon_badge = IconPixels { w: 32, h: 32, px: Arc::new(with_badge) };
-        assert!(!pixels_similar(&icon_a1, &icon_badge));
-
-        // 验证 A1 -> Blank -> A2 在存在边缘微差时仍可稳定识别为完整闪烁周期
-        let start = Instant::now();
-        let blank = solid_icon_32([0, 0, 0, 0]);
-        let mut sample = FlashSample::default();
-        assert!(sample.observe(icon_a1.clone(), false, start).is_none());
-        assert!(sample.observe(blank, true, start + Duration::from_millis(500)).is_none());
-        // 即使先看到与 A1 仅有轻微像素抖动的 A2，也不会误判静止或丢失 A-B-A 模式
-        let pattern = sample.observe(icon_a2, false, start + Duration::from_millis(1000));
-        assert!(pattern.is_some());
-        let mut check_stable = FlashSample::default();
-        assert!(check_stable.observe(icon_a1.clone(), false, start).is_none());
-        assert!(check_stable.observe(icon_a1, false, start + Duration::from_millis(125)).is_none());
-        assert!(!check_stable.ever_changed);
-    }
-
-    #[test]
-    fn slow_flash_and_quantized_interval_do_not_falsely_stop_animation() {
-        let start = Instant::now();
-        let icon_a = solid_icon_32([20, 160, 50, 255]);
-        let icon_b = solid_icon_32([0, 0, 0, 0]);
-
-        // 活跃闪烁图标在半周期前段（500ms、5 帧）未见切换，绝不误判停闪
-        let mut holding = FlashSample::default();
-        for tick in 0..=4u64 {
-            holding.observe(icon_a.clone(), false, start + Duration::from_millis(tick * 125));
-        }
-        assert!(!holding.should_stop_flashing(start + Duration::from_millis(500)));
-
-        // 连续静止超过 900ms 且有效帧数 >= 6 后才允许判定停闪
-        for tick in 5..=8u64 {
-            holding.observe(icon_a.clone(), false, start + Duration::from_millis(tick * 125));
-        }
-        assert!(holding.should_stop_flashing(start + Duration::from_millis(1000)));
-
-        // 125ms 采样步长量化出短 interval 时，依靠最小保底确认窗口不会在同轮立刻失效
-        let mut fast = FlashSample::default();
-        assert!(fast.observe(icon_a.clone(), false, start).is_none());
-        assert!(fast.observe(icon_b, true, start + Duration::from_millis(125)).is_none());
-        let pattern = fast.observe(icon_a, false, start + Duration::from_millis(250)).unwrap();
-        assert_eq!(pattern.interval, Duration::from_millis(125));
-        assert!(fast.confirmed(start + Duration::from_millis(625)).is_some());
-        assert!(fast.confirmed(start + Duration::from_millis(900)).is_none());
-    }
-
-    #[test]
-    fn active_flash_renews_on_single_matching_transition_without_resetting_phase() {
-        let cache = TrayIconCache::default();
-        let key = "tray:1";
-        let mut active = HashSet::new();
-        active.insert(1);
-        cache.sync_active_ids(&active);
-
-        let icon_a = solid_icon_32([40, 180, 70, 255]);
-        let mut icon_a_jitter = (*icon_a.px).clone();
-        icon_a_jitter[0] = icon_a_jitter[0].saturating_add(25);
-        let icon_a_jitter = IconPixels { w: 32, h: 32, px: Arc::new(icon_a_jitter) };
-        let blank = solid_icon_32([0, 0, 0, 0]);
-        cache.insert_live_if_changed(key, icon_a.clone(), 1);
-
-        let start = Instant::now();
-        let mut initial = FlashSample::default();
-        initial.observe(icon_a.clone(), false, start);
-        initial.observe(blank.clone(), true, start + Duration::from_millis(500));
-        let pat = initial.observe(icon_a.clone(), false, start + Duration::from_millis(1000)).unwrap();
-        assert!(cache.update_flash_pattern(key, pat));
-        let initial_epoch = cache.flashes.lock().unwrap().epoch;
-        let initial_showing_alert = cache.flashes.lock().unwrap().showing_alert;
-
-        // 复查只采到一次 A'(微抖) -> 空帧 切换即可续命，且不重置相位起点、不互换 normal/alert
-        let prev_frame = FlashFrame {
-            pixels: icon_a_jitter.clone(),
-            hash: fnv1a64(&icon_a_jitter.px),
-            since: start + Duration::from_millis(2500),
-            blank: false,
-        };
-        let next_frame = FlashFrame {
-            pixels: blank.clone(),
-            hash: fnv1a64(&blank.px),
-            since: start + Duration::from_millis(3000),
-            blank: true,
-        };
-        assert!(cache.renew_flash_if_matches(key, &prev_frame, &next_frame));
-        {
-            let guard = cache.flashes.lock().unwrap();
-            assert_eq!(guard.epoch, initial_epoch);
-            assert_eq!(guard.showing_alert, initial_showing_alert);
-            let anim = guard.animations.get(key).unwrap();
-            assert!(anim.normal.blank);
-            assert!(!anim.alert.blank);
-        }
-
-        // 12 秒续命覆盖 10 秒时刻仍保持活跃；注册项注销后立即清除闪烁状态
-        assert!(cache.flashes.lock().unwrap().advance(start + Duration::from_secs(10)).0.is_some());
-        assert!(cache.is_flashing(key));
-        cache.sync_active_ids(&HashSet::new());
-        assert!(!cache.is_flashing(key));
-    }
-
-    #[test]
-    fn fast_blank_pattern_triggers_immediately_and_starts_on_blank_phase() {
-        let start = Instant::now();
-        let icon_a = solid_icon_32([30, 175, 65, 255]);
-        let blank = solid_icon_32([0, 0, 0, 0]);
-
-        // 1. 已知图标从 实心 -> 空白，仅需 2 段即可触发 fast_blank_pattern，无需等第 3 段
-        let mut s1 = FlashSample::default();
-        assert!(s1.observe(icon_a.clone(), false, start).is_none());
-        assert!(s1.fast_blank_pattern(true).is_none());
-        assert!(s1.observe(blank.clone(), true, start + Duration::from_millis(125)).is_none());
-        let p1 = s1.fast_blank_pattern(true).expect("图标转空白应立刻触发快路径");
-        assert!(p1.latest.blank);
-        assert!(!p1.alternate.blank);
-
-        // 2. 空白 -> 实心：未知图标（冷启动）不误触发，已知图标立刻触发
-        let mut s2 = FlashSample::default();
-        assert!(s2.observe(blank.clone(), true, start).is_none());
-        assert!(s2.observe(icon_a.clone(), false, start + Duration::from_millis(125)).is_none());
-        assert!(s2.fast_blank_pattern(false).is_none());
-        let p2 = s2.fast_blank_pattern(true).expect("已知图标从空白恢复应立刻触发快路径");
-        assert!(!p2.latest.blank);
-        assert!(p2.alternate.blank);
-
-        // 3. FlashDisplay 新建空白型闪烁时首帧即进入空白相位（0ms 视觉反馈），500ms 后翻到亮图标
-        let cache = TrayIconCache::default();
-        let key = "tray:77";
-        cache.insert_live_if_changed(key, icon_a.clone(), 1);
-        let t0 = start + Duration::from_millis(125);
-        assert!(cache.update_flash_pattern(key, &p1));
-        assert!(cache.displayed_icon(key).unwrap().px == blank.px);
-        assert_eq!(cache.flashes.lock().unwrap().advance(t0), (Some(500), false));
-        assert_eq!(cache.flashes.lock().unwrap().advance(t0 + Duration::from_millis(500)), (Some(500), true));
-        assert!(cache.displayed_icon(key).unwrap().px == icon_a.px);
     }
 
     #[test]
@@ -3961,7 +3490,181 @@ mod tests {
     }
 
     #[test]
-    fn tray_item_settings_id_and_external_flash_work_without_opening_overflow() {
+    fn registry_snapshot_can_replace_a_stale_live_icon() {
+        let cache = TrayIconCache::default();
+        let key = "tray:200";
+        let avatar = solid_icon_32([200, 40, 40, 255]);
+        let normal = solid_icon_32([30, 175, 65, 255]);
+        let stale_gray = solid_icon_32([90, 90, 90, 255]);
+
+        // 实时抓到头像后，注册表陈旧快照不得回退覆盖。
+        assert!(cache.insert_live_if_changed(key, avatar.clone(), 1));
+        assert!(!cache.insert_if_changed(key, stale_gray.clone(), 2));
+        assert_eq!(cache.get(key).unwrap().px, avatar.px);
+
+        // 实时画面长期未刷新（抓图路径持续失败）时必须放行，避免旧头像永久锁死。
+        cache.live_written_at.lock().unwrap().insert(
+            key.to_string(),
+            Instant::now() - LIVE_STALE - Duration::from_secs(1),
+        );
+        assert!(cache.insert_if_changed(key, normal.clone(), 3));
+        assert_eq!(cache.get(key).unwrap().px, normal.px);
+    }
+
+    #[test]
+    fn changed_registry_snapshot_may_override_a_fresh_live_icon() {
+        let cache = TrayIconCache::default();
+        let key = "tray:201";
+        let avatar = solid_icon_32([200, 40, 40, 255]);
+        let first_snapshot = solid_icon_32([10, 10, 10, 255]);
+        let second_snapshot = solid_icon_32([20, 20, 20, 255]);
+
+        // 首次见到该键的注册表快照：保留实时优先语义。
+        assert!(cache.insert_live_if_changed(key, avatar.clone(), 1));
+        assert!(!cache.insert_if_changed(key, first_snapshot.clone(), 2));
+        assert_eq!(cache.get(key).unwrap().px, avatar.px);
+
+        // 注册表快照确实变了（应用换了图标）：允许覆盖实时画面。
+        assert!(cache.insert_if_changed(key, second_snapshot.clone(), 3));
+        assert_eq!(cache.get(key).unwrap().px, second_snapshot.px);
+    }
+
+    #[test]
+    fn baseline_classifies_alert_and_normal_icons() {
+        let cache = TrayIconCache::default();
+        let key = "tray:300";
+        let normal = solid_icon_32([30, 175, 65, 255]);
+        let avatar = solid_icon_32([200, 40, 40, 255]);
+
+        // 尚无基线时无法判定。
+        cache.insert_live_if_changed(key, normal.clone(), 1);
+        assert_eq!(cache.classify_icon(key), IconState::Unknown);
+
+        // 学习当前图标为常态基线后，一致即已读。
+        assert!(cache.learn_baseline(key));
+        assert_eq!(cache.classify_icon(key), IconState::Normal);
+
+        // 图标换成提醒态：与基线不同即提醒。
+        assert!(cache.insert_live_if_changed(key, avatar.clone(), 2));
+        assert_eq!(cache.classify_icon(key), IconState::Alert);
+
+        // 图标改回常态：立即回到已读。
+        assert!(cache.insert_live_if_changed(key, normal.clone(), 3));
+        assert_eq!(cache.classify_icon(key), IconState::Normal);
+    }
+
+    #[test]
+    fn learned_baseline_wins_over_registry_snapshot() {
+        let cache = TrayIconCache::default();
+        let key = "tray:301";
+        let registry = solid_icon_32([10, 10, 10, 255]);
+        let learned = solid_icon_32([20, 20, 20, 255]);
+
+        cache.insert_if_changed(key, registry.clone(), 1);
+        assert_eq!(cache.classify_icon(key), IconState::Normal);
+        // 动态学习值优先于注册表快照。
+        cache.insert_live_if_changed(key, learned.clone(), 2);
+        assert!(cache.learn_baseline(key));
+        assert_eq!(cache.classify_icon(key), IconState::Normal);
+        // 注册表快照不得覆盖已学习的基线。
+        assert!(!cache.insert_if_changed(key, registry.clone(), 3));
+        assert_eq!(cache.classify_icon(key), IconState::Normal);
+    }
+
+    #[test]
+    fn a_stable_icon_is_never_treated_as_a_broken_capture() {
+        let cache = TrayIconCache::default();
+        let key = "tray:302";
+        let stable = solid_icon_32([30, 175, 65, 255]);
+        let registry = solid_icon_32([90, 90, 90, 255]);
+
+        assert!(cache.insert_live_if_changed(key, stable.clone(), 1));
+        // 抓图持续成功（哪怕像素不变）都算新鲜：图标本来就不该变，
+        // 不能因此放行陈旧的注册表快照覆盖实时画面。
+        assert!(!cache.insert_live_if_changed(key, stable.clone(), 2));
+        assert!(!cache.insert_live_if_changed(key, stable.clone(), 3));
+        assert!(!cache.live_is_stale(key));
+        assert!(!cache.insert_if_changed(key, registry.clone(), 4));
+        assert_eq!(cache.get(key).unwrap().px, stable.px);
+    }
+
+    #[test]
+    fn a_broken_capture_path_lets_the_registry_snapshot_through() {
+        let cache = TrayIconCache::default();
+        let key = "tray:303";
+        let avatar = solid_icon_32([200, 40, 40, 255]);
+        let normal = solid_icon_32([30, 175, 65, 255]);
+
+        assert!(cache.insert_live_if_changed(key, avatar.clone(), 1));
+        // 抓图路径彻底失败超过阈值后必须放行注册表快照，避免旧头像永久锁死。
+        cache
+            .live_written_at
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), Instant::now() - LIVE_STALE - Duration::from_secs(1));
+        assert!(cache.live_is_stale(key));
+        assert!(cache.insert_if_changed(key, normal.clone(), 2));
+        assert_eq!(cache.get(key).unwrap().px, normal.px);
+    }
+
+    #[test]
+    fn baseline_is_never_learned_from_a_registry_snapshot() {
+        let cache = TrayIconCache::default();
+        let key = "tray:304";
+        let registry = solid_icon_32([90, 90, 90, 255]);
+        cache.insert_if_changed(key, registry.clone(), 1);
+        // 只有实时抓图才能学成基线，避免把陈旧的离线图标当成常态。
+        assert!(!cache.learn_baseline(key));
+        assert_eq!(cache.classify_icon(key), IconState::Normal);
+    }
+
+    #[test]
+    fn icons_look_same_tolerates_minor_antialiasing() {
+        let base = solid_icon_32([30, 175, 65, 255]);
+        let mut nudged_px = base.px.as_ref().clone();
+        nudged_px[0] = nudged_px[0].saturating_add(2);
+        let nudged = crate::ui::IconPixels { w: base.w, h: base.h, px: std::sync::Arc::new(nudged_px) };
+        let different = solid_icon_32([200, 40, 40, 255]);
+        assert!(icons_look_same(&base, &base));
+        assert!(icons_look_same(&base, &nudged));
+        assert!(!icons_look_same(&base, &different));
+    }
+
+    #[test]
+    fn instance_identity_distinguishes_same_name_multi_open_items() {
+        let make = |key: &str, pid: u32, hwnd: isize| TrayItem {
+            key: key.into(),
+            name: "微信".into(),
+            native_tip: None,
+            uia_key: Some(key.into()),
+            registration: Some(pid as u64),
+            legacy_slot: None,
+            legacy_keys: Vec::new(),
+            overflow: false,
+            app_exe: Some(r"C:\Apps\WeChat\WeChat.exe".into()),
+            owner_pid: Some(pid),
+            app_hwnds: Vec::new(),
+            callback_hwnd: Some(hwnd),
+            callback_uid: Some(1),
+            owner_pids: vec![pid],
+        };
+        let a = make("tray:1", 1001, 0x1000);
+        let b = make("tray:2", 1002, 0x2000);
+
+        // 窗口句柄精确命中，互不干扰。
+        assert!(a.belongs_to_hwnd(0x1000));
+        assert!(!a.belongs_to_hwnd(0x2000));
+        assert!(b.belongs_to_hwnd(0x2000));
+        assert!(!b.belongs_to_hwnd(0x1000));
+
+        // 进程与回调窗口都是实例级判别依据。
+        assert_ne!(a.callback_hwnd, b.callback_hwnd);
+        assert_ne!(a.owner_pid, b.owner_pid);
+        assert_ne!(a.owner_pids, b.owner_pids);
+    }
+
+    #[test]
+    fn tray_item_settings_id_and_event_driven_attention_work_without_opening_overflow() {
         let base = TrayItem {
             key: "tray:100".into(),
             name: "WeChat".into(),
@@ -3973,7 +3676,7 @@ mod tests {
             overflow: true,
             app_exe: None,
             owner_pid: None,
-            app_hwnds: Vec::new(),
+            app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
         // GUID / 单开项直接取 registration
         assert_eq!(base.settings_id(), Some(100));
@@ -3996,19 +3699,27 @@ mod tests {
         };
         assert_eq!(window_only.settings_id(), None);
 
-        // 外部 Shell 事件驱动溢出项立刻切入空白相位闪烁，并支持点击/激活后停闪
+        // 提醒完全由事件驱动：图标缓存与提醒状态互不影响，点击/切入前台后立即停止。
         let cache = TrayIconCache::default();
         let key = "tray:100";
-        assert!(!cache.trigger_external_flash(key));
         let icon = solid_icon_32([30, 175, 65, 255]);
         cache.insert_if_changed(key, icon.clone(), 1);
-        assert!(cache.trigger_external_flash(key));
+        assert!(!cache.is_flashing(key));
+        // 单次真实更新即可起闪（上游已过滤无变化事件）。
+        assert_eq!(cache.note_attention_event(key, Some(7)), crate::attention::Outcome::Raised);
+        assert_eq!(cache.note_attention_event(key, Some(7)), crate::attention::Outcome::Refreshed);
         assert!(cache.is_flashing(key));
-        assert!(!cache.trigger_external_flash(key));
-        assert!(cache.displayed_icon(key).unwrap().px.iter().all(|&b| b == 0));
+        assert_eq!(cache.attention_reason(key), Some(crate::attention::AttentionReason::IconUpdate));
+        // 图标像素不受提醒状态影响，提醒视觉由渲染层叠加。
+        assert_eq!(cache.displayed_icon(key).unwrap().px, icon.px);
+        assert!(cache.attention_visual(key).is_some());
 
         assert!(cache.stop_flash(key));
         assert!(!cache.is_flashing(key));
-        assert_eq!(cache.displayed_icon(key).unwrap().px, icon.px);
+        assert!(cache.attention_visual(key).is_none());
+        // 切入该应用前台同样立即停止。
+        cache.raise_attention(key, Some(7), crate::attention::AttentionReason::ShellHook);
+        assert!(cache.stop_flash_for_pid(7));
+        assert!(!cache.has_active_flashes());
     }
 }

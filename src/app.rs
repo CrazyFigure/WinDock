@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod updates;
 
+use crate::attention::{AttentionReason, Outcome};
 use crate::config::{Config, DockItem, DockItems, Store};
 use crate::dock::icons::{IconCache, IconResult, IconWorker, DOCK_ICON_SRC_SIZE};
 use crate::dock::items::{self, FuncKind};
@@ -72,18 +73,22 @@ const TIMER_SLOW: usize = 2;
 const TIMER_EDGE: usize = 3;
 const TIMER_TRAY_CONTEXT: usize = 4;
 const TIMER_TRAY_FLASH: usize = 6;
-/// 以采样结束为起点安排空闲复查，降低首次通知盲等。
-const TRAY_FLASH_IDLE_MS: u32 = 750;
+/// 固定图标内容的后台刷新周期（提醒本身已由事件驱动，不再需要高频复查）。
+const TRAY_ICON_REFRESH_MS: Duration = Duration::from_millis(1500);
 /// 等待滚动或键盘操作暂歇后再借用原生任务栏。
 const TRAY_CAPTURE_IDLE_MS: u32 = 320;
+/// 事件驱动强制图标刷新的最小间隔（每次都要借用任务栏并挂遮罩，必须限频）。
+const TRAY_FORCED_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(800);
+/// 应用进入前台后，图标需稳定这么久才允许学习为常态基线（避免学到尚未改回去的提醒图标）。
+const BASELINE_LEARN_SETTLE: Duration = Duration::from_millis(1500);
 /// 采样被取消后的初次退避重试间隔。
 const TRAY_CANCELED_RETRY_DELAY: Duration = Duration::from_millis(350);
 /// 连续多次取消后放宽至空闲周期，避免高频与用户输入抢占遮罩。
 const TRAY_CANCELED_STREAK_DELAY: Duration = Duration::from_millis(750);
-/// 活跃闪烁期间适当放宽后台复查间隔，避免频繁重借任务栏与用户输入取消竞争。
-const TRAY_FLASH_RECHECK_DELAY: Duration = Duration::from_millis(1500);
 /// Windows Shell 窗口任务栏闪烁事件码（HSHELL_REDRAW | HSHELL_HIGHBIT）。
 const HSHELL_FLASH_CODE: usize = 0x8006;
+/// Explorer 重建、主题切换等整体性变化后的提醒抑制窗口。
+const ATTENTION_RESUBSCRIBE_SUPPRESS: Duration = Duration::from_secs(2);
 /// 固定溢出项首屏自动补采实时图的最大非取消尝试次数（仅单元测试使用）。
 #[cfg(test)]
 const MAX_OVERFLOW_LIVE_ATTEMPTS: u8 = 3;
@@ -866,14 +871,22 @@ pub struct App {
     pub last_tray_refresh: Option<Instant>,
     last_tray_details: Option<Instant>,
     tray_details_pending: bool,
-    /// 主动点开收纳浮层或悬停查看详情触发的溢出抓取可跳过耗时闪烁采样；首屏同步则保留。
-    tray_details_skip_flash: bool,
     /// 上一次后台采样是否被用户操作/切窗取消（用于缩短退避重抓时间）。
     tray_last_canceled: bool,
     /// 连续被取消次数，用于平滑拉长退避重试间隔。
     tray_cancel_streak: u8,
-    /// 收到 HSHELL_FLASH 等紧急提醒事件后待执行的加速复查标记。
+    /// 托盘提升状态变化后待执行的加速图标刷新标记（提醒本身已由事件驱动，不走此通道）。
     tray_urgent_pending: bool,
+    /// 下一次刷新必须按显式抓图执行（事件驱动补抓图标像素，不受鼠标轻抖取消）。
+    tray_force_capture: bool,
+    /// 最近一次事件驱动强制图标刷新的时间（借用任务栏需要限频）。
+    last_forced_tray_refresh: Option<Instant>,
+    /// 图标属性值确实变化过，等待抓图回来后逐个与各自常态基线比对。
+    pending_evaluate: bool,
+    /// 应用进入前台后等待图标稳定再学习常态基线的键（值为标记时刻）。
+    pending_learn: HashMap<String, Instant>,
+    /// 最近一次提醒状态变化的日志时间（同一原因限流）。
+    last_attention_log: Option<Instant>,
     /// 是否已向系统注册 Shell Hook 窗口通知。
     shell_hook_registered: bool,
     /// 最近一次已知运行应用可执行文件列表（变更时主动刷新托盘注册缓存）。
@@ -1030,10 +1043,14 @@ pub fn run(open_settings: bool) -> i32 {
         last_tray_refresh: None,
         last_tray_details: None,
         tray_details_pending: false,
-        tray_details_skip_flash: false,
         tray_last_canceled: false,
         tray_cancel_streak: 0,
         tray_urgent_pending: false,
+        tray_force_capture: false,
+        last_forced_tray_refresh: None,
+        pending_evaluate: false,
+        pending_learn: HashMap::new(),
+        last_attention_log: None,
         shell_hook_registered: false,
         known_running_exes: Vec::new(),
         tray_promotions: crate::topbar::tray_registry::TrayPromotionController::new(std::process::id()),
@@ -1105,6 +1122,9 @@ impl App {
         taskbar::install_hook(self.hwnd);
         ime::install(self.hwnd);
         self.shell_hook_registered = unsafe { RegisterShellHookWindow(self.hwnd).as_bool() };
+        // 托盘提醒的事件源线程：UIA 属性变更订阅 + 进程外 WinEvent 钩子。
+        crate::attention::start(self.hwnd);
+        self.apply_attention_config();
         self.snap = monitor::snapshot();
         self.register_hotkeys();
         self.rebuild_bars();
@@ -1221,6 +1241,7 @@ impl App {
         self.frame_on = false;
         self.edge_timer_on = false;
         self.ime_timer_on = false;
+        crate::attention::stop();
         uninstall_overlay_hooks();
         self.context_menu.destroy();
         self.status_panel.destroy();
@@ -2045,8 +2066,34 @@ impl App {
     /// 主动发起一次包含原生溢出区实时抓图的托盘刷新，仅用于设置页手动刷新按钮。
     pub fn refresh_tray_with_overflow(&mut self) {
         self.tray_details_pending = true;
-        self.tray_details_skip_flash = true;
         self.cancel_background_tray_refresh();
+        self.refresh_tray();
+    }
+
+    /// 事件驱动的强制图标刷新：图标刚被应用更新或用户刚点击过图标时补抓一次像素。
+    ///
+    /// 只绕过刷新间隔、输入空闲与冷却等节流门禁；仍在抓图进行中、全屏或原生菜单
+    /// 打开时放弃，避免重复抓图、偷显任务栏与打断菜单。
+    /// 强制刷新需要借用任务栏并挂遮罩，因此自身也带最小间隔，避免图标高频更新时反复借用。
+    fn force_tray_icon_refresh(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_forced_tray_refresh
+            .is_some_and(|last| now.saturating_duration_since(last) < TRAY_FORCED_REFRESH_MIN_INTERVAL)
+        {
+            return;
+        }
+        if self.tray_work.is_some()
+            || self.snap.fullscreen
+            || self.tray_gate.has_active_menu()
+            || self.topbars.is_empty()
+            || matches!(self.tray_seed, TraySeed::Loading(_))
+        {
+            return;
+        }
+        self.last_forced_tray_refresh = Some(now);
+        self.last_tray_refresh = None;
+        self.tray_force_capture = true;
         self.refresh_tray();
     }
 
@@ -2072,9 +2119,8 @@ impl App {
         }
         let peek = self.taskbar.begin_tray_peek();
         let reading_overflow = self.tray_details_pending;
-        // 用户手动刷新触发溢出抓取时跳过长时闪烁采样
-        let sample_flash = !(reading_overflow && self.tray_details_skip_flash);
-        let initial_live_sync = reading_overflow || self.has_uncaptured_pinned_live();
+        let forced = std::mem::take(&mut self.tray_force_capture);
+        let initial_live_sync = forced || reading_overflow || self.has_uncaptured_pinned_live();
         // 主动或首屏尚未完成 Live 同步时，不因鼠标轻抖立即中止采样
         let cancel = Arc::new(if initial_live_sync {
             CancelSignal::for_explicit_capture()
@@ -2089,7 +2135,6 @@ impl App {
             peek,
             cancel: cancel.clone(),
             overflow: reading_overflow,
-            sample_flash,
             pinned,
             cover,
         };
@@ -2099,7 +2144,6 @@ impl App {
             self.tray_last_canceled = false;
             if reading_overflow {
                 self.tray_details_pending = false;
-                self.tray_details_skip_flash = false;
                 self.last_tray_details = self.last_tray_refresh;
             }
             self.tray_work = Some(TrayWork::Refresh { cancel, reading_overflow, queued_click: None });
@@ -2122,6 +2166,7 @@ impl App {
             self.tray_cancel_streak = 0;
         }
         self.apply_tray_snapshot(snapshot);
+        self.settle_icon_states(canceled);
         self.schedule_tray_flash();
         if let Some(click) = queued_click {
             self.invoke_tray(click);
@@ -2130,12 +2175,78 @@ impl App {
         }
     }
 
-    /// 统一计算后台托盘采样最小复查间隔，避免慢定时器与闪烁定时器抢跑重借任务栏。
-    fn tray_refresh_interval(active_flash: bool, tracks_notifications: bool, taskbar_open: bool) -> Duration {
-        if active_flash {
-            TRAY_FLASH_RECHECK_DELAY
-        } else if tracks_notifications {
-            Duration::from_millis(u64::from(TRAY_FLASH_IDLE_MS))
+    /// 抓图回来后结算图标状态：先学习常态基线，再逐个与各自基线比对判定提醒/已读。
+    ///
+    /// 顺序不能颠倒——刚被看到时图标可能还没改回去，若先判定会被误判为提醒。
+    /// 判定按"每个已固定图标自己的像素 vs 自己的基线"逐个进行，
+    /// 因此即使事件完全无法定位到具体实例，同名多开实例也不会互相串台。
+    fn settle_icon_states(&mut self, canceled: bool) {
+        let now = Instant::now();
+        // 抓图被取消时本轮像素不可信：保留待判定标记等下一轮成功刷新，
+        // 否则一次取消就会静默丢掉这次提醒判定（事件是边沿触发，不会重投）。
+        if canceled {
+            return;
+        }
+        // 1. 学习基线：要求自被看到以来已超过稳定窗口，且这段时间内没有新的图标更新事件。
+        //    这样 QQ 读完消息、图标改回默认并稳定后才学到默认图标。
+        let learnable: Vec<String> = self
+            .pending_learn
+            .iter()
+            .filter(|(_, marked_at)| now.saturating_duration_since(**marked_at) >= BASELINE_LEARN_SETTLE)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in learnable {
+            self.pending_learn.remove(&key);
+            if self.tray_icons.learn_baseline(&key) {
+                self.note_attention_change("已学习常态图标基线", Some(&key));
+            }
+        }
+        // 2. 逐个判定：当前像素与常态基线比对，一致即已读并停闪。
+        if !self.pending_evaluate {
+            return;
+        }
+        self.pending_evaluate = false;
+        let attention_on = self.config.topbar.tray_attention && self.topbar_visible;
+        let Some(bar) = self.topbars.first() else { return };
+        // 只评估"已固定 + 已绑定注册项"的图标：未绑定项的键含扫描序号，会随枚举顺序漂移，
+        // 用它承载基线与提醒状态必然串台。
+        let candidates: Vec<(String, Option<u32>)> = bar
+            .tray_items
+            .iter()
+            .filter(|item| bar.pinned.contains(&item.key) && item.registration.is_some())
+            .map(|item| (item.uia_key.clone().unwrap_or_else(|| item.key.clone()), item.owner_pid))
+            .collect();
+        let mut changed = false;
+        for (key, owner_pid) in candidates {
+            match self.tray_icons.classify_icon(&key) {
+                crate::topbar::tray_mirror::IconState::Alert => {
+                    if !attention_on {
+                        continue;
+                    }
+                    if self.tray_icons.raise_attention(&key, owner_pid, AttentionReason::IconUpdate) == Outcome::Raised {
+                        self.note_attention_change("图标偏离常态，起闪", Some(&key));
+                        changed = true;
+                    }
+                }
+                crate::topbar::tray_mirror::IconState::Normal => {
+                    self.pending_learn.remove(&key);
+                    if self.tray_icons.stop_flash(&key) {
+                        self.note_attention_change("图标恢复常态，停闪", Some(&key));
+                        changed = true;
+                    }
+                }
+                crate::topbar::tray_mirror::IconState::Unknown => {}
+            }
+        }
+        if changed {
+            self.repaint_tray_frames();
+        }
+    }
+
+    /// 统一计算后台托盘图标刷新间隔。提醒已由事件驱动，刷新只负责图标内容新鲜度。
+    fn tray_refresh_interval(tracks_notifications: bool, taskbar_open: bool) -> Duration {
+        if tracks_notifications {
+            TRAY_ICON_REFRESH_MS
         } else if taskbar_open {
             Duration::from_secs(2)
         } else {
@@ -2148,7 +2259,6 @@ impl App {
         urgent_pending: bool,
         last_canceled: bool,
         cancel_streak: u8,
-        active_flash: bool,
         tracks_notifications: bool,
         taskbar_open: bool,
     ) -> Duration {
@@ -2161,59 +2271,29 @@ impl App {
                 TRAY_CANCELED_RETRY_DELAY
             }
         } else {
-            Self::tray_refresh_interval(active_flash, tracks_notifications, taskbar_open)
+            Self::tray_refresh_interval(tracks_notifications, taskbar_open)
         }
     }
 
     /// 结合紧急唤醒和上次被取消状态计算当前实际生效的刷新等待间隔。
-    fn effective_tray_refresh_interval(
-        &self,
-        active_flash: bool,
-        tracks_notifications: bool,
-        taskbar_open: bool,
-    ) -> Duration {
+    fn effective_tray_refresh_interval(&self, tracks_notifications: bool, taskbar_open: bool) -> Duration {
         Self::calc_effective_tray_refresh_interval(
             self.tray_urgent_pending,
             self.tray_last_canceled,
             self.tray_cancel_streak,
-            active_flash,
             tracks_notifications,
             taskbar_open,
         )
     }
 
-    /// 判断来自 Shell Hook 的目标进程是否匹配顶部栏中已固定且尚未进入闪烁的托盘图标。
-    #[cfg(test)]
-    fn matches_unflashed_pinned_item(
-        items: &[TrayItem],
-        pinned: &[String],
-        pid: u32,
-        exe_lower: &str,
-        is_flashing: impl Fn(&str) -> bool,
-    ) -> bool {
-        items.iter().any(|item| {
-            if !pinned.contains(&item.key) || item.uia_key.is_none() {
-                return false;
-            }
-            let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
-            if is_flashing(&item.key) || is_flashing(flash_key) {
-                return false;
-            }
-            item.owner_pid == Some(pid)
-                || item
-                    .app_exe
-                    .as_deref()
-                    .is_some_and(|p| !exe_lower.is_empty() && taskbar::canonical_exe_lower(p) == exe_lower)
-        })
-    }
-
-    /// 接收系统 Shell Hook 通知（如 HSHELL_FLASH 任务栏闪烁）：
-    /// 主托盘固定项走紧急加速采样，仍留在溢出区的固定项则直接以事件驱动闪烁，绝不展开原生折叠面板。
+    /// 接收系统 Shell Hook 通知（HSHELL_FLASH）：该应用的窗口正在任务栏上闪烁。
+    /// 只点亮归属该进程且已固定的托盘图标，不再触发任何采样。
     fn on_shell_hook(&mut self, event: usize, lparam: isize) {
         if event != HSHELL_FLASH_CODE
             || lparam == 0
             || self.snap.fullscreen
             || !self.topbar_visible
+            || !self.config.topbar.tray_attention
         {
             return;
         }
@@ -2222,58 +2302,186 @@ impl App {
         if pid == 0 || pid == std::process::id() {
             return;
         }
-        let exe_lower = taskbar::process_image(pid);
-        let mut matched_main = false;
-        let mut overflow_flash_keys = Vec::new();
-        if let Some(bar) = self.topbars.first() {
-            for item in &bar.tray_items {
-                if !bar.pinned.contains(&item.key) || item.uia_key.is_none() {
-                    continue;
-                }
-                let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
-                if self.tray_icons.is_flashing(&item.key) || self.tray_icons.is_flashing(flash_key) {
-                    continue;
-                }
-                let proc_matched = item.owner_pid == Some(pid)
-                    || item
-                        .app_exe
-                        .as_deref()
-                        .is_some_and(|p| !exe_lower.is_empty() && taskbar::canonical_exe_lower(p) == exe_lower);
-                if !proc_matched {
-                    continue;
-                }
-                if item.overflow {
-                    overflow_flash_keys.push(flash_key.to_string());
-                } else {
-                    matched_main = true;
-                }
+        // 只点亮精确命中的实例：按 exe 广播会让同名多开实例一起起闪。
+        let mut raised = false;
+        for key in self.seen_instance_keys(pid, Some(hwnd.0 as isize)) {
+            if self.tray_icons.raise_attention(&key, Some(pid), AttentionReason::ShellHook) == Outcome::Raised {
+                raised = true;
             }
         }
-        if !matched_main && overflow_flash_keys.is_empty() {
-            return;
-        }
-        let mut repainted = false;
-        for flash_key in overflow_flash_keys {
-            repainted |= self.tray_icons.trigger_external_flash(&flash_key);
-        }
-        if matched_main {
-            self.tray_urgent_pending = true;
-            self.tray_cancel_streak = 0;
-            self.tray_icons.clear_overflow_reuse_backoff();
-            let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
-            let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
-            if self.tray_work.is_none() && !foreground_has_menu() && can_reveal {
-                self.refresh_tray();
-                return;
-            }
-        }
-        self.schedule_tray_flash();
-        if repainted {
+        if raised {
+            self.note_attention_change("HSHELL_FLASH", None);
+            self.schedule_tray_flash();
             self.repaint_tray_frames();
         }
     }
 
-    /// 仅主托盘区的固定图标参与后台像素采样；折叠区固定项已被临时提升或由 Shell 事件驱动。
+    /// 处理事件源线程投递的提醒事件：图标更新即起闪候选，切入前台即停闪。
+    ///
+    /// 门禁拆分为两层：像素刷新与基线学习只受全屏约束（全屏下不得借用任务栏），
+    /// 起闪/停闪才额外受提醒开关与顶栏可见性约束——关掉提醒后图标仍要保持最新。
+    pub fn on_attention_event(&mut self, raw: crate::attention::RawEvent) {
+        if self.snap.fullscreen {
+            return;
+        }
+        let attention_on = self.config.topbar.tray_attention && self.topbar_visible;
+        match raw {
+            crate::attention::RawEvent::TrayIconUpdated { value_changed, .. } => {
+                // 事件只当触发器：同名多开实例无法靠名称/矩形可靠区分，
+                // 定位到具体实例正是串台的源头。重抓后由 settle_icon_states 逐个与各自基线比对。
+                if value_changed {
+                    self.pending_evaluate = true;
+                }
+                // 图标画面可能已被应用更新（纯位图变更不会改提示文字），立即补抓一次像素。
+                self.force_tray_icon_refresh();
+            }
+            crate::attention::RawEvent::Foreground { hwnd, pid } => {
+                self.note_app_seen(pid, Some(hwnd), attention_on, "切入前台");
+            }
+            // 上层窗口最小化或关闭后，下层应用露出来但不一定拿到焦点，同样视为"已被看到"。
+            crate::attention::RawEvent::Revealed { hwnd, pid } => {
+                self.note_app_seen(pid, Some(hwnd), attention_on, "窗口露出");
+            }
+            crate::attention::RawEvent::StackChanged => {
+                // 窗口栈变化后重新确认 Z 序最上层的可见应用。
+                if let Some(hwnd) = crate::win32::topmost_visible_app_window() {
+                    let pid = taskbar::window_pid(hwnd);
+                    if pid != 0 {
+                        self.note_app_seen(pid, Some(hwnd.0 as isize), attention_on, "上层关闭后露出");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 应用窗口已被用户看到（进入前台或因上层窗口消失而露出）：停闪、标记学习基线并重抓像素。
+    ///
+    /// 读完消息后应用往往只换图标位图、不改提示文字，因此这里必须主动重抓一次像素。
+    fn note_app_seen(&mut self, pid: u32, hwnd: Option<isize>, attention_on: bool, cause: &str) {
+        if attention_on && self.acknowledge_foreground_process(pid, hwnd) {
+            self.note_attention_change(cause, None);
+            self.schedule_tray_flash();
+            self.repaint_tray_frames();
+        }
+        self.mark_pending_learn(pid, hwnd);
+        self.force_tray_icon_refresh();
+    }
+
+    /// 把"确实被看到"的已固定实例标记为"待学习常态基线"，并记录标记时刻用于稳定门禁。
+    ///
+    /// 只标记精确命中的实例：把别的实例的提醒图标学成常态基线，正是
+    /// "该闪的闪着闪着不闪了 / 不该闪的一直闪"的直接来源。
+    fn mark_pending_learn(&mut self, pid: u32, hwnd: Option<isize>) {
+        let now = Instant::now();
+        for key in self.seen_instance_keys(pid, hwnd) {
+            // 不覆盖已有标记：频繁切换不应把稳定窗口反复清零，否则基线永远学不到。
+            self.pending_learn.entry(key).or_insert(now);
+        }
+    }
+
+    /// 找出"已被用户看到"的已固定托盘实例键。
+    ///
+    /// 判别优先级：① 归属进程精确命中 → ② 回调/已确认窗口句柄精确命中 →
+    /// ③ 该 exe 只有一个已固定实例时按 exe 兜底。
+    /// 仍无法唯一确定时返回空集：**宁可继续闪，也不要停错或学错基线**。
+    fn seen_instance_keys(&self, pid: u32, hwnd: Option<isize>) -> Vec<String> {
+        let Some(bar) = self.topbars.first() else { return Vec::new() };
+        let pinned: Vec<&TrayItem> = bar
+            .tray_items
+            .iter()
+            .filter(|item| bar.pinned.contains(&item.key) && item.registration.is_some())
+            .collect();
+        let key_of = |item: &TrayItem| item.uia_key.clone().unwrap_or_else(|| item.key.clone());
+
+        // ① 归属进程精确命中。先取实例级精确的 owner_pid；
+        //    退到 owner_pids（GUID 图标是该 exe 的全部进程）时必须唯一，否则宁可不停。
+        let exact: Vec<&TrayItem> = pinned.iter().copied().filter(|item| item.owner_pid == Some(pid)).collect();
+        if !exact.is_empty() {
+            return exact.into_iter().map(key_of).collect();
+        }
+        let by_pids: Vec<&TrayItem> = pinned.iter().copied().filter(|item| item.owner_pids.contains(&pid)).collect();
+        if by_pids.len() == 1 {
+            return by_pids.into_iter().map(key_of).collect();
+        }
+        // ② 窗口句柄精确命中：回调窗口或此前确认过的应用窗口。
+        if let Some(hwnd) = hwnd {
+            let by_hwnd: Vec<&TrayItem> = pinned.iter().copied().filter(|item| item.belongs_to_hwnd(hwnd)).collect();
+            if by_hwnd.len() == 1 {
+                return by_hwnd.into_iter().map(key_of).collect();
+            }
+        }
+        // ③ exe 兜底仅在"该 exe 只有一个已固定实例"时生效。
+        let exe = taskbar::process_image(pid);
+        if exe.is_empty() {
+            return Vec::new();
+        }
+        let same_exe: Vec<&TrayItem> = pinned
+            .iter()
+            .copied()
+            .filter(|item| {
+                item.app_exe
+                    .as_deref()
+                    .is_some_and(|path| taskbar::canonical_exe_lower(path) == exe)
+            })
+            .collect();
+        if same_exe.len() == 1 {
+            return same_exe.into_iter().map(key_of).collect();
+        }
+        Vec::new()
+    }
+
+    /// 立即停止"已被用户看到"的实例的提醒（不会跨实例广播）。
+    fn acknowledge_foreground_process(&mut self, pid: u32, hwnd: Option<isize>) -> bool {
+        let mut stopped = self.tray_icons.stop_flash_for_pid(pid);
+        for key in self.seen_instance_keys(pid, hwnd) {
+            stopped |= self.tray_icons.stop_flash(&key);
+        }
+        stopped
+    }
+
+    /// 应用托盘提醒相关配置：总开关与安全过期时长。
+    fn apply_attention_config(&mut self) {
+        self.tray_icons.set_attention_safety_timeout(Duration::from_secs(
+            self.config.topbar.tray_attention_safety_secs.max(1),
+        ));
+        if !self.config.topbar.tray_attention {
+            self.tray_icons.clear_flashes();
+        }
+    }
+
+    /// 记录提醒状态变化（60 秒内只写一条，避免高频事件刷屏）。
+    fn note_attention_change(&mut self, cause: &str, key: Option<&str>) {
+        let now = Instant::now();
+        if self
+            .last_attention_log
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.last_attention_log = Some(now);
+        let reason = key
+            .and_then(|key| self.tray_icons.attention_reason(key))
+            .map(|reason| format!(" {reason:?}"))
+            .unwrap_or_default();
+        crate::log::log(&format!("托盘提醒状态变化: {cause}{reason}"));
+    }
+
+    /// 立即停止指定托盘项的提醒（用户已点击该图标）。
+    fn acknowledge_tray_item(&mut self, key: &str, uia_key: Option<&str>) {
+        let mut stopped = self.tray_icons.stop_flash(key);
+        if let Some(uia_key) = uia_key {
+            stopped |= self.tray_icons.stop_flash(uia_key);
+        }
+        if stopped {
+            self.note_attention_change("用户点击", Some(key));
+            self.schedule_tray_flash();
+            self.repaint_tray_frames();
+        }
+        // 点击后应用通常会立刻把图标改回常态，补抓一次像素避免顶部栏停留在旧画面。
+        self.force_tray_icon_refresh();
+    }
+
+    /// 顶部栏是否存在需要定期同步图标内容的主托盘固定项。
     fn tracks_pinned_tray_notifications(&self) -> bool {
         self.topbar_visible && !self.snap.fullscreen && self.topbars.first().is_some_and(|bar| {
             bar.tray_items.iter().any(|item| {
@@ -2282,28 +2490,17 @@ impl App {
         })
     }
 
-    /// 按共用相位边界安排下一次重绘。采样周期结束后仍使用原来的时间起点。
+    /// 按共用相位边界安排下一次重绘；没有提醒条目时不再驱动任何轮询。
     fn schedule_tray_flash(&self) -> bool {
         let (next, changed) = self.tray_icons.advance_flash_frames();
-        let idle_delay = if self.tray_urgent_pending {
-            250
-        } else if self.tray_last_canceled {
-            if self.tray_cancel_streak >= 2 {
-                TRAY_FLASH_IDLE_MS
-            } else {
-                TRAY_CANCELED_RETRY_DELAY.as_millis() as u32
-            }
-        } else {
-            TRAY_FLASH_IDLE_MS
-        };
-        let delay = next.or_else(|| {
-            (self.tray_urgent_pending || self.tracks_pinned_tray_notifications()).then_some(idle_delay)
-        });
         unsafe {
-            if let Some(delay) = delay {
-                let _ = SetTimer(self.hwnd, TIMER_TRAY_FLASH, delay, None);
-            } else {
-                let _ = KillTimer(self.hwnd, TIMER_TRAY_FLASH);
+            match next {
+                Some(delay) => {
+                    let _ = SetTimer(self.hwnd, TIMER_TRAY_FLASH, delay, None);
+                }
+                None => {
+                    let _ = KillTimer(self.hwnd, TIMER_TRAY_FLASH);
+                }
             }
         }
         if changed {
@@ -3140,11 +3337,10 @@ impl App {
                     tray_mirror::spawn_live_window_icon_refresh(self.hwnd, jobs, self.tray_icons.clone());
                 }
             }
-            // 顶部固定的图标与收纳面板中的图标也需要跟随原生状态更新（仅隐形采样主任务栏区）。
+            // 顶部固定的图标与收纳面板中的图标也需要跟随原生状态更新（仅隐形抓取主任务栏区像素）。
             let tracks_visible_icons = popover_open || self.tracks_pinned_tray_notifications();
-            let samples_notifications = self.tracks_pinned_tray_notifications();
-            let active_flash = self.tray_icons.has_active_flashes();
-            let interval = self.effective_tray_refresh_interval(active_flash, samples_notifications, taskbar_open);
+            let tracks_pinned = self.tracks_pinned_tray_notifications();
+            let interval = self.effective_tray_refresh_interval(tracks_pinned, taskbar_open);
             let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
             let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
             let ready_regular = (tracks_visible_icons || taskbar_open || self.tray_urgent_pending)
@@ -3214,6 +3410,7 @@ impl App {
     /// 设置页实时预览：应用当前配置（不落盘）。`rebuild` 表示显示器集合或启用状态变化需重建双栏。
     pub fn apply_config(&mut self, rebuild: bool) {
         self.update.sync_prompt(&self.config);
+        self.apply_attention_config();
         if rebuild {
             self.rebuild_bars();
             return;
@@ -3252,6 +3449,7 @@ impl App {
 
     /// 落盘配置与 Dock 固定项。
     pub fn persist(&mut self) {
+        self.apply_attention_config();
         let _ = self.store.save_config(&self.config);
         let _ = self.store.save_dock_items(&self.dock_items);
     }
@@ -3362,8 +3560,13 @@ impl App {
     fn on_taskbar_created(&mut self) {
         self.tray.add();
         self.taskbar.on_taskbar_created();
-        // Explorer 重建会注销旧托盘按钮，清空旧闪烁动画与注册缓存并等待新 Explorer 发布实际条目。
+        // Explorer 重建会注销旧托盘按钮：清空提醒状态、重新建立事件订阅，并在重建窗口内抑制误触发。
         self.tray_icons.clear_flashes();
+        self.tray_icons.suppress_attention(ATTENTION_RESUBSCRIBE_SUPPRESS);
+        // 旧缓存键全部失效，待判定/待学习状态必须一并丢弃。
+        self.pending_evaluate = false;
+        self.pending_learn.clear();
+        crate::attention::resubscribe();
         self.tray_icons.invalidate_registrations();
         self.tray_raw_items.clear();
         self.sync_shelf_items();
@@ -3401,22 +3604,8 @@ impl App {
                 }
             }
             TIMER_TRAY_FLASH => {
-                let active = self.schedule_tray_flash();
-                let tracking = self.tracks_pinned_tray_notifications();
-                let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
-                let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
-                let interval = self.effective_tray_refresh_interval(active, tracking, taskbar_open);
-                let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
-                let ready_regular = (tracking || self.tray_urgent_pending)
-                    && due
-                    && crate::topbar::tray_popup::input_idle_for(TRAY_CAPTURE_IDLE_MS);
-                if ready_regular
-                    && self.tray_work.is_none()
-                    && !foreground_has_menu()
-                    && can_reveal
-                {
-                    self.refresh_tray();
-                }
+                // 只推进提醒相位；图标内容刷新由 TIMER_SLOW 负责。
+                self.schedule_tray_flash();
             }
             TIMER_MONITOR_SETTLE => {
                 unsafe {
@@ -3673,30 +3862,26 @@ impl App {
         let prev_fg = self.snap.foreground;
         monitor::refresh();
         self.update_monitor_snapshot();
-        if self.snap.foreground != prev_fg && self.snap.foreground != 0 && self.tray_icons.has_active_flashes() {
+        if self.snap.foreground != prev_fg && self.snap.foreground != 0 {
             let fg_pid = taskbar::window_pid(HWND(self.snap.foreground as *mut _));
-            let fg_exe = if fg_pid != 0 { taskbar::process_image(fg_pid) } else { String::new() };
             if fg_pid != 0 {
+                let fg_hwnd = Some(self.snap.foreground);
+                let attention_on = self.config.topbar.tray_attention && self.topbar_visible;
                 let mut stopped = false;
-                if let Some(bar) = self.topbars.first() {
-                    for item in &bar.tray_items {
-                        if !item.overflow || !bar.pinned.contains(&item.key) {
-                            continue;
-                        }
-                        let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
-                        let matched_proc = item.owner_pid == Some(fg_pid)
-                            || item.app_exe.as_deref().is_some_and(|p| {
-                                !fg_exe.is_empty() && taskbar::canonical_exe_lower(p) == fg_exe
-                            });
-                        if matched_proc && self.tray_icons.stop_flash(flash_key) {
-                            stopped = true;
-                        }
+                if attention_on && self.tray_icons.has_active_flashes() {
+                    // 只停精确命中的实例，避免同名多开实例被一起取消。
+                    for key in self.seen_instance_keys(fg_pid, fg_hwnd) {
+                        stopped |= self.tray_icons.stop_flash(&key);
                     }
                 }
                 if stopped {
                     self.schedule_tray_flash();
                     self.repaint_tray_frames();
                 }
+                // 轮询兜底通道：钩子漏报时也要重抓像素并学习基线，覆盖 Alt+Tab 等任意激活路径。
+                // 必须在"是否有活动闪烁"门禁之外——读完消息后学习新基线多数发生在无闪烁时。
+                self.mark_pending_learn(fg_pid, fg_hwnd);
+                self.force_tray_icon_refresh();
             }
         }
         self.refresh_entries();
@@ -4887,6 +5072,8 @@ impl App {
             self.clear_tray_context();
         }
         if let TrayClickTarget::Shelf(item) = &target {
+            // 用户已点开该图标：立即停止提醒，不等任何后台判定（主托盘区与折叠区一视同仁）。
+            self.acknowledge_tray_item(&item.key, item.uia_key.as_deref());
             if right {
                 // 右键请求发起即锁定当前来源图标的提示抑制，覆盖光标临时迁出与归还全过程
                 self.set_tray_context(owner, item.key.clone(), is_popover);
@@ -4962,21 +5149,13 @@ impl App {
             self.invoke_tray(click);
             return;
         }
-        // 左键激活托盘应用后往往会消除未读提示，清零刷新冷却以便空闲后立即复查停闪
-        if !right && self.tray_icons.has_active_flashes() {
+        // 左键激活托盘应用后往往会消除未读提示，清零刷新冷却以便尽快同步最新图标
+        if !right {
             self.last_tray_refresh = None;
-            self.schedule_tray_flash();
         }
         let item = match result.outcome {
             // 普通窗口才回退到窗口菜单。
             TrayOutcome::Window(item) => {
-                if !right && item.overflow {
-                    let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
-                    if self.tray_icons.stop_flash(flash_key) {
-                        self.schedule_tray_flash();
-                        self.repaint_tray_frames();
-                    }
-                }
                 self.invoke_window_shelf_item(&item, right, screen);
                 if is_popover {
                     self.close_popover();
@@ -4985,16 +5164,7 @@ impl App {
                 }
                 return;
             }
-            TrayOutcome::Native(item) => {
-                if !right && item.overflow {
-                    let flash_key = item.uia_key.as_deref().unwrap_or(&item.key);
-                    if self.tray_icons.stop_flash(flash_key) {
-                        self.schedule_tray_flash();
-                        self.repaint_tray_frames();
-                    }
-                }
-                item
-            }
+            TrayOutcome::Native(item) => item,
             _ => return,
         };
         if right
@@ -6191,9 +6361,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
         }
         WM_APP_TRAY_COVER_ZORDER => app.raise_dock_above_tray_cover(),
-        crate::topbar::tray_mirror::WM_APP_TRAY_FLASH_CHANGED => {
-            app.schedule_tray_flash();
-            app.repaint_tray_frames();
+        crate::attention::WM_APP_ATTENTION_EVENT => {
+            if lparam.0 != 0 {
+                app.on_attention_event(*Box::from_raw(lparam.0 as *mut crate::attention::RawEvent));
+            }
         }
         crate::topbar::tray_mirror::WM_APP_LIVE_ICON_CHANGED => app.redraw_shelf_views(),
         crate::topbar::panel::WM_APP_PANEL_DATA => app.on_panel_data(lparam.0),
@@ -6227,6 +6398,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
             } else if crate::topbar::is_theme_setting_change(lparam.0) {
                 app.on_theme_changed();
+                // 外观切换会让托盘整体重绘，短暂抑制提醒触发避免群闪。
+                app.tray_icons.suppress_attention(ATTENTION_RESUBSCRIBE_SUPPRESS);
             }
         }
         WM_DPICHANGED => app.display_dirty_at = Some(Instant::now()),
@@ -6379,7 +6552,7 @@ mod tests {
             overflow: false,
             app_exe: None,
             owner_pid: None,
-            app_hwnds: Vec::new(),
+            app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
         let items = vec![
             mk_item("k_a", "App A", "应用 A 状态"),
@@ -6690,7 +6863,7 @@ mod tests {
             overflow,
             app_exe: None,
             owner_pid: None,
-            app_hwnds: Vec::new(),
+            app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
         let items = vec![
             mk_item("tray:qq", "tray:qq", true),
@@ -6962,10 +7135,14 @@ mod tests {
             last_tray_refresh: None,
             last_tray_details: None,
             tray_details_pending: false,
-            tray_details_skip_flash: false,
             tray_last_canceled: false,
             tray_cancel_streak: 0,
             tray_urgent_pending: false,
+            tray_force_capture: false,
+            last_forced_tray_refresh: None,
+            pending_evaluate: false,
+            pending_learn: HashMap::new(),
+            last_attention_log: None,
             shell_hook_registered: false,
             known_running_exes: Vec::new(),
             tray_promotions: crate::topbar::tray_registry::TrayPromotionController::new(std::process::id()),
@@ -7074,107 +7251,39 @@ mod tests {
     }
 
     #[test]
-    fn tray_refresh_interval_keeps_active_flash_recheck_consistent() {
-        assert_eq!(
-            App::tray_refresh_interval(true, true, false),
-            TRAY_FLASH_RECHECK_DELAY
-        );
-        assert_eq!(
-            App::tray_refresh_interval(false, true, false),
-            Duration::from_millis(u64::from(TRAY_FLASH_IDLE_MS))
-        );
-        assert_eq!(
-            App::tray_refresh_interval(false, false, true),
-            Duration::from_secs(2)
-        );
-        assert_eq!(
-            App::tray_refresh_interval(false, false, false),
-            Duration::from_secs(6)
-        );
-    }
-
-    #[test]
-    fn shell_flash_matches_only_pinned_unflashed_tray_items() {
-        let exe = r"C:\Apps\Chat\Weixin.exe";
-        let pinned_item = TrayItem {
-            key: "tray:100".into(),
-            name: "微信".into(),
-            native_tip: Some("微信".into()),
-            uia_key: Some("tray:100".into()),
-            registration: Some(100),
-            legacy_slot: None,
-            legacy_keys: Vec::new(),
-            overflow: true,
-            app_exe: Some(exe.into()),
-            owner_pid: Some(1234),
-            app_hwnds: Vec::new(),
-        };
-        let unpinned_item = TrayItem {
-            key: "tray:200".into(),
-            uia_key: Some("tray:200".into()),
-            registration: Some(200),
-            app_exe: Some(r"C:\Apps\Other\Other.exe".into()),
-            owner_pid: Some(5678),
-            ..pinned_item.clone()
-        };
-        let items = [pinned_item, unpinned_item];
-        let pinned = vec!["tray:100".to_string()];
-
-        // 1. 匹配同进程或同路径的未闪烁固定项
-        assert!(App::matches_unflashed_pinned_item(&items, &pinned, 1234, "", |_| false));
-        assert!(App::matches_unflashed_pinned_item(
-            &items,
-            &pinned,
-            9999,
-            r"c:\apps\chat\weixin.exe",
-            |_| false
-        ));
-
-        // 2. 已在闪烁中的固定项不再触发紧急采样
-        assert!(!App::matches_unflashed_pinned_item(
-            &items,
-            &pinned,
-            1234,
-            r"c:\apps\chat\weixin.exe",
-            |k| k == "tray:100"
-        ));
-
-        // 3. 未固定的应用不触发
-        assert!(!App::matches_unflashed_pinned_item(
-            &items,
-            &pinned,
-            5678,
-            r"c:\apps\other\other.exe",
-            |_| false
-        ));
+    fn tray_refresh_interval_only_tracks_icon_freshness() {
+        // 提醒已由事件驱动，刷新间隔只区分"有固定图标需要同步"与"任务栏是否可见"。
+        assert_eq!(App::tray_refresh_interval(true, false), TRAY_ICON_REFRESH_MS);
+        assert_eq!(App::tray_refresh_interval(false, true), Duration::from_secs(2));
+        assert_eq!(App::tray_refresh_interval(false, false), Duration::from_secs(6));
     }
 
     #[test]
     fn cancel_streak_backs_off_unless_urgent_wake_pending() {
         // 首次取消保持 350ms 较快复查，连续取消 >=2 次退避到 750ms
         assert_eq!(
-            App::calc_effective_tray_refresh_interval(false, true, 1, false, true, false),
+            App::calc_effective_tray_refresh_interval(false, true, 1, true, false),
             TRAY_CANCELED_RETRY_DELAY
         );
         assert_eq!(
-            App::calc_effective_tray_refresh_interval(false, true, 2, false, true, false),
+            App::calc_effective_tray_refresh_interval(false, true, 2, true, false),
             TRAY_CANCELED_STREAK_DELAY
         );
         assert_eq!(
-            App::calc_effective_tray_refresh_interval(false, true, 5, false, true, false),
+            App::calc_effective_tray_refresh_interval(false, true, 5, true, false),
             TRAY_CANCELED_STREAK_DELAY
         );
 
-        // HSHELL_FLASH 紧急唤醒无视连续取消状态保持 0ms 优先级
+        // 托盘提升状态变化后的加速刷新无视连续取消状态保持 0ms 优先级
         assert_eq!(
-            App::calc_effective_tray_refresh_interval(true, true, 5, false, true, false),
+            App::calc_effective_tray_refresh_interval(true, true, 5, true, false),
             Duration::ZERO
         );
 
         // 非取消路径遵循标准周期
         assert_eq!(
-            App::calc_effective_tray_refresh_interval(false, false, 3, false, true, false),
-            Duration::from_millis(u64::from(TRAY_FLASH_IDLE_MS))
+            App::calc_effective_tray_refresh_interval(false, false, 3, true, false),
+            TRAY_ICON_REFRESH_MS
         );
     }
 }

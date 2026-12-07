@@ -51,7 +51,7 @@ mod tests {
         TrayItem {
             key: key.into(), name: name.into(), native_tip: Some("随时变化的托盘状态".into()),
             uia_key: None, registration: None, legacy_slot: None, legacy_keys: Vec::new(), overflow: false,
-            app_exe: None, owner_pid: None, app_hwnds: Vec::new(),
+            app_exe: None, owner_pid: None, app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         }
     }
 
@@ -883,6 +883,25 @@ pub fn draw_shelf_item_icon(
     dark: bool,
     s: f32,
 ) {
+    draw_shelf_item_icon_with_attention(sf, scratch, font, item, app_icons, tray_icons, cx, cy, size, dark, s, None);
+}
+
+/// 同 `draw_shelf_item_icon`，额外叠加提醒视觉（强调色角标脉冲）。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_shelf_item_icon_with_attention(
+    sf: &mut Surface,
+    scratch: &mut DibTarget,
+    font: HFONT,
+    item: &TrayItem,
+    app_icons: &crate::dock::icons::IconCache,
+    tray_icons: &crate::topbar::tray_mirror::TrayIconCache,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    dark: bool,
+    s: f32,
+    attention: Option<crate::attention::AttentionVisual>,
+) {
     if let Some(px) = item
         .uia_key
         .as_deref()
@@ -891,11 +910,13 @@ pub fn draw_shelf_item_icon(
         .or_else(|| tray_icons.get(&item.key))
     {
         sf.draw_icon_adaptive(&px, cx, cy, size, dark, false, 0.0);
+        draw_attention_badge(sf, cx, cy, size, s, attention);
         return;
     }
     if let Some(exe) = &item.app_exe {
         if let Some(px) = app_icons.pixels(exe, DOCK_ICON_SRC_SIZE) {
             sf.draw_icon_adaptive(&px, cx, cy, size, dark, false, 0.0);
+            draw_attention_badge(sf, cx, cy, size, s, attention);
             return;
         }
     }
@@ -914,6 +935,25 @@ pub fn draw_shelf_item_icon(
     sf.fill_rrect(&br, size * 0.25, if dark { rgb(0x48484A, 1.0) } else { rgb(0xDCE0E8, 1.0) });
     let trc = RECT { left: br.left, top: br.top - 1, right: br.right, bottom: br.bottom + 1 };
     draw_transparent_text_aligned(sf, scratch, &ch, font, &trc, if dark { rgb(0xF5F5F7, 1.0) } else { rgb(0x1D1D1F, 1.0) }, TextAlign::Center, false, s);
+    draw_attention_badge(sf, cx, cy, size, s, attention);
+}
+
+/// 提醒视觉：图标右上角的强调色圆点，常态相位淡出、提醒相位完全显现。
+fn draw_attention_badge(
+    sf: &mut Surface,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    s: f32,
+    attention: Option<crate::attention::AttentionVisual>,
+) {
+    let Some(visual) = attention else { return };
+    let accent = (1.0, 0.231, 0.188);
+    let alpha = if visual.showing_alert { 0.98 } else { 0.22 };
+    let radius = (size * 0.19).max(1.6 * s);
+    let dx = cx + size * 0.42;
+    let dy = cy - size * 0.42;
+    sf.fill_circle(dx, dy, radius, (accent.0, accent.1, accent.2, alpha));
 }
 
 unsafe extern "system" fn popover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
