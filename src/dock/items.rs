@@ -10,8 +10,9 @@ use windows::Win32::UI::Shell::{
     FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_NOASYNC,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, ShowWindowAsync, SC_MINIMIZE, SC_RESTORE,
-    SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_SYSCOMMAND,
+    AllowSetForegroundWindow, GetLastActivePopup, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, ShowWindowAsync, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_SYSCOMMAND,
 };
 
 use crate::config::{DockItem, DockItems};
@@ -344,37 +345,74 @@ fn change_window_state(hwnd: HWND, state: SHOW_WINDOW_CMD, command: u32) {
     }
 }
 
-/// 激活有效窗口，最小化时先请求还原。
-///
-/// 还原请求是异步的，窗口尚未真正脱离最小化状态时 `SetForegroundWindow` 会被系统拒绝，
-/// 因此这里轮询等待窗口可见且非最小化后再夺焦。
-pub fn activate_window(hwnd: HWND) {
-    unsafe {
-        if !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
-            return;
-        }
-        if IsIconic(hwnd).as_bool() {
-            change_window_state(hwnd, SW_RESTORE, SC_RESTORE);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
-            while std::time::Instant::now() < deadline {
-                if !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(16));
-            }
-        }
+/// 判断前台是否是目标窗口或这个窗口拥有的模态对话框。
+pub fn window_is_active(hwnd: HWND, foreground: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER};
+
+    !foreground.0.is_null() && unsafe {
+        !IsIconic(hwnd).as_bool()
+            && (foreground == hwnd || GetAncestor(foreground, GA_ROOTOWNER) == hwnd)
     }
-    bring_to_front(hwnd);
 }
 
-/// 恢复已核对归属的隐藏主窗口，按原来的最小化或最大化状态交给 Windows 显示。
-pub fn restore_hidden_window(hwnd: HWND) {
+/// 尝试切换已显示的窗口。模态窗口持有输入时，把焦点交给该对话框。
+pub fn activate_visible_window(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSENDCHANGING, SWP_NOSIZE,
+    };
+
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let target = if IsWindowEnabled(hwnd).as_bool() {
+            hwnd
+        } else {
+            let popup = GetLastActivePopup(hwnd);
+            if popup == hwnd || crate::taskbar::window_pid(popup) != crate::taskbar::window_pid(hwnd)
+                || !IsWindowVisible(popup).as_bool() || !IsWindowEnabled(popup).as_bool()
+            {
+                return;
+            }
+            popup
+        };
+        if !bring_to_front(target) {
+            // 前台权限被系统拒绝时请求提升普通窗口层级，保持窗口大小和输入队列。
+            let _ = SetWindowPos(target, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
         }
     }
-    activate_window(hwnd);
+}
+
+/// 发送原生显示请求。返回 true 时，调用方需等窗口实际恢复后完成置前。
+pub fn activate_window(hwnd: HWND, restore_if_hidden: bool) -> bool {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let iconic = IsIconic(hwnd).as_bool();
+        if !iconic && IsWindowVisible(hwnd).as_bool() {
+            activate_visible_window(hwnd);
+            return false;
+        }
+        if !iconic && !restore_if_hidden {
+            return false;
+        }
+        if iconic {
+            // 还原、置前都由 WinDock 处理。先将前台权限授予目标进程会使本次置前请求失效。
+            change_window_state(hwnd, SW_RESTORE, SC_RESTORE);
+            let _ = bring_to_front(hwnd);
+            return true;
+        }
+        // 后台托盘的隐藏窗口可能由应用自行置前。显示完成后复核实际焦点。
+        let pid = crate::taskbar::window_pid(hwnd);
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        ShowWindowAsync(hwnd, SW_SHOW).as_bool()
+    }
 }
 
 /// 最小化当前 Dock 条目对应的窗口。
@@ -736,9 +774,50 @@ pub fn detect_winlaunchpad() -> Option<String> {
     None
 }
 
+// 窗口恢复和托盘激活测试共用系统前台，避免并行运行时互相切换焦点。
+#[cfg(test)]
+pub(crate) static WINDOW_ACTIVATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_minimized_window_requests_the_foreground_follow_up() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        let _lock = WINDOW_ACTIVATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+
+        let previous = unsafe { GetForegroundWindow() };
+        let fixture = TestWindow(unsafe {
+            CreateWindowExW(WS_EX_APPWINDOW, w!("Static"), w!("Dock window restore fixture"),
+                WS_OVERLAPPEDWINDOW, 10, 10, 180, 130, None, None, crate::win32::hinstance(), None).unwrap()
+        });
+        unsafe { let _ = ShowWindow(fixture.0, SW_SHOWMINNOACTIVE); }
+        assert!(unsafe { IsIconic(fixture.0).as_bool() });
+
+        // 一次请求即可启动还原，调用方据此等待可见状态再校验前台归属。
+        assert!(activate_window(fixture.0, false));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut message = MSG::default();
+        while unsafe { IsIconic(fixture.0).as_bool() } && std::time::Instant::now() < deadline {
+            unsafe {
+                while PeekMessageW(&mut message, fixture.0, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(unsafe { IsWindowVisible(fixture.0).as_bool() && !IsIconic(fixture.0).as_bool() });
+        crate::win32::restore_foreground_if_owned(fixture.0, previous);
+    }
 
     #[test]
     fn clean_exe_icon_path_handles_quotes_and_index() {

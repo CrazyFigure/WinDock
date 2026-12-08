@@ -17,23 +17,24 @@ use windows::Win32::Graphics::Gdi::GdiFlush;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationElement3, IUIAutomationInvokePattern, TreeScope_Descendants,
-    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_ImageControlTypeId,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationElement3, IUIAutomationInvokePattern, TreeScope_Descendants,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_ControlTypePropertyId, UIA_ImageControlTypeId, UIA_IsOffscreenPropertyId,
     UIA_InvokePatternId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    mouse_event, GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    VIRTUAL_KEY, VK_B, VK_F10, VK_LWIN, VK_RBUTTON, VK_SHIFT,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    VIRTUAL_KEY, VK_B, VK_LWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CopyIcon, FindWindowExW, GetAncestor, GetClassLongPtrW, GetCursorPos,
-    GetForegroundWindow, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    EnumWindows, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
     SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, WindowFromPoint, GA_ROOT, GCLP_HICON,
     GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG,
     SW_SHOWNOACTIVATE, WM_GETICON,
 };
-use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW};
+use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
 
 use crate::ui::{DibTarget, IconPixels};
 use crate::win32::fnv1a64;
@@ -95,6 +96,49 @@ impl TrayItem {
     pub fn settings_id(&self) -> Option<u64> {
         self.legacy_slot.map(|(settings_id, _)| settings_id).or(self.registration)
     }
+}
+
+/// 原生托盘只有唯一入口时，允许跟踪同一安装目录中的主程序和托盘辅助进程。
+pub(crate) fn tray_entry_is_unique(item: &TrayItem, entries: &[TrayItem]) -> bool {
+    let (Some(id), Some(exe)) = (item.registration, item.app_exe.as_deref()) else { return false };
+    let exe = canonical_exe_lower(exe);
+    !exe.is_empty() && entries.iter().any(|entry| entry.registration == Some(id))
+        && !entries.iter().any(|other| {
+        other.registration.is_some_and(|other_id| other_id != id)
+            && other.app_exe.as_deref().is_some_and(|path| {
+                let path = canonical_exe_lower(path);
+                path == exe || tray_popup::same_app_bundle(&path, &exe)
+            })
+    })
+}
+
+/// 同一个进程可注册多个图标，此时只有前后窗口差异或此前确认的句柄能区分具体入口。
+pub(crate) fn tray_owner_is_shared(item: &TrayItem, entries: &[TrayItem]) -> bool {
+    let Some(owner) = item.owner_pid.or_else(|| {
+        (item.owner_pids.len() == 1).then(|| item.owner_pids[0])
+    }) else { return false };
+    entries.iter().any(|other| {
+        other.registration.is_some() && other.registration != item.registration
+            && (other.owner_pid == Some(owner)
+                || (other.owner_pid.is_none() && other.owner_pids.contains(&owner)))
+    })
+}
+
+/// 按实时 PID 验证窗口归属。多个原生入口并存时仅允许明确的实例关联。
+pub(crate) fn tray_owns_window(item: &TrayItem, pid: u32, exe: &str, unique_entry: bool) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if item.owner_pid == Some(pid) || (item.owner_pid.is_none() && item.owner_pids.as_slice() == [pid]) {
+        return true;
+    }
+    if exe.is_empty() || (!unique_entry && item.registration.is_some()) {
+        return false;
+    }
+    item.app_exe.as_deref().is_some_and(|path| {
+        let path = canonical_exe_lower(path);
+        path == exe || (unique_entry && !path.is_empty() && tray_popup::same_app_bundle(&path, exe))
+    })
 }
 
 /// 去掉提示文字里的状态前后缀，只保留应用基础名。
@@ -373,7 +417,7 @@ pub enum TrayTarget {
 }
 
 pub enum TrayOutcome {
-    Native(TrayItem),
+    Native(TrayItem, Option<TrayActivation>),
     Window(TrayItem),
     DockWithoutTray,
     DockHiddenWindow(isize, u32),
@@ -384,6 +428,34 @@ pub struct TrayInvocation {
     pub outcome: TrayOutcome,
     pub snapshot: TraySnapshot,
     pub menu: Option<isize>,
+}
+
+
+/// 托盘回调后新显示的窗口，等借用归还后再决定是否切到前台。
+pub struct TrayActivation {
+    handle: isize,
+    pid: u32,
+    previous_foreground: isize,
+    explorer_pid: u32,
+    input_tick: u32,
+}
+
+impl TrayActivation {
+    pub fn apply(self, input_unchanged: Option<bool>) {
+        let hwnd = HWND(self.handle as *mut _);
+        let active = unsafe { GetForegroundWindow() };
+        let explorer_handoff = crate::taskbar::window_pid(active) == self.explorer_pid
+            && crate::monitor::is_transient_tray_or_popup_class(&crate::win32::class_name(active));
+        // 钩子不可用时退回保守的会话输入检查。
+        if !input_unchanged.unwrap_or_else(|| tray_popup::last_input_tick() == Some(self.input_tick))
+            || (active.0 as isize != self.previous_foreground && !active.0.is_null() && !explorer_handoff)
+            || crate::taskbar::window_pid(hwnd) != self.pid
+            || !visible_interactive_app_window(hwnd)
+        {
+            return;
+        }
+        crate::dock::items::activate_visible_window(hwnd);
+    }
 }
 
 pub struct TrayRefreshRequest {
@@ -406,6 +478,8 @@ struct NativeButton {
 }
 
 const OVERFLOW_CLASSES: &[&str] = &["TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow", "Xaml_WindowedPopupClass"];
+/// 抓图前判定目标窗口是否在响应的探活超时。
+const PRINT_PROBE_TIMEOUT_MS: u32 = 120;
 
 fn with_com<T>(run: impl FnOnce() -> T) -> Option<T> {
     unsafe {
@@ -424,7 +498,7 @@ fn with_com<T>(run: impl FnOnce() -> T) -> Option<T> {
 /// 使用线程本地的 COM 客户端，避免跨线程调用已失效的 UIA 元素。
 fn with_uia<T>(run: impl FnOnce(&IUIAutomation) -> T) -> Option<T> {
     with_com(|| unsafe {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
         // Explorer 无响应时限制单次 UIA 请求的等待，避免任务栏长时间留在临时显示状态。
         if let Ok(client) = uia.cast::<IUIAutomation2>() {
             let _ = client.SetConnectionTimeout(1000);
@@ -460,7 +534,7 @@ pub fn spawn_seed(target: HWND, cache: Arc<TrayIconCache>) -> bool {
     }).is_ok()
 }
 
-/// 采集原生图标。WinDock 持有隐藏任务栏时，在遮罩后用无焦点提示完成采样。
+/// 同步原生图标。需要实时图像时，在静止画面的遮罩后借用任务栏。
 pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefreshRequest) -> bool {
     if IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return false;
@@ -479,9 +553,17 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             } else {
                 None
             }
-            .or_else(|| read_registrations(tray, &cache, generation, stop, None));
+            .or_else(|| read_registrations_within(tray, &cache, generation, REFRESH_SCAN_TIMEOUT));
             if stop() {
                 return TraySnapshot { canceled: true, ..Default::default() };
+            }
+            if peek.is_none() && !surface_on_screen(tray) && !read_overflow {
+                // 隐藏时没有可用的桌面像素。保留已有图标关联，并同步应用提交到 Shell 的注册快照。
+                return TraySnapshot {
+                    registered: registrations_as_items(registered.as_deref()),
+                    generation,
+                    ..Default::default()
+                };
             }
             let reveal = if let Some(peek) = peek {
                 // 后台采样遮罩不启用鼠标透传，并绑定取消信号以在鼠标移入底部时瞬间退出。
@@ -507,16 +589,17 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                             tray,
                             Duration::from_millis(1000),
                             Some(&cancel),
+                            false,
                             |main, _| stop() || main.is_some_and(|buttons| !buttons.is_empty()),
                         )
                     } else {
-                        scan_buttons(uia, tray)
+                        scan_buttons(uia, tray, false)
                     }
                 } else {
-                    scan_buttons(uia, tray)
+                    scan_buttons(uia, tray, false)
                 }
             } else {
-                let (mut main, mut overflow) = scan_buttons(uia, tray);
+                let (mut main, mut overflow) = scan_buttons(uia, tray, false);
                 if !stop() && main.as_ref().is_none_or(Vec::is_empty) {
                     if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
                         if cover.wake_without_focus() {
@@ -525,6 +608,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                                 tray,
                                 Duration::from_millis(1000),
                                 Some(&cancel),
+                                false,
                                 |main, _| stop() || main.is_some_and(|buttons| !buttons.is_empty()),
                             );
                         }
@@ -556,7 +640,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
                         tray,
                         None,
                         None,
-                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                        RDW_INVALIDATE | RDW_ALLCHILDREN,
                     );
                     let _ = DwmFlush();
                 }
@@ -602,7 +686,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             snapshot
         }).unwrap_or_else(|| TraySnapshot { canceled: stop(), ..Default::default() });
         IN_FLIGHT.store(false, Ordering::SeqCst);
-        post_result(HWND(target as *mut _), WM_APP_TRAY_ITEMS, snapshot);
+        post_result(HWND(target as *mut _), WM_APP_TRAY_ITEMS, (cancel, snapshot));
     });
     if spawn.is_err() {
         IN_FLIGHT.store(false, Ordering::SeqCst);
@@ -632,74 +716,81 @@ pub fn spawn_invocation(
     peek: Option<TrayPeek>,
     cache: Arc<TrayIconCache>,
     cover: CoverContext,
-    cancel: Option<Arc<CancelSignal>>,
+    cancel: Arc<CancelSignal>,
 ) -> bool {
     let target = target.0 as isize;
     thread::Builder::new().name("tray-click".into()).spawn(move || {
         let started = Instant::now();
         let result = match request {
-            TrayTarget::Shelf(item) => invoke_item(item, anchor, peek, &cache, cover, None, true, cancel.as_deref()),
+            TrayTarget::Shelf(item) => invoke_item(item, anchor, peek, &cache, cover, None, &cancel),
             TrayTarget::Dock { exe, recent_window } => {
-                invoke_dock_tray(&exe, recent_window, peek, &cache, cover, cancel.as_deref())
+                invoke_dock_tray(&exe, recent_window, peek, &cache, cover, &cancel)
             }
         };
         let elapsed = started.elapsed();
         if elapsed.as_millis() > CLICK_TOTAL_LOG_MS {
             crate::log::log(&format!("托盘点击总耗时 {}ms", elapsed.as_millis()));
         }
-        post_result(HWND(target as *mut _), WM_APP_TRAY_INVOKED, result);
+        post_result(HWND(target as *mut _), WM_APP_TRAY_INVOKED, (cancel, result));
     }).is_ok()
 }
 
 /// Dock 的后台检查无需先显示任务栏。只有确认存在原生图标时才借用任务栏执行点击。
 fn invoke_dock_tray(
-    exe: &str, recent: Option<(isize, u32)>, peek: Option<TrayPeek>, cache: &TrayIconCache, cover: CoverContext,
-    cancel: Option<&CancelSignal>,
+    exe: &str, recent: Option<(isize, u32)>, peek: Option<TrayPeek>, cache: &Arc<TrayIconCache>, cover: CoverContext,
+    cancel: &Arc<CancelSignal>,
 ) -> TrayInvocation {
     let generation = bump_generation();
-    // Dock 侧必须先确认存在原生图标才能点击，扫描只允许被显式取消打断。
-    let stop = || cancel.is_some_and(CancelSignal::is_canceled);
+    // Dock 侧必须先确认存在原生图标才能点击；扫描限时等待，超时按"无注册项"处理而不是卡住。
     let scan_started = Instant::now();
-    let registered = with_com(|| read_registrations(primary_taskbar()?, cache, generation, stop, None)).flatten();
+    let registered = primary_taskbar()
+                .and_then(|tray| {
+            cache.fresh_registrations(crate::taskbar::window_pid(tray))
+                .or_else(|| read_registrations_within(tray, cache, generation, CLICK_SCAN_TIMEOUT))
+        });
     log_click_stage("注册扫描", scan_started.elapsed());
     let snapshot = TraySnapshot { registered: registrations_as_items(registered.as_deref()), generation, ..Default::default() };
-    let Some(entries) = snapshot.registered.as_deref() else {
+    let entries = snapshot.registered.as_deref();
+    let item = entries.and_then(|entries| select_registered_item(entries, exe, recent.map(|(_, pid)| pid)));
+    if cancel.is_canceled() {
         return TrayInvocation { outcome: TrayOutcome::Unavailable, snapshot, menu: None };
-    };
-    let Some(item) = select_registered_item(entries, exe, recent.map(|(_, pid)| pid)) else {
-        return TrayInvocation { outcome: TrayOutcome::DockWithoutTray, snapshot, menu: None };
-    };
-    // 多开且 GUID 图标无法查到回调进程时，优先显示此前实际用过、仍存在的隐藏窗口。
+    }
+    // 托盘注册无法区分多开实例时，只还原此前真实使用过的同一进程窗口。
+    // 没有托盘的应用也可以从 Dock 恢复此前记录的隐藏窗口。
     if let Some((handle, pid)) = recent {
         let hwnd = HWND(handle as *mut _);
-        if item.owner_pid != Some(pid)
-            && entries.iter().any(|other| other.key != item.key && other.app_exe.as_deref()
-                .is_some_and(|path| canonical_exe_lower(path) == exe))
+        let ambiguous = item.is_none() || (item.is_some_and(|item| item.owner_pid != Some(pid))
+            && entries.is_some_and(|entries| entries.iter().filter(|other| other.app_exe.as_deref()
+                .is_some_and(|path| canonical_exe_lower(path) == exe)).count() > 1));
+        if ambiguous
             && crate::taskbar::window_pid(hwnd) == pid
             && crate::taskbar::process_image(pid) == exe
+            && crate::monitor::is_restorable_app_window(hwnd)
             && !unsafe { IsWindowVisible(hwnd).as_bool() }
         {
             return TrayInvocation { outcome: TrayOutcome::DockHiddenWindow(handle, pid), snapshot, menu: None };
         }
     }
-    let mut result = invoke_item(item.clone(), None, peek, cache, cover, registered, false, cancel);
-    if result.snapshot.registered.is_none() {
-        result.snapshot.registered = snapshot.registered;
-        result.snapshot.generation = result.snapshot.generation.max(generation);
-    }
-    result
+    let Some(item) = item else {
+        let outcome = if entries.is_some() { TrayOutcome::DockWithoutTray } else { TrayOutcome::Unavailable };
+        return TrayInvocation { outcome, snapshot, menu: None };
+    };
+    invoke_item(item.clone(), None, peek, cache, cover, registered, cancel)
 }
 
+/// 普通窗口由 Dock 管理，原生图标始终交由 Explorer 派发。
 fn invoke_item(
-    item: TrayItem, anchor: Option<RECT>, peek: Option<TrayPeek>, cache: &TrayIconCache,
-    cover: CoverContext, registered: Option<Arc<[Registration]>>, toggle_window: bool,
-    cancel: Option<&CancelSignal>,
+    item: TrayItem, anchor: Option<RECT>, peek: Option<TrayPeek>, cache: &Arc<TrayIconCache>,
+    cover: CoverContext, registered: Option<Arc<[Registration]>>, cancel: &Arc<CancelSignal>,
 ) -> TrayInvocation {
-    let (ordinary_window, snapshot, menu) = with_uia(|uia| invoke(uia, &item, anchor, peek, cache, cover, registered, toggle_window, cancel))
-        .unwrap_or_else(|| (item.uia_key.is_none(), TraySnapshot::default(), None));
-    let outcome = if ordinary_window { TrayOutcome::Window(item) } else { TrayOutcome::Native(item) };
-    TrayInvocation { outcome, snapshot, menu }
+    if item.uia_key.is_none() {
+        return TrayInvocation { outcome: TrayOutcome::Window(item), snapshot: TraySnapshot::default(), menu: None };
+    }
+    let (snapshot, menu, activation) = with_uia(|uia| invoke(uia, &item, anchor, peek, cache, cover, registered, cancel))
+        .unwrap_or_default();
+    TrayInvocation { outcome: TrayOutcome::Native(item, activation), snapshot, menu }
 }
+
 
 /// 在 DWM 确认遮罩后借用主任务栏，恢复隐藏后才移除遮罩。
 struct TrayReveal {
@@ -717,6 +808,10 @@ impl TrayReveal {
         cover_ctx: CoverContext,
         cancel: Option<Arc<CancelSignal>>,
     ) -> Option<Self> {
+        // 退出过程中不再借用任务栏：否则后台线程会在还原之后又把任务栏显示出来并留下遮罩。
+        if crate::taskbar::is_exiting() {
+            return None;
+        }
         let cover = if conceal {
             Some(tray_popup::taskbar_cover(peek.hwnd(), pass_through, cover_ctx, cancel.clone())?)
         } else {
@@ -727,7 +822,9 @@ impl TrayReveal {
         }
         if let Some(cover) = cover.as_ref().filter(|_| cancel.is_some()) {
             let borrowed = peek.clone();
-            cover.hide_borrowed_on_cancel(move || borrowed.set_visible(false));
+            cover.hide_borrowed_on_cancel(move || {
+                borrowed.set_visible(false)
+            });
         }
         Some(Self { peek, cover, overflow_cover: None, opened_overflow: None })
     }
@@ -735,17 +832,18 @@ impl TrayReveal {
 
 impl Drop for TrayReveal {
     fn drop(&mut self) {
-        if self.peek.set_visible(false) {
-            if let Some(opened) = self.opened_overflow {
-                crate::taskbar::hide_window(opened);
-            }
-            wait_until(|| {
-                !crate::taskbar::is_visible(self.peek.hwnd())
-                    && self.opened_overflow.is_none_or(|hwnd| !crate::taskbar::is_visible(hwnd))
-            });
-            if self.cover.is_some() {
-                unsafe { let _ = DwmFlush(); }
-            }
+        // 借用撤销后显隐已由 TaskbarController 接管，旧线程只能退出。
+        let hidden = self.peek.set_visible(false);
+
+        if let Some(opened) = self.opened_overflow.filter(|_| hidden) {
+            crate::taskbar::hide_window(opened);
+        }
+        wait_until(|| {
+            (!hidden || !crate::taskbar::is_visible(self.peek.hwnd()))
+                && (!hidden || self.opened_overflow.is_none_or(|hwnd| !crate::taskbar::is_visible(hwnd)))
+        });
+        if self.cover.is_some() {
+            unsafe { let _ = DwmFlush(); }
         }
     }
 }
@@ -843,10 +941,13 @@ fn overflow_chevron(uia: &IUIAutomation, tray: HWND) -> Option<IUIAutomationElem
 }
 
 /// Win11 XAML 托盘位于任务栏的另一棵子树。以控件 ID 识别通知图标，旧版才回退到通知工具栏。
-fn scan_buttons(uia: &IUIAutomation, tray: HWND) -> (Option<Vec<NativeButton>>, Option<Vec<NativeButton>>) {
+///
+/// `for_click` 为真时只读取点击必需的属性，跳过抓图与提醒用的 `Image` 子树与 runtime ID：
+/// 这些都是跨进程往返，Explorer 繁忙时会逐个阻塞，点击路径不需要它们。
+fn scan_buttons(uia: &IUIAutomation, tray: HWND, for_click: bool) -> (Option<Vec<NativeButton>>, Option<Vec<NativeButton>>) {
     let mut ordinals = HashMap::new();
-    let main = surface_on_screen(tray).then(|| enumerate_surface(uia, tray, false, &mut ordinals)).flatten();
-    let overflow = overflow_window(tray, true).and_then(|hwnd| enumerate_surface(uia, hwnd, true, &mut ordinals));
+    let main = surface_on_screen(tray).then(|| enumerate_surface(uia, tray, false, &mut ordinals, for_click)).flatten();
+    let overflow = overflow_window(tray, true).and_then(|hwnd| enumerate_surface(uia, hwnd, true, &mut ordinals, for_click));
     (main, overflow)
 }
 
@@ -856,11 +957,12 @@ fn wait_for_buttons(
     tray: HWND,
     timeout: Duration,
     cancel: Option<&CancelSignal>,
+    for_click: bool,
     ready: impl Fn(Option<&[NativeButton]>, Option<&[NativeButton]>) -> bool,
 ) -> (Option<Vec<NativeButton>>, Option<Vec<NativeButton>>) {
     let deadline = Instant::now() + timeout;
     loop {
-        let buttons = scan_buttons(uia, tray);
+        let buttons = scan_buttons(uia, tray, for_click);
         if ready(buttons.0.as_deref(), buttons.1.as_deref()) || Instant::now() >= deadline {
             return buttons;
         }
@@ -879,11 +981,17 @@ fn enumerate_surface(
     hwnd: HWND,
     overflow: bool,
     ordinals: &mut HashMap<String, usize>,
+    for_click: bool,
 ) -> Option<Vec<NativeButton>> {
     unsafe {
         let root = uia.ElementFromHandle(hwnd).ok()?;
         let notify_id = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("NotifyItemIcon")).ok()?;
-        let mut buttons = root.FindAll(TreeScope_Descendants, &notify_id).ok()?;
+        // 一次跨进程读取返回整个按钮列表与定位属性，避免每个按钮单独查询三次。
+        let properties = uia.CreateCacheRequest().ok()?;
+        for property in [UIA_NamePropertyId, UIA_IsOffscreenPropertyId, UIA_BoundingRectanglePropertyId] {
+            properties.AddProperty(property).ok()?;
+        }
+        let mut buttons = root.FindAllBuildCache(TreeScope_Descendants, &notify_id, &properties).ok()?;
         if buttons.Length().ok()? == 0 {
             let legacy = if overflow {
                 (crate::win32::class_name(hwnd) == "NotifyIconOverflowWindow").then_some(hwnd)
@@ -897,7 +1005,7 @@ fn enumerate_surface(
             if let Some(legacy) = legacy {
                 let root = uia.ElementFromHandle(legacy).ok()?;
                 let condition = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0)).ok()?;
-                buttons = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+                buttons = root.FindAllBuildCache(TreeScope_Descendants, &condition, &properties).ok()?;
             }
         }
 
@@ -905,26 +1013,32 @@ fn enumerate_surface(
         let mut items = Vec::new();
         for i in 0..buttons.Length().ok()? {
             let Ok(element) = buttons.GetElement(i) else { continue };
-            let name = element.CurrentName().unwrap_or_default().to_string();
+            let name = element.CachedName().unwrap_or_default().to_string();
             let lower_name = name.to_lowercase();
             // QQ 等应用可能未提供提示文字，仍需保留其控件以便按原生槽位注册。
             if lower_name.contains("windock")
-                || element.CurrentIsOffscreen().map_or(true, |hidden| hidden.as_bool())
+                || element.CachedIsOffscreen().map_or(true, |hidden| hidden.as_bool())
             {
                 continue;
             }
-            let button_rect = element.CurrentBoundingRectangle().unwrap_or_default();
+            let button_rect = element.CachedBoundingRectangle().unwrap_or_default();
             if button_rect.right <= button_rect.left || button_rect.bottom <= button_rect.top {
                 continue;
             }
             // 高 DPI 下按钮远大于图标。只采样其中的 Image，旧工具栏按钮则使用自身范围。
-            let image_rect = element.FindFirst(TreeScope_Descendants, &image_cond)
-                .and_then(|image| image.CurrentBoundingRectangle()).unwrap_or(button_rect);
+            // 点击路径不需要抓图范围，省掉这次跨进程子树查询。
+            let image_rect = if for_click {
+                button_rect
+            } else {
+                element.FindFirst(TreeScope_Descendants, &image_cond)
+                    .and_then(|image| image.CurrentBoundingRectangle()).unwrap_or(button_rect)
+            };
             let base = stable_tray_base_name(&name).to_string();
             let ordinal = ordinals.entry(base).or_default();
             let key = tray_key(&name, *ordinal);
             *ordinal += 1;
-            let runtime_id = crate::attention::element_runtime_id(&element);
+            // runtime ID 供提醒事件区分同名多开实例，点击路径不需要，同样省掉一次跨进程读取。
+            let runtime_id = if for_click { Vec::new() } else { crate::attention::element_runtime_id(&element) };
             let item = TrayItem { key: key.clone(), native_tip: Some(name.clone()), name, uia_key: Some(key), registration: None, legacy_slot: None, legacy_keys: Vec::new(),
                 overflow, app_exe: None, owner_pid: None, app_hwnds: Vec::new(),
                 callback_hwnd: None, callback_uid: None, owner_pids: Vec::new() };
@@ -1002,9 +1116,57 @@ fn read_registrations(
     let registered: Arc<[Registration]> = registered.into();
     let mut latest = cache.registrations.lock().unwrap_or_else(|error| error.into_inner());
     if latest.as_ref().is_none_or(|(_, current, _, _)| *current <= generation) {
-        *latest = Some((crate::taskbar::window_pid(tray), generation, Instant::now(), registered.clone()));
+        *latest = Some((crate::taskbar::window_pid(tray), generation, Some(Instant::now()), registered.clone()));
     }
     Some(registered)
+}
+
+/// 点击线程等待注册扫描的上限：超时沿用缓存注册项继续派发。
+const CLICK_SCAN_TIMEOUT: Duration = Duration::from_millis(800);
+/// 后台采样等待注册扫描的上限。
+const REFRESH_SCAN_TIMEOUT: Duration = Duration::from_millis(2000);
+/// 点击线程构建窗口索引的上限。
+const WINDOW_INDEX_TIMEOUT: Duration = Duration::from_millis(400);
+/// 同一时刻只允许一个注册扫描在途，避免辅助线程堆积互相等锁。
+static SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// 在限定时间内完成注册扫描；超时返回 `None`，调用方沿用缓存注册项继续派发点击。
+///
+/// 全量扫描会对每个注册项做跨进程 `Shell_NotifyIconGetRect`（最多 512 次），Explorer 繁忙时
+/// 可能阻塞数秒到数十秒；直接在点击线程上执行会把整条点击链路拖死（实测曾导致点击排队 47 秒）。
+/// 扫描放在辅助线程里跑：超时后调用方立刻放弃等待，扫描结果晚到仍会写入缓存。
+fn read_registrations_within(
+    tray: HWND,
+    cache: &Arc<TrayIconCache>,
+    generation: u64,
+    timeout: Duration,
+) -> Option<Arc<[Registration]>> {
+    if SCAN_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        crate::log::log("注册扫描: 已有扫描在途，本次沿用缓存");
+        return None;
+    }
+    let cache = cache.clone();
+    let tray = tray.0 as isize;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("tray-scan".into()).spawn(move || {
+        // 扫描线程自己初始化 COM（WIC 解码注册表图标需要）。
+        let tray = HWND(tray as *mut _);
+        let result = with_com(|| read_registrations(tray, &cache, generation, || false, None)).flatten();
+        SCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
+        let _ = sender.send(result);
+    });
+    if spawned.is_err() {
+        SCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
+        crate::log::log("注册扫描: 辅助线程创建失败，放弃本次扫描");
+        return None;
+    }
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => {
+            crate::log::log(&format!("注册扫描超时 {}ms，沿用缓存注册项", timeout.as_millis()));
+            None
+        }
+    }
 }
 
 /// 采集当前已展开溢出面板窗口内各注册项的实时屏幕坐标（若系统仅返回统一折叠箭头则自动过滤失效结果）。
@@ -1075,7 +1237,7 @@ fn read_hidden_overflow(
         // Explorer 一显示面板就把焦点交回应用，后续枚举和抓图可以在后台完成。
         popup.restore_foreground();
         let buttons = wait_for_buttons(
-            uia, tray, Duration::from_millis(if activate { 500 } else { 220 }), Some(cancel),
+            uia, tray, Duration::from_millis(if activate { 500 } else { 220 }), Some(cancel), false,
             |_, overflow| cancel.is_canceled() || overflow.is_some_and(|buttons| buttons.len() >= expected),
         ).1?;
         if cancel.is_canceled() || buttons.is_empty() {
@@ -1124,7 +1286,7 @@ fn read_hidden_overflow(
     }
     // 主动刷新稳定采一张全图；后台通知采样路径则先刷新一次最新图片坐标避免滑入动画坐标偏移。
     let (overflow_captured, live_changed) = if explicit {
-        capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel))
+        capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel), true)
     } else {
         refresh_button_image_rects(uia, &mut buttons);
         (false, false)
@@ -1507,13 +1669,11 @@ fn associate_buttons(
     live_rects: &HashMap<u64, RECT>,
     learned_tips: &HashMap<u64, String>,
 ) {
-    // 同 UID 的实例可以分别位于两区，注册表共享的提升状态无法描述每个实际槽位。
-    let shared_settings: HashSet<_> = registered.iter().filter(|entry| entry.id != entry.settings_id)
-        .map(|entry| entry.settings_id).collect();
+    // 每个回调单独按 Shell 坐标绑定。折叠箭头与通知图标是不同控件，不会作为通知按钮被枚举。
     let mut main_ids = HashSet::new();
     if let Some(buttons) = main {
         let horizontal = buttons.first().is_none_or(|button| horizontal_tray(button.root));
-        let main_slots: Vec<_> = registered.iter().filter(|entry| !entry.overflow || shared_settings.contains(&entry.settings_id))
+        let main_slots: Vec<_> = registered.iter()
             .filter_map(|entry| entry.live_rect().map(|rect| (entry, rect))).collect();
         for button in buttons {
             let mut matches = main_slots.iter().filter(|(entry, rect)| !main_ids.contains(&entry.id)
@@ -1526,7 +1686,7 @@ fn associate_buttons(
     }
     if let Some(buttons) = overflow {
         let registered: Vec<_> = registered.iter().filter(|entry| {
-            !main_ids.contains(&entry.id) && (entry.overflow || shared_settings.contains(&entry.settings_id))
+            !main_ids.contains(&entry.id) && (entry.overflow || live_rects.contains_key(&entry.id))
         }).collect();
         bind_overflow(buttons, &registered, live_rects, learned_tips);
     }
@@ -1545,7 +1705,8 @@ fn belongs_to(root: HWND, point: POINT) -> bool {
 fn print_surface(hwnd: HWND) -> Option<(RECT, DibTarget)> {
     let mut bounds = RECT::default();
     unsafe {
-        if IsHungAppWindow(hwnd).as_bool() {
+        // 短超时探活替代 IsHungAppWindow：后者会等目标响应，繁忙时单次即可阻塞数秒。
+        if !crate::win32::window_responsive(hwnd, PRINT_PROBE_TIMEOUT_MS) {
             return None;
         }
         GetWindowRect(hwnd, &mut bounds).ok()?;
@@ -1651,6 +1812,7 @@ fn capture_overflow_buttons(
     cache: &TrayIconCache,
     generation: u64,
     cancel: Option<&CancelSignal>,
+    covered: bool,
 ) -> (bool, bool) {
     if buttons.is_empty() || overflow_hwnd.0.is_null() {
         return (false, false);
@@ -1689,8 +1851,13 @@ fn capture_overflow_buttons(
                 prev_bounds = Some(bounds);
                 stable_bounds = 1;
             }
-            let frame = tray_popup::capture_screen_excluding_own(bounds).map(|dib| (bounds, dib))
-                .or_else(|| print_surface(overflow_hwnd));
+            // 遮罩上方的桌面像素包含遮罩本身，单独取 Explorer 窗口可以保持远控画面不受影响。
+            let frame = if covered {
+                print_surface(overflow_hwnd)
+            } else {
+                tray_popup::capture_desktop_region(bounds).map(|dib| (bounds, dib))
+                    .or_else(|| print_surface(overflow_hwnd))
+            };
             if let Some((bounds, dib)) = frame {
                 let hash = sample_buttons_surface_hash(&bounds, &dib, buttons);
                 if prev_hash == Some(hash) && hash != 0 {
@@ -1769,7 +1936,12 @@ fn collect_snapshot(
                     .filter(|cropped| looks_like_real_icon(cropped))
                     .and_then(|p| normalize_square(&p, 32))
                 {
-                    icons_changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
+                    let first_live = !cache.is_live(&button.item.key);
+                    let changed = cache.insert_live_if_changed(&button.item.key, pixels, generation);
+                    if let Some(id) = button.item.registration.filter(|_| first_live && changed) {
+                        crate::log::log(&format!("托盘图标已从 Explorer 同步实时图像：{id}"));
+                    }
+                    icons_changed |= changed;
                 }
                 button.item.clone()
             })
@@ -1777,7 +1949,7 @@ fn collect_snapshot(
     });
     let mut overflow_captured = false;
     if let (Some(buttons), Some(hwnd)) = (overflow.as_deref_mut(), overflow_win) {
-        let (captured, changed) = capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None);
+        let (captured, changed) = capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None, covered);
         overflow_captured |= captured;
         icons_changed |= changed;
     }
@@ -1808,18 +1980,8 @@ fn capture_button(button: &NativeButton, covered: bool, printed: &mut Option<Opt
     if button.item.overflow {
         return None;
     }
-    if let Some((bounds, dib)) = printed.get_or_insert_with(|| print_surface(button.root)).as_ref() {
-        if let Some(px) = icon_from_surface(bounds, dib, area) {
-            return Some(px);
-        }
-    }
-    // 若 PrintWindow 失败或表面不可用且未被外部应用遮挡，则排除 WinDock 自有遮罩后直接屏幕采样兜底
-    if !tray_popup::is_occluded_by_external_window(button.root, area) {
-        if let Some(dib) = tray_popup::capture_screen_excluding_own(area) {
-            return icon_from_surface(&area, &dib, area);
-        }
-    }
-    None
+    let (bounds, dib) = printed.get_or_insert_with(|| print_surface(button.root)).as_ref()?;
+    icon_from_surface(bounds, dib, area)
 }
 
 fn invoke_element(element: &IUIAutomationElement) -> bool {
@@ -1831,10 +1993,15 @@ fn invoke_element(element: &IUIAutomationElement) -> bool {
 }
 
 /// 一次发送组合键的按下和释放事件，以保持修饰键状态完整。
+#[allow(dead_code)]
 fn send_chord(modifier: VIRTUAL_KEY, action: VIRTUAL_KEY) -> bool {
     let key = |vk: VIRTUAL_KEY, flags| INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT {
+            wVk: vk, dwFlags: flags,
+            dwExtraInfo: tray_popup::TRAY_INPUT_EXTRA_INFO,
+            ..Default::default()
+        } },
     };
     let down = KEYBD_EVENT_FLAGS(0);
     let input = [key(modifier, down), key(action, down), key(action, KEYEVENTF_KEYUP), key(modifier, KEYEVENTF_KEYUP)];
@@ -1899,119 +2066,127 @@ fn find_target<'a>(
             item.owner_pid,
         );
     }
-    if let Some(key) = item.uia_key.as_deref() {
-        let mut matches = buttons.clone().filter(|button| {
-            (button.item.key == key || button.item.legacy_keys.iter().any(|old| old == key)) && button.item.overflow == item.overflow
-        });
-        if let Some(button) = matches.next().filter(|_| matches.next().is_none()) {
-            return Some(button);
-        }
+    // 实例未按实时位置绑定时，只接受先前已确认的 UIA 键，不能选同名邻居。
+    let mut aliases = buttons.clone().filter(|button| {
+        button.item.registration.is_none()
+            && (item.uia_key.as_deref() == Some(button.item.key.as_str())
+                || item.legacy_keys.contains(&button.item.key))
+    });
+    if let Some(button) = aliases.next().filter(|_| aliases.next().is_none()) {
+        return Some(button);
     }
     item.app_exe.as_deref()?;
     unique_best(buttons.filter(|button| button.item.registration.is_none())
         .filter_map(|button| name_match(&button.item.name, &item.name).map(|rank| (button, rank))))
 }
 
-/// 等待原生托盘的点击点稳定并实际位于对应窗口内。
-fn settle_live_point(root: HWND, live_point: &impl Fn() -> Option<POINT>) -> Option<POINT> {
-    let deadline = Instant::now() + Duration::from_millis(200);
-    let mut last = None;
-    loop {
-        if let Some(point) = live_point().filter(|point| belongs_to(root, *point)) {
-            if last == Some(point) || Instant::now() >= deadline {
-                return Some(point);
-            }
-            last = Some(point);
-        } else if Instant::now() >= deadline {
-            return None;
-        } else {
-            last = None;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// 复核当前命中窗口后再发送物理鼠标动作，可用于 UIA 按钮或 Shell 确认的注册槽位。
-fn click_live_point(root: HWND, live_point: impl Fn() -> Option<POINT>, right: bool) -> (bool, Option<CursorMove>) {
-    if let Some(mut point) = settle_live_point(root, &live_point) {
-        unsafe {
-            let mut old = POINT::default();
-            // 使用经 DPI 校准确认的落点移动光标，避免跨缩放屏幕首次 SetCursorPos 落偏导致后续还原失灵。
-            if GetCursorPos(&mut old).is_ok() && tray_popup::move_cursor_verified(point).is_some() {
-                thread::sleep(Duration::from_millis(16));
-                // 发送输入前再次校验坐标，若刚刚微移则跟进一次。
-                let latest = live_point();
-                if let Some(latest) = latest.filter(|latest| *latest != point && belongs_to(root, *latest)) {
-                    if tray_popup::move_cursor_verified(latest).is_some() {
-                        point = latest;
-                        thread::sleep(Duration::from_millis(16));
-                    }
-                }
-                if live_point() == Some(point) && belongs_to(root, point) {
-                    let mut actual_moved = point;
-                    let _ = GetCursorPos(&mut actual_moved);
-                    if right {
-                        MenuPlacement::set_live_source(actual_moved);
-                    }
-                    let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) }
-                        else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
-                    mouse_event(down, 0, 0, 0, 0);
-                    thread::sleep(Duration::from_millis(25));
-                    mouse_event(up, 0, 0, 0, 0);
-                    if !right {
-                        thread::sleep(Duration::from_millis(35));
-                        let _ = tray_popup::move_cursor_verified(old);
-                    }
-                    return (
-                        true,
-                        right.then_some(CursorMove {
-                            restore_to: old,
-                            moved_to: actual_moved,
-                        }),
-                    );
-                }
-                let _ = tray_popup::move_cursor_verified(old);
-            }
-        }
-    }
-    (false, None)
-}
-
-/// 原生按钮能命中时透传同一鼠标动作。被遮住的按钮可用焦点键盘菜单。
-fn click_button(button: &NativeButton, right: bool) -> (bool, Option<CursorMove>) {
-    if !right && invoke_element(&button.element) {
-        return (true, None);
-    }
-    let live_point = || unsafe { button.element.CurrentBoundingRectangle().ok() }
-        .filter(|rect| rect.right > rect.left && rect.bottom > rect.top).map(center);
-    let clicked = click_live_point(button.root, live_point, right);
-    if clicked.0 {
-        return clicked;
-    }
-    if right && unsafe { button.element.SetFocus().is_ok() } {
-        let focused = || unsafe { button.element.CurrentHasKeyboardFocus().is_ok_and(|focus| focus.as_bool()) };
-        wait_until(focused);
-        if focused() && send_chord(VK_SHIFT, VK_F10) {
-            return (true, None);
-        }
-    }
-    (false, None)
-}
-
-/// 已展开的原生面板能通过 Shell 找到每个注册的确切位置，避免受空提示或 UIA 漏枚举影响。
-fn click_registered_overflow(wnd: HWND, registration: &Registration, entries: &[Registration]) -> bool {
-    let live_point = || {
-        let point = center(registration.live_rect()?);
-        let bounds = crate::win32::window_rect(wnd)?;
-        // 折叠时 Shell 会返回同一个箭头位置，只有实际面板内部的独立槽位才能点击。
-        (point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom)
-            .then_some(point)
+/// 在 UIA 未提供动作时，把一组完整鼠标事件交给仍在该位置的原生按钮。
+fn click_button(button: &NativeButton, right: bool, cancel: &CancelSignal) -> (bool, Option<CursorMove>) {
+    let Some(rect) = (unsafe { button.element.CurrentBoundingRectangle().ok() }) else {
+        return (false, None);
     };
-    let Some(point) = live_point() else { return false };
-    let overlaps = entries.iter().filter(|other| other.id != registration.id).any(|other| {
-        other.live_rect().map(center).is_some_and(|other| other.x.abs_diff(point.x) <= 4 && other.y.abs_diff(point.y) <= 4)
+    let point = center(rect);
+    // UIA 关联结果与当前布局必须一致，且点击前不得有尚未释放的用户按键。
+    if rect != button.button_rect || !belongs_to(button.root, point)
+        || crate::topbar::any_mouse_button_down() || cancel.is_canceled()
+    {
+        return (false, None);
+    }
+
+    let mut origin = POINT::default();
+    if unsafe { GetCursorPos(&mut origin) }.is_err() {
+        return (false, None);
+    }
+    let _cursor = tray_popup::SyntheticCursorGuard::enter();
+    let Some(moved_to) = tray_popup::move_cursor_verified(point) else {
+        return (false, None);
+    };
+    let cursor_move = CursorMove { restore_to: origin, moved_to };
+    let sent = if moved_to == point && belongs_to(button.root, point)
+        && !crate::topbar::any_mouse_button_down() && !cancel.is_canceled()
+    {
+        if right {
+            MenuPlacement::set_live_source(point);
+        }
+        let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) }
+            else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
+        send_tray_mouse_click(down, up)
+    } else {
+        false
+    };
+    if sent && right {
+        (true, Some(cursor_move))
+    } else {
+        // 用户已移动光标时保留其新位置。
+        tray_popup::restore_cursor_near(origin, moved_to, 2);
+        (sent, None)
+    }
+}
+
+/// 按下与抬起在同一批次入队，标记用于阻止 WinDock 消费自己的合成点击。
+fn send_tray_mouse_click(down: MOUSE_EVENT_FLAGS, up: MOUSE_EVENT_FLAGS) -> bool {
+    let events = [down, up].map(|flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT {
+            dwFlags: flags,
+            dwExtraInfo: tray_popup::TRAY_INPUT_EXTRA_INFO,
+            ..Default::default()
+        } },
     });
-    !overlaps && click_live_point(wnd, live_point, false).0
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent == 1 {
+        // 部分提交时结束本次合成按键，不在稍后检查或修改用户的物理按键。
+        unsafe { SendInput(&events[1..], std::mem::size_of::<INPUT>() as i32); }
+    }
+    sent == 2
+}
+
+/// 只有明确知道托盘归属时才交接一次前台权限。
+fn grant_tray_foreground(item: &TrayItem, button: &NativeButton) {
+    let owner = item.owner_pid.or(button.item.owner_pid).or_else(|| {
+        (button.owner_pids.len() == 1).then(|| button.owner_pids[0])
+    });
+    if let Some(pid) = owner {
+        unsafe { let _ = AllowSetForegroundWindow(pid); }
+    }
+}
+
+
+/// 前台接管仅使用已经显示且可以接收输入的普通应用窗口。
+fn visible_interactive_app_window(hwnd: HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+    (unsafe { IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool() && !IsIconic(hwnd).as_bool() })
+        && crate::monitor::is_restorable_app_window(hwnd)
+}
+
+/// 根据托盘入口的归属枚举当前已显示的普通应用窗口。
+fn visible_tray_windows<F: Fn(u32) -> bool>(owns_pid: F) -> HashSet<(isize, u32)> {
+    struct Scan<F> {
+        owns_pid: F,
+        windows: HashSet<(isize, u32)>,
+    }
+    unsafe extern "system" fn collect<F: Fn(u32) -> bool>(hwnd: HWND, data: LPARAM) -> windows::Win32::Foundation::BOOL {
+        let scan = &mut *(data.0 as *mut Scan<F>);
+        if visible_interactive_app_window(hwnd) {
+            let pid = crate::taskbar::window_pid(hwnd);
+            if (scan.owns_pid)(pid) {
+                scan.windows.insert((hwnd.0 as isize, pid));
+            }
+        }
+        true.into()
+    }
+    let mut scan = Scan { owns_pid, windows: HashSet::new() };
+    unsafe { let _ = EnumWindows(Some(collect::<F>), LPARAM(&mut scan as *mut Scan<F> as isize)); }
+    scan.windows
+}
+
+fn one_new_tray_window(
+    before: &HashSet<(isize, u32)>,
+    after: &HashSet<(isize, u32)>,
+) -> Option<(isize, u32)> {
+    let mut shown = after.difference(before);
+    shown.next().copied().filter(|_| shown.next().is_none())
 }
 
 fn invoke(
@@ -2019,293 +2194,196 @@ fn invoke(
     item: &TrayItem,
     anchor: Option<RECT>,
     peek: Option<TrayPeek>,
-    cache: &TrayIconCache,
+    cache: &Arc<TrayIconCache>,
     cover_ctx: CoverContext,
     registered: Option<Arc<[Registration]>>,
-    toggle_window: bool,
-    cancel: Option<&CancelSignal>,
-) -> (bool, TraySnapshot, Option<isize>) {
-    let Some(tray) = primary_taskbar() else { return (item.uia_key.is_none(), TraySnapshot::default(), None) };
-    let right = anchor.is_some();
-    let generation = bump_generation();
-    let pid = crate::taskbar::window_pid(tray);
-    // 整次点击共享一份窗口索引：注册扫描与后续的进程归属兜底都不再重复全量枚举。
-    let windows_index = std::cell::OnceCell::new();
-    let index = || windows_index.get_or_init(tray_registry::WindowIndex::capture);
+    cancel: &Arc<CancelSignal>,
+) -> (TraySnapshot, Option<isize>, Option<TrayActivation>) {
+    let Some(tray) = primary_taskbar() else { return Default::default() };
     let deadline = Instant::now() + CLICK_BUDGET;
-    let over_budget = || cancel.is_some_and(CancelSignal::is_canceled) || Instant::now() >= deadline;
-    // 注册扫描只允许被"用户再次点击"显式打断：若按总预算中断，扫描半途而废会让点击直接落空。
-    let scan_stop = || cancel.is_some_and(CancelSignal::is_canceled);
-    let scan_started = Instant::now();
-    let registered = registered.or_else(|| {
-        let cached = cache.registrations.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
-            .filter(|(owner, _, _, _)| *owner == pid).map(|(_, _, _, entries)| entries.clone());
-        cached.filter(|entries| item.registration.is_some_and(|id| {
-            entries.iter().find(|entry| entry.id == id).is_some_and(|entry| {
-                entry.current_placement().is_some_and(|(rect, overflow)| {
-                    overflow == entry.overflow && (overflow || same_slot(entry.rect, rect, horizontal_tray(tray)))
-                })
-            })
-        }))
-    }).or_else(|| read_registrations(tray, cache, generation, scan_stop, Some(index())));
-    log_click_stage("注册扫描", scan_started.elapsed());
-    if right {
-        // 顶部栏在按下时收到点击，交接前等待物理右键释放，避免释放消息关掉原生菜单。
-        wait_until(|| unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) >= 0 });
+    let stopped = || cancel.is_canceled() || Instant::now() >= deadline;
+    let generation = bump_generation();
+    let tray_pid = crate::taskbar::window_pid(tray);
+    let registered = registered.or_else(|| cache.fresh_registrations(tray_pid))
+        .or_else(|| {
+            // 顶栏已知图标身份。需要重查时只等一次后台注册扫描，避免占住输入链路。
+            item.registration.and_then(|_| read_registrations_within(tray, cache, generation, CLICK_SCAN_TIMEOUT))
+        })
+        // 旧快照只用于识别已有图标，实际位置和实例仍由 Explorer 的实时按钮校验。
+        .or_else(|| cache.registration_snapshot(tray_pid, None));
+    let snapshot = TraySnapshot {
+        registered: registrations_as_items(registered.as_deref()),
+        generation,
+        ..Default::default()
+    };
+    if stopped() {
+        return (snapshot, None, None);
     }
+
     let foreground = unsafe { GetForegroundWindow() };
-    let reveal_started = Instant::now();
     let mut reveal = if let Some(peek) = peek {
-        let Some(reveal) = TrayReveal::start(peek, true, true, cover_ctx.clone(), None) else {
-            return (false, TraySnapshot::default(), None);
+        let Some(reveal) = TrayReveal::start(peek, true, true, cover_ctx.clone(), Some(cancel.clone())) else {
+            return (snapshot, None, None);
         };
+        wait_until_cancel(cancel, || unsafe { IsWindowVisible(tray).as_bool() });
         Some(reveal)
     } else {
         None
     };
-    // 等待异步显示生效，再处理系统的自动隐藏状态。
-    wait_until(|| unsafe { IsWindowVisible(tray).as_bool() });
+    if stopped() {
+        return (snapshot, None, None);
+    }
+    if !surface_on_screen(tray) {
+        // 仅显式点击时唤出系统自动隐藏的托盘，后台刷新不触发键盘输入。
+        let _ = send_chord(VK_LWIN, VK_B);
+        let _ = wait_until_timeout(Some(cancel), Duration::from_millis(350), || surface_on_screen(tray));
+    }
     if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
         cover.sync_zorder();
     }
-    let enum_started = Instant::now();
-    let mut buttons = scan_buttons(uia, tray);
-    let revealed = buttons.0.as_ref().is_none_or(Vec::is_empty) || (right && reveal.is_some());
-    if revealed {
-        // Win+B 让 Explorer 展开自动隐藏的任务栏。
-        send_chord(VK_LWIN, VK_B);
-        let remain = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
-        buttons = wait_for_buttons(uia, tray, remain, cancel, |main, _| {
-            main.is_some_and(|buttons| !buttons.is_empty())
-        });
-        if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {
-            cover.sync_zorder();
-        }
-    }
-    let (mut main, mut overflow) = buttons;
-    if let Some(registered) = registered.as_deref() {
-        let overflow_win = overflow_window(tray, true);
-        let live_rects = overflow.as_ref().map(|_| collect_overflow_live_rects(overflow_win, registered)).unwrap_or_default();
-        let tips = cache.learned_tips_snapshot();
-        associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered, &live_rects, &tips);
-        if let Some(buttons) = overflow.as_deref() {
-            cache.record_learned_tips(buttons);
-        }
-    }
-    log_click_stage("借用任务栏并枚举按钮", enum_started.elapsed());
-    log_click_stage("借用任务栏", reveal_started.elapsed());
-    let mut opened_overflow = None;
-    // 展开原生溢出面板是最慢的一段：超出总预算后直接放弃，按当前最优候选派发。
-    if !over_budget()
-        && find_target(item, main.iter().flatten().chain(overflow.iter().flatten())).is_none()
-        && overflow.as_ref().is_none_or(Vec::is_empty)
-    {
-        // 溢出列表只有展开时才发布 UIA 元素，使用原生箭头打开并重新枚举。
-        if let Some(display) = reveal.as_mut().filter(|display| display.cover.is_some()) {
-            display.overflow_cover = overflow_window(tray, false)
-                .and_then(|w| tray_popup::overflow_cover(w, tray, cache.last_overflow_rect(), true, cover_ctx.clone(), None))
-                .map(|(cover, _)| cover);
-        }
-        // 后台曾无焦点借用面板时，第一次调用箭头可能只清理 Explorer 的旧展开状态。
-        for attempt in 0..2 {
-            if over_budget() {
-                break;
-            }
-            if !overflow_chevron(uia, tray).is_some_and(|chevron| invoke_element(&chevron)) {
-                break;
-            }
-            let expected = registered.as_ref().map_or(1, |entries| entries.iter().filter(|entry| entry.overflow).count().max(1));
-            let registration = registered.as_deref().and_then(|entries| entries.iter().find(|entry| Some(entry.id) == item.registration));
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(if attempt == 0 { 290 } else { 500 }));
-            (main, overflow) = wait_for_buttons(uia, tray, wait, cancel, |_, overflow| {
-                overflow.is_some_and(|buttons| {
-                    // 动画中 Shell 的实际槽位与 UIA 坐标可能差一整行，等两者对齐后再派发。
-                    if let Some(rect) = registration.and_then(Registration::live_rect) {
-                        return buttons.iter().any(|button| same_overflow_slot(rect, button.button_rect));
-                    }
-                    buttons.len() >= expected || find_target(item, buttons.iter()).is_some()
-                })
-            });
-            opened_overflow = overflow_window(tray, true);
-            if let Some(display) = reveal.as_mut() {
-                // 只隐藏 WinDock 为当前交互打开的面板，遮罩在窗口隐藏前持续覆盖。
-                display.opened_overflow = opened_overflow;
-            }
-            // 借用过的 XAML 面板可能仍存在，却没有可点击的按钮。让 Explorer 重开后再匹配。
-            if opened_overflow.is_none() || overflow.as_ref().is_none_or(Vec::is_empty) {
-                continue;
-            }
-            if let Some(registered) = registered.as_deref() {
-                let live_rects = collect_overflow_live_rects(opened_overflow, registered);
-                let tips = cache.learned_tips_snapshot();
-                associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered, &live_rects, &tips);
-                if let Some(buttons) = overflow.as_deref() {
-                    cache.record_learned_tips(buttons);
-                }
-            }
-            break;
-        }
-    }
 
-    // 先发点击。抓图与任务栏重绘不能挡在窗口恢复之前。
-    let snapshot = if right {
-        TraySnapshot::default()
-    } else {
-        TraySnapshot {
-            main: main.as_ref().map(|buttons| buttons.iter().map(|button| button.item.clone()).collect()),
-            overflow: overflow.as_ref().map(|buttons| buttons.iter().map(|button| button.item.clone()).collect()),
-            registered: registrations_as_items(registered.as_deref()),
-            generation,
-            ..Default::default()
+    let (mut main, mut overflow) = scan_buttons(uia, tray, true);
+    let associate = |main: &mut Option<Vec<NativeButton>>, overflow: &mut Option<Vec<NativeButton>>| {
+        if let Some(registered) = registered.as_deref() {
+            let live = overflow.as_ref().map(|_| collect_overflow_live_rects(overflow_window(tray, true), registered))
+                .unwrap_or_default();
+            associate_buttons(main.as_deref_mut(), overflow.as_deref_mut(), registered, &live, &cache.learned_tips_snapshot());
         }
     };
-    let target = find_target(item, main.iter().flatten().chain(overflow.iter().flatten()));
-    let mut cursor = POINT::default();
-    let click_cursor = right && unsafe { GetCursorPos(&mut cursor).is_ok() };
-    let mut menu = None;
-    let foreground_before_click = unsafe { GetForegroundWindow() };
-    // Explorer 为打开溢出区临时接管前台。只有原生按钮确实重新激活原窗口，才将这次顶栏点击视为最小化。
-    let dispatch_from_shell = crate::taskbar::window_pid(foreground_before_click) == pid;
-    let reactivating_foreground = !right && toggle_window && item.registration.is_some() && dispatch_from_shell
-        && foreground_before_click != foreground
-        && crate::monitor::is_restorable_app_window(foreground)
-        && item.app_exe.as_deref().is_some_and(|exe| {
-            crate::taskbar::process_image(crate::taskbar::window_pid(foreground)) == canonical_exe_lower(exe)
-        });
-    let clicked_overflow = !right && item.app_exe.is_some() && registered.as_deref().is_some_and(|entries| {
-        let entry = entries.iter().find(|entry| Some(entry.id) == item.registration
-            && item.owner_pid.is_none_or(|pid| entry.owner_pid == Some(pid)));
-        entry.zip(overflow_window(tray, true)).is_some_and(|(entry, window)| click_registered_overflow(window, entry, entries))
-    });
-    // 左键注入的输入落在 Explorer 上，目标应用不是"最后输入接收进程"，前台锁会拒绝它自发的
-    // SetForegroundWindow。必须在派发点击之前就把前台权限交给归属进程。
-    if !right {
-        let mut granted = Vec::new();
-        if let Some(button) = target.as_ref() {
-            granted.extend(button.owner_pids.iter().copied());
+    associate(&mut main, &mut overflow);
+
+    // Windows 的提升设置先于 Explorer 重排生效，实际折叠状态以当前面板为准。
+    // 主区域未找到的注册项也要检查折叠区，不能只信注册快照上的 overflow。
+    let missing_target = |main: &Option<Vec<NativeButton>>, overflow: &Option<Vec<NativeButton>>| {
+        find_target(item, main.iter().flatten().chain(overflow.iter().flatten())).is_none()
+    };
+    if !stopped() && (item.overflow || item.registration.is_some())
+        && missing_target(&main, &overflow)
+    {
+        // 若托盘刚被唤出且 UIA 列表尚未出现，先给 Explorer 一个短暂布局窗口。
+        if main.as_ref().is_none_or(Vec::is_empty) {
+            (main, overflow) = wait_for_buttons(uia, tray, Duration::from_millis(180), Some(cancel), true,
+                |main, _| main.is_some_and(|buttons| !buttons.is_empty()));
+            associate(&mut main, &mut overflow);
         }
-        if let Some(pid) = item.owner_pid {
-            granted.push(pid);
-        }
-        if granted.is_empty() {
-            if let Some(exe) = item.app_exe.as_deref() {
-                granted.extend(index().exe_pids(exe));
+        if !stopped() && missing_target(&main, &overflow) {
+            let already_open = overflow_window(tray, true).is_some();
+            let mut opened_by_us = false;
+            if !already_open {
+                if let Some(display) = reveal.as_mut() {
+                    if let Some(window) = overflow_window(tray, false) {
+                        display.overflow_cover = tray_popup::overflow_cover(
+                            window, tray, cache.last_overflow_rect(), true, cover_ctx, Some(cancel.clone()),
+                        ).map(|(cover, _)| cover);
+                    }
+                }
+                if let Some(chevron) = overflow_chevron(uia, tray).filter(|_| !stopped()) {
+                    opened_by_us = invoke_element(&chevron);
+                }
             }
-        }
-        for owner_pid in granted {
-            unsafe {
-                let _ = AllowSetForegroundWindow(owner_pid);
+            if already_open || opened_by_us {
+                // 读取到容器不代表目标已完成布局。每次按最新的 Shell 坐标重新匹配。
+                while !stopped() {
+                    if let Some(display) = reveal.as_mut().filter(|_| opened_by_us) {
+                        display.opened_overflow = overflow_window(tray, true).or(display.opened_overflow);
+                    }
+                    (main, overflow) = scan_buttons(uia, tray, true);
+                    associate(&mut main, &mut overflow);
+                    if !missing_target(&main, &overflow) || cancel.wait_timeout(Duration::from_millis(20)) {
+                        break;
+                    }
+                }
             }
         }
     }
-    let dispatch_started = Instant::now();
-    let invoked = clicked_overflow || target.is_some_and(|button| {
-        let Some(anchor) = anchor else { return click_button(button, false).0 };
-        let exe_hint = item.app_exe.as_deref().or(button.item.app_exe.as_deref());
-        let fallback_pids = if button.owner_pids.is_empty() {
-            exe_hint.map(|exe| index().exe_pids(exe)).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let owner_pids = if button.owner_pids.is_empty() { &fallback_pids } else { &button.owner_pids };
-        for &owner_pid in owner_pids {
-            unsafe {
-                let _ = AllowSetForegroundWindow(owner_pid);
-            }
-        }
-        // 汇总注册表、应用窗口和托盘按钮的可执行路径，兼容多进程架构及子进程弹出自绘菜单的场景。
-        let mut owner_exes = Vec::new();
-        for candidate in [item.app_exe.as_ref(), button.item.app_exe.as_ref()].into_iter().flatten() {
-            if !owner_exes.contains(candidate) {
-                owner_exes.push(candidate.clone());
-            }
-        }
-        if let Some(reg_id) = item.registration.or(button.item.registration) {
-            if let Some(entries) = registered.as_deref() {
-                if let Some(entry) = entries.iter().find(|e| e.id == reg_id) {
-                    if !owner_exes.contains(&entry.exe) {
-                        owner_exes.push(entry.exe.clone());
-                    }
-                }
-            }
-        }
-        let target_elevated = owner_pids.iter().any(|&p| is_process_elevated(p));
-        let source = center(button.button_rect);
-        let opened = MenuPlacement::new(
-            anchor,
-            source,
-            click_cursor.then_some(cursor),
-            &item.app_hwnds,
-            owner_pids,
-            &owner_exes,
-            target_elevated,
-        )
-        .open_at(
-            cache.menu_uses_mouse(&button.item.key),
-            // 让 Explorer 对这个通知图标发出原生上下文动作，光标可留在顶部栏。
-            || unsafe { button.element.cast::<IUIAutomationElement3>().and_then(|el| el.ShowContextMenu()).is_ok() },
-            || click_button(button, true),
-        );
-        if let Some(window) = opened.window {
-            menu = Some(window.0 as isize);
-            cache.remember_menu_input(&button.item.key, opened.used_mouse);
-        }
-        opened.dispatched
-    });
-    log_click_stage("派发点击", dispatch_started.elapsed());
-    // 左键已交给 Windows：先等目标应用接管前台，再撤掉借用面板。
-    // 任务栏显隐瞬间 Explorer 可能短暂接管前台，过早撤掉遮罩会与目标应用的夺焦竞争。
-    let pending_reveal = if !right { reveal.take() } else { None };
-    if invoked {
-        if !right {
-            // 左键后留出应用更新通知图标的时间。
-            thread::sleep(Duration::from_millis(180));
-            let learn_window = dispatch_from_shell && item.registration.is_some() && item.app_exe.is_some();
-            let wait_started = Instant::now();
-            if reactivating_foreground || learn_window {
-                let remain = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
-                let _ = wait_until_timeout(cancel, remain, || {
-                    let active = unsafe { GetForegroundWindow() };
-                    !active.0.is_null() && crate::taskbar::window_pid(active) != pid
-                });
-            }
-            log_click_stage("等待目标接管前台", wait_started.elapsed());
-            // Explorer 交回前台后核对实际应用与回调进程，记住本次真正恢复的窗口。
-            if learn_window {
-                let active = unsafe { GetForegroundWindow() };
-                let owner = crate::taskbar::window_pid(active);
-                if let (Some(id), Some(exe)) = (item.registration, item.app_exe.as_deref()) {
-                    if unsafe { IsWindowVisible(active).as_bool() } && owner != pid
-                        && item.owner_pid.is_none_or(|expected| expected == owner)
-                        && crate::taskbar::process_image(owner) == canonical_exe_lower(exe)
-                    {
-                        cache.remember_invoked_window(id, active.0 as isize, owner);
-                    }
-                }
-            }
-            if reactivating_foreground {
-                if unsafe { GetForegroundWindow() == foreground && IsWindowVisible(foreground).as_bool()
-                    && !IsIconic(foreground).as_bool() }
-                {
-                    crate::dock::items::minimize_window(foreground);
-                }
-            }
-        }
-    } else if revealed {
-        // 点击未被确认派发：只有前台仍被 Explorer 的临时面板占着时才还原，
-        // 绝不把已经自行到前台的目标应用又压回去。
+    let Some(button) = find_target(item, main.iter().flatten().chain(overflow.iter().flatten())).filter(|_| !cancel.is_canceled()) else {
         restore_tray_foreground(tray, foreground);
+        crate::log::log(&format!("托盘点击：{} 未匹配到原生按钮（主区 {}、折叠区 {}）",
+            item.name, main.as_ref().map_or(0, Vec::len), overflow.as_ref().map_or(0, Vec::len)));
+        return (snapshot, None, None);
+    };
+    grant_tray_foreground(item, button);
+
+    if let Some(anchor) = anchor {
+        let mut cursor = POINT::default();
+        let cursor = unsafe { GetCursorPos(&mut cursor).is_ok() }.then_some(cursor);
+        let mut pids = button.owner_pids.clone();
+        pids.extend(item.owner_pids.iter().copied());
+        pids.extend(item.owner_pid);
+        pids.sort_unstable();
+        pids.dedup();
+        let exes: Vec<_> = button.item.app_exe.iter().chain(item.app_exe.iter()).cloned().collect();
+        let elevated = pids.iter().any(|&pid| is_process_elevated(pid));
+        let opened = MenuPlacement::new(anchor, center(button.button_rect), cursor, &item.app_hwnds, &pids, &exes, elevated)
+            .open_at(
+                cache.menu_uses_mouse(&button.item.key),
+                || button.element.cast::<IUIAutomationElement3>()
+                    .is_ok_and(|el| !cancel.is_canceled() && unsafe { el.ShowContextMenu().is_ok() }),
+                || if stopped() { (false, None) } else { click_button(button, true, cancel) },
+            );
+        if let Some(window) = opened.window {
+            cache.remember_menu_input(&button.item.key, opened.used_mouse);
+            return (snapshot, Some(window.0 as isize), None);
+        }
+        if !opened.dispatched {
+            restore_tray_foreground(tray, foreground);
+        }
+    } else if !cancel.is_canceled() {
+        // 以刚匹配的注册项为准。单入口应用可以由同一安装树中的辅助进程显示窗口。
+        let window_item = if button.item.registration.is_some() { &button.item } else { item };
+        let entries = snapshot.registered.as_deref().unwrap_or_default();
+        let unique_entry = tray_entry_is_unique(window_item, entries);
+        let shared_owner = tray_owner_is_shared(window_item, entries);
+        let owns_pid = |pid| {
+            let exe = if unique_entry || window_item.registration.is_none() {
+                crate::taskbar::process_image(pid)
+            } else {
+                String::new()
+            };
+            tray_owns_window(window_item, pid, &exe, unique_entry)
+        };
+        let before = visible_tray_windows(owns_pid);
+        // 优先让 Explorer 发送原生激活通知，应用自行决定创建、恢复或切换哪个窗口。
+        let dispatched = invoke_element(&button.element)
+            || (!cancel.is_canceled() && click_button(button, false, cancel).0);
+        if dispatched {
+            let input_tick = tray_popup::last_input_tick();
+            // 等应用自行切换到前台，或记录一次确实显示在底层的目标窗口。
+            let arrived = || {
+                let active = unsafe { GetForegroundWindow() };
+                let pid = crate::taskbar::window_pid(active);
+                if visible_interactive_app_window(active) && owns_pid(pid)
+                    && (!shared_owner || !before.contains(&(active.0 as isize, pid)))
+                {
+                    if let Some(id) = window_item.registration {
+                        cache.remember_invoked_window(id, active.0 as isize, pid);
+                    }
+                    return true;
+                }
+                false
+            };
+            let _ = wait_until_timeout(Some(cancel), Duration::from_millis(650), arrived);
+            if !cancel.is_canceled() {
+                if let Some(input_tick) = input_tick {
+                    if let Some((handle, pid)) = one_new_tray_window(&before, &visible_tray_windows(owns_pid)) {
+                        if let Some(id) = window_item.registration {
+                            cache.remember_invoked_window(id, handle, pid);
+                        }
+                        return (snapshot, None, Some(TrayActivation {
+                            handle,
+                            pid,
+                            previous_foreground: foreground.0 as isize,
+                            explorer_pid: tray_pid,
+                            input_tick,
+                        }));
+                    }
+                }
+            }
+        } else {
+            restore_tray_foreground(tray, foreground);
+        }
     }
-    // 目标应用已接管前台（或确认未派发）后再收尾隐藏借用面板。
-    if let Some(reveal) = pending_reveal {
-        drop(reveal);
-    } else if let Some(window) = opened_overflow {
-        crate::taskbar::hide_window(window);
-    }
-    // 找到原生托盘时，即使系统拒绝派发输入，也不以窗口系统菜单代替托盘菜单。
-    (target.is_none() && item.uia_key.is_none(), snapshot, menu)
+    (snapshot, None, None)
 }
 
 /// 托盘图标缓存来源标记：实时屏幕/窗口采集优先级高于注册表 `IconSnapshot` 静态快照。
@@ -2408,7 +2486,7 @@ pub struct TrayIconCache {
     inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
     bytes: std::sync::atomic::AtomicUsize,
     mouse_menus: Mutex<HashSet<String>>,
-    registrations: Mutex<Option<(u32, u64, Instant, Arc<[Registration]>)>>,
+    registrations: Mutex<Option<(u32, u64, Option<Instant>, Arc<[Registration]>)>>,
     /// 同路径同 UID 的图标各自保留对应的回调窗口，完整扫描成功后才更新。
     legacy_owners: Mutex<HashMap<u64, (isize, u32)>>,
     /// 事件驱动的提醒状态机（取代原有的像素采样闪烁）。
@@ -2475,16 +2553,24 @@ impl TrayIconCache {
     }
 
     fn fresh_registrations_at(&self, tray_pid: u32, now: Instant) -> Option<Arc<[Registration]>> {
+        self.registration_snapshot(tray_pid, Some(now))
+    }
+
+    /// 快照归属于指定的 Explorer。常规刷新要求时效，点击已有图标时可以用旧身份重新核对活动槽位。
+    fn registration_snapshot(&self, tray_pid: u32, fresh_at: Option<Instant>) -> Option<Arc<[Registration]>> {
         let guard = self.registrations.lock().unwrap_or_else(|error| error.into_inner());
         guard.as_ref().and_then(|(owner, _, saved_at, entries)| {
-            (*owner == tray_pid && now.saturating_duration_since(*saved_at) < REGISTRATION_CACHE_TTL)
-                .then(|| entries.clone())
+            (*owner == tray_pid && fresh_at.is_none_or(|now| {
+                saved_at.is_some_and(|saved_at| now.saturating_duration_since(saved_at) < REGISTRATION_CACHE_TTL)
+            })).then(|| entries.clone())
         })
     }
 
-    /// 运行应用列表变动或 Explorer 重建时主动使注册缓存失效，确保新托盘图标立即可见。
+    /// 运行应用列表变动时要求重新扫描，保留已有图标的注册身份供点击与实时槽位核对。
     pub fn invalidate_registrations(&self) {
-        *self.registrations.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        if let Some((_, _, saved_at, _)) = self.registrations.lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
+            *saved_at = None;
+        }
     }
 
     /// 读取最近一次已确认的有效溢出面板矩形。
@@ -3613,7 +3699,7 @@ mod tests {
         let cache = TrayIconCache::default();
         let now = Instant::now();
         let entries: Arc<[Registration]> = Vec::new().into();
-        *cache.registrations.lock().unwrap() = Some((42, 1, now, entries));
+        *cache.registrations.lock().unwrap() = Some((42, 1, Some(now), entries));
 
         assert!(cache.fresh_registrations_at(42, now + Duration::from_secs(2)).is_some());
         assert!(cache.fresh_registrations_at(99, now + Duration::from_secs(2)).is_none());
@@ -3621,6 +3707,88 @@ mod tests {
 
         cache.invalidate_registrations();
         assert!(cache.fresh_registrations_at(42, now).is_none());
+        assert!(cache.registration_snapshot(42, None).is_some());
+        assert!(cache.registration_snapshot(99, None).is_none());
+    }
+
+    #[test]
+    fn tray_window_association_preserves_instances_and_follows_a_single_helper() {
+        let main_path = r"c:\apps\manager\tray.exe";
+        let window_path = r"c:\apps\manager\qt\window.exe";
+        let mut tray = registered_tray_item(main_path, 10);
+        tray.owner_pid = Some(70);
+        let entries = [tray.clone()];
+        let unique = tray_entry_is_unique(&tray, &entries);
+        assert!(unique);
+        assert!(tray_owns_window(&tray, 71, window_path, unique));
+        assert!(tray_owns_window(&tray, 72, main_path, unique));
+        assert!(!tray_owns_window(&tray, 73, r"c:\apps\unrelated\tray.exe", unique));
+
+        let mut other = registered_tray_item(main_path, 11);
+        other.owner_pid = Some(72);
+        let unique = tray_entry_is_unique(&tray, &[tray.clone(), other.clone()]);
+        assert!(!unique);
+        assert!(tray_owns_window(&tray, 70, main_path, unique));
+        assert!(!tray_owns_window(&tray, 72, main_path, unique));
+        assert!(!tray_owns_window(&tray, 71, window_path, unique));
+
+        other.owner_pid = Some(70);
+        assert!(tray_owner_is_shared(&tray, &[tray.clone(), other]));
+        assert!(!tray_entry_is_unique(&tray, &[]));
+    }
+
+    #[test]
+    fn tray_activation_requires_one_new_window_from_the_instance() {
+        let before = HashSet::from([(7, 100)]);
+        assert_eq!(one_new_tray_window(&before, &before), None);
+        assert_eq!(one_new_tray_window(&before, &HashSet::from([(7, 100), (8, 100)])), Some((8, 100)));
+        assert_eq!(one_new_tray_window(&before, &HashSet::from([(7, 100), (8, 100), (9, 100)])), None);
+    }
+
+    #[test]
+    fn first_tray_activation_raises_a_new_native_window_without_resizing_it() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        let _lock = crate::dock::items::WINDOW_ACTIVATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+
+        let make_window = |title| {
+            TestWindow(unsafe {
+                CreateWindowExW(WS_EX_APPWINDOW, w!("Static"), title, WS_OVERLAPPEDWINDOW,
+                    30, 30, 180, 140, None, None, crate::win32::hinstance(), None).unwrap()
+            })
+        };
+        let blocker = make_window(w!("Tray activation foreground fixture"));
+        let opened = make_window(w!("Tray activation callback fixture"));
+        let pid = std::process::id();
+        let foreground = unsafe { GetForegroundWindow() };
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE;
+        unsafe { SetWindowPos(blocker.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap(); }
+        let before = visible_tray_windows(|owner| owner == pid);
+
+        // 模拟原生托盘回调把窗口显示在已有窗口后方。
+        unsafe { SetWindowPos(opened.0, blocker.0, 0, 0, 0, 0, flags).unwrap(); }
+        let (handle, owner) = one_new_tray_window(&before, &visible_tray_windows(|owner| owner == pid)).unwrap();
+        assert_eq!(handle, opened.0.0 as isize);
+        assert_eq!(unsafe { GetWindow(opened.0, GW_HWNDPREV) }.unwrap(), blocker.0);
+        let bounds = crate::win32::window_rect(opened.0).unwrap();
+        let request = || TrayActivation {
+            handle, pid: owner, previous_foreground: foreground.0 as isize,
+            explorer_pid: 0, input_tick: 0,
+        };
+
+        // 新的点击或按键优先。单独移动鼠标不阻止这次已确认的置前。
+        request().apply(Some(false));
+        assert_eq!(unsafe { GetWindow(opened.0, GW_HWNDPREV) }.unwrap(), blocker.0);
+        request().apply(Some(true));
+        assert_eq!(unsafe { GetWindow(blocker.0, GW_HWNDPREV) }.unwrap(), opened.0);
+        assert_eq!(crate::win32::window_rect(opened.0), Some(bounds));
+        crate::win32::restore_foreground_if_owned(opened.0, foreground);
     }
 
     #[test]

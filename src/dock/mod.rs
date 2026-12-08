@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT, HGDIOBJ, AC_SRC_OVER, BLENDFU
 use windows::Win32::System::Com::{IDataObject, FORMATETC, TYMED_HGLOBAL, DVASPECT_CONTENT};
 use windows::Win32::System::Ole::{RegisterDragDrop, IDropTarget, IDropTarget_Impl, DROPEFFECT_NONE, CF_HDROP};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1245,6 +1245,12 @@ unsafe extern "system" fn trigger_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Explorer 合成鼠标动作偶遇自身窗口时，不进入 Dock 的点击处理。
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP)
+        && crate::topbar::tray_popup::is_tray_mouse_message()
+    {
+        return LRESULT(0);
+    }
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
@@ -1263,7 +1269,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         windows::Win32::UI::Controls::WM_MOUSELEAVE => {
             crate::app::with_app(hwnd, |app| app.dock_mouse_leave(hwnd));
         }
-        WM_LBUTTONDOWN => {
+        // 注册了双击消息，系统会用它替换第二次按下。
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let x = crate::win32::get_x_lparam(lparam.0) as f32;
             let y = crate::win32::get_y_lparam(lparam.0) as f32;
             let _ = SetCapture(hwnd);
@@ -1273,9 +1280,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_LBUTTONUP => {
             let x = crate::win32::get_x_lparam(lparam.0) as f32;
             let y = crate::win32::get_y_lparam(lparam.0) as f32;
-            // 必须先处理抬起事件再释放捕获，否则 ReleaseCapture 同步触发 WM_CAPTURECHANGED 会提前清空 press/drag
             crate::app::with_app(hwnd, |app| app.dock_lbutton_up(hwnd, x, y));
-            let _ = ReleaseCapture();
+            // 主处理器忙而无法进入时也必须释放本窗口的捕获。
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {

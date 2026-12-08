@@ -807,6 +807,12 @@ impl TopBar {
 }
 
 unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 通过消息附加数据过滤自己的托盘合成点击，即使消息晚到也适用。
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP)
+        && tray_popup::is_tray_mouse_message()
+    {
+        return LRESULT(0);
+    }
     match msg {
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -846,7 +852,9 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             crate::app::with_app(hwnd, |app| app.topbar_lbutton_up(hwnd, x, y));
             return LRESULT(0);
         }
-        WM_RBUTTONDOWN => {
+        WM_RBUTTONDOWN => return LRESULT(0),
+        // 用户完成右键后再交给 Explorer，防止物理抬起命中底部 Dock。
+        WM_RBUTTONUP => {
             let x = crate::win32::get_x_lparam(lparam.0);
             let y = crate::win32::get_y_lparam(lparam.0);
             crate::app::with_app(hwnd, |app| app.topbar_click(hwnd, x, y, true));

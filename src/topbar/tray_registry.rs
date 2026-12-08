@@ -22,7 +22,7 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, IsHungAppWindow, HWND_MESSAGE,
+    EnumWindows, FindWindowExW, HWND_MESSAGE,
 };
 
 use crate::taskbar::{canonical_exe_lower, process_image, window_pid};
@@ -32,6 +32,8 @@ use crate::win32::from_wide;
 const SETTINGS: PCWSTR = w!("Control Panel\\NotifyIconSettings");
 const MAX_SETTINGS: u32 = 512;
 const MAX_ICON_BYTES: u32 = 256 * 1024;
+/// 判定任务栏是否在响应的探活超时：足够区分繁忙与正常，又不会把扫描线程拖住。
+const TRAY_PROBE_TIMEOUT_MS: u32 = 120;
 
 /// 注册项和当前屏幕位置都有效时才使用该项，历史记录不会出现在顶部栏中。
 pub(super) struct Registration {
@@ -87,15 +89,7 @@ impl Registration {
         active_rect(hwnd, uid, guid)
     }
 
-    /// 点击时直接核对目标的 Shell 坐标与显隐设置，防止使用已经调整过的旧槽位。
-    pub fn current_placement(&self) -> Option<(RECT, bool)> {
-        let rect = self.live_rect()?;
-        let key = settings()?;
-        let child: Vec<_> = self.settings_id.to_string().encode_utf16().chain([0]).collect();
-        let overflow = self.id != self.settings_id
-            || dword(key.0, PCWSTR(child.as_ptr()), w!("IsPromoted")) != Some(1);
-        Some((rect, overflow))
-    }
+
 }
 
 /// 映射 Windows 11 系统托盘常见内置 GUID 的本地化/英文显示名称，弥补注册表 InitialTooltip 为空的场景。
@@ -282,6 +276,10 @@ fn executable_path(raw: String) -> String {
 }
 
 /// 通知图标的回调窗口可以是普通隐藏窗或消息窗。每个进程只查一次实际映像路径。
+///
+/// 索引只在后台线程里构建一次再整体交给调用方，句柄本身可跨线程传递。
+unsafe impl Send for WindowIndex {}
+
 unsafe extern "system" fn collect_window_pid(hwnd: HWND, data: LPARAM) -> BOOL {
     let windows = &mut *(data.0 as *mut HashMap<u32, Vec<HWND>>);
     windows.entry(window_pid(hwnd)).or_default().push(hwnd);
@@ -349,6 +347,21 @@ impl WindowIndex {
     pub(super) fn pid_of(&self, hwnd: HWND) -> u32 {
         self.pid_of.get(&(hwnd.0 as isize)).copied().unwrap_or_else(|| window_pid(hwnd))
     }
+}
+
+/// 限时构建窗口索引；超时返回 `None`，调用方按"无索引"降级。
+///
+/// 索引要枚举全桌面窗口并对每个进程查询映像路径，进程繁忙时可能明显变慢，
+/// 直接在点击线程上执行会把点击拖住，因此放到辅助线程并限时等待。
+pub(super) fn capture_within(timeout: std::time::Duration) -> Option<WindowIndex> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("tray-winindex".into()).spawn(move || {
+        let _ = sender.send(WindowIndex::capture());
+    });
+    if spawned.is_err() {
+        return None;
+    }
+    receiver.recv_timeout(timeout).ok()
 }
 
 fn active_rect(hwnd: HWND, uid: u32, guid: GUID) -> Option<RECT> {
@@ -426,7 +439,9 @@ pub(super) fn active_registrations(
     snapshot_unchanged: impl Fn(u64, u64) -> bool,
     canceled: impl Fn() -> bool,
 ) -> Option<Vec<Registration>> {
-    if unsafe { IsHungAppWindow(tray).as_bool() } {
+    // 短超时探活替代 IsHungAppWindow：后者会等 Explorer 响应，繁忙时单次即可阻塞数秒，
+    // 直接拖长注册扫描（点击线程与后台采样都在这条路径上）。
+    if !crate::win32::window_responsive(tray, TRAY_PROBE_TIMEOUT_MS) {
         return None;
     }
     let key = settings()?;

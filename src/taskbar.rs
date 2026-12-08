@@ -3,6 +3,7 @@
 //! 安全策略：先创建双栏与守护进程并落盘 `taskbar_recovery.json`，再隐藏任务栏；
 //! 退出/崩溃/卡死时按记录 100% 还原任务栏可见性与原始 `ABS_AUTOHIDE` 状态。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,26 @@ pub const WM_APP_TASKBAR_RESHOW: u32 = windows::Win32::UI::WindowsAndMessaging::
 static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static HOOK: Mutex<Option<isize>> = Mutex::new(None);
 static MAIN_HWND: Mutex<isize> = Mutex::new(0);
+/// 隐藏所有权门禁：只有 WinDock 仍处于「隐藏任务栏模式」时才允许隐藏。
+///
+/// 卡住的点击线程、遮罩线程与看门狗都可能在 `restore_all()` 之后才收尾并调用 `hide_window`，
+/// 把已经还原的任务栏再次隐藏且无人还原（表现为退出 WinDock 后原生任务栏不出现）。
+static HIDE_ALLOWED: AtomicBool = AtomicBool::new(false);
+/// 门禁拒绝隐藏只记一次日志，避免刷屏。
+static HIDE_REFUSED_LOGGED: AtomicBool = AtomicBool::new(false);
+/// 进程正在退出：后台线程不得再借用任务栏或创建遮罩。
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// 标记进程正在退出：立即交出隐藏所有权，并阻止后台线程继续借用任务栏。
+pub fn mark_exiting() {
+    EXITING.store(true, Ordering::SeqCst);
+    HIDE_ALLOWED.store(false, Ordering::SeqCst);
+}
+
+/// 进程是否正在退出。
+pub fn is_exiting() -> bool {
+    EXITING.load(Ordering::SeqCst)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecoveryRecord {
@@ -216,6 +237,13 @@ pub fn set_autohide(enable: bool) -> bool {
 }
 
 pub fn hide_window(hwnd: HWND) {
+    // 所有权门禁：已恢复/退出后的迟到隐藏一律失效，保证原生任务栏必然还原。
+    if !HIDE_ALLOWED.load(Ordering::SeqCst) {
+        if !HIDE_REFUSED_LOGGED.swap(true, Ordering::SeqCst) {
+            log::log("任务栏隐藏门禁: 已恢复或正在退出，拒绝迟到的隐藏请求");
+        }
+        return;
+    }
     unsafe {
         let _ = ShowWindowAsync(hwnd, SW_HIDE);
     }
@@ -384,6 +412,9 @@ impl TaskbarController {
 
     /// 隐藏全部任务栏并落盘恢复记录。调用前必须已存在可见桌面入口。
     pub fn hide_all(&mut self, main_pid: u32, autohide: bool) -> bool {
+        // 先接管隐藏所有权，再撤销借用，避免借用收尾的补隐藏被门禁拒绝。
+        HIDE_ALLOWED.store(true, Ordering::SeqCst);
+        HIDE_REFUSED_LOGGED.store(false, Ordering::SeqCst);
         self.end_tray_peek();
         let bars = find_taskbars();
         if bars.is_empty() {
@@ -420,6 +451,8 @@ impl TaskbarController {
 
     /// 恢复任务栏：撤销隐藏、还原原始自动隐藏状态、清除记录。
     pub fn restore_all(&mut self) {
+        // 必须先交出隐藏所有权：`end_tray_peek` 与后台线程的迟到隐藏都不得再把任务栏藏起来。
+        HIDE_ALLOWED.store(false, Ordering::SeqCst);
         self.end_tray_peek();
         if let Some(rec) = self.record.take() {
             unsafe {
@@ -442,6 +475,8 @@ impl TaskbarController {
 
     /// 临时显示/隐藏（不改变记录，临时显示期间防回弹放行）。
     pub fn set_temporary_show(&mut self, show: bool) {
+        // 临时显示期间交出隐藏所有权，期间的迟到隐藏一律失效。
+        HIDE_ALLOWED.store(!show, Ordering::SeqCst);
         self.end_tray_peek();
         if self.record.is_none() {
             return;
@@ -474,9 +509,16 @@ impl TaskbarController {
     }
 
     /// 用户切换显隐或 Explorer 重启时，撤销后台借用，新的显隐选择优先。
+    ///
+    /// 撤销时必须补一次隐藏：借用句柄一旦停用，`TrayPeek::set_visible(false)` 就会直接返回 false，
+    /// 依赖它收尾的遮罩/交互线程会漏掉隐藏，导致任务栏残留可见并置顶挡住应用窗口。
     pub fn end_tray_peek(&mut self) {
         if let Some(peek) = self.tray_peek.take() {
             *peek.active.lock().unwrap_or_else(|error| error.into_inner()) = false;
+            if !self.temp_show && is_visible(peek.hwnd()) {
+                log::log("托盘借用结束: 任务栏仍可见，补一次隐藏");
+                hide_window(peek.hwnd());
+            }
         }
     }
 
@@ -508,6 +550,10 @@ impl TaskbarController {
 
     /// Explorer 重启（TaskbarCreated）：重新发现任务栏，仍处于隐藏态则重应用。
     pub fn on_taskbar_created(&mut self) {
+        // 记录仍在说明仍处于隐藏模式：先恢复隐藏所有权，再撤销借用。
+        if self.record.is_some() && !self.temp_show {
+            HIDE_ALLOWED.store(true, Ordering::SeqCst);
+        }
         self.end_tray_peek();
         let Some(rec) = self.record.as_mut() else { return };
         let bars = find_taskbars();

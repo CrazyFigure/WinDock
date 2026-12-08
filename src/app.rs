@@ -102,6 +102,8 @@ const TIMER_TOPBAR_LEAVE_SYNC: usize = 9;
 const TIMER_IME_SYNC: usize = 10;
 /// 面板操作或输入法切换后一次性复查定时器。
 const TIMER_IME_RECHECK: usize = 11;
+/// 在有效点击发出的异步恢复完成后，把窗口切到前台。
+const TIMER_WINDOW_RESTORE: usize = 12;
 const HK_DOCK: i32 = 7001;
 const HK_TOPBAR: i32 = 7002;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -391,6 +393,77 @@ struct TrayClick {
     is_popover: bool,
 }
 
+/// 端到端耗时超过该值才写日志（正常点击不刷屏）。
+const CLICK_E2E_LOG_MS: u128 = 800;
+/// 校验目标是否真正到前台的最长观察时间。
+const CLICK_E2E_WATCH_MS: u64 = 3000;
+
+/// 一次左键点击的端到端追踪：覆盖"排队等待 / 走向 / 点击线程 / 结果处理 / 窗口到前台"。
+///
+/// 上一轮只在点击线程内埋点，快路径与主线程排队完全没有日志，
+/// 导致"点击后完全没反应、很久窗口才出现"这类问题无处定位。
+struct ClickTrace {
+    /// 点击受理时刻（排队中的后续点击沿用最早时刻，才能量出排队等待）。
+    received_at: Instant,
+    /// 走向：窗口快路径 / 原生托盘点击线程。
+    route: &'static str,
+    /// 被在途托盘工作挡住、等待其收尾的耗时。
+    queued_ms: u128,
+    /// 点击线程派发时刻。
+    thread_started: Option<Instant>,
+    /// 点击线程从派发到返回的耗时。
+    thread_ms: u128,
+    /// 结果处理耗时（在派发返回时确定，不含后续的到前台观察窗口）。
+    handled_ms: u128,
+    /// 目标可执行文件（小写），用于校验是否真的到了前台。
+    target_exe: Option<String>,
+    /// 目标窗口句柄（已知时优先按句柄校验）。
+    target_hwnd: Option<isize>,
+}
+
+impl ClickTrace {
+    fn new(received_at: Instant) -> Self {
+        Self {
+            received_at,
+            route: "未派发",
+            queued_ms: 0,
+            thread_started: None,
+            thread_ms: 0,
+            handled_ms: 0,
+            target_exe: None,
+            target_hwnd: None,
+        }
+    }
+
+    /// 当前前台窗口是否就是本次点击的目标。
+    ///
+    /// 句柄与可执行文件任一命中即算到达（快路径可能选中同应用的另一个窗口）；
+    /// 目标身份完全未知时不做判定，避免误报"未到前台"。
+    fn reached(&self, active: HWND) -> bool {
+        if active.0.is_null() {
+            return false;
+        }
+        if self.target_hwnd.is_some_and(|hwnd| active.0 as isize == hwnd) {
+            return true;
+        }
+        match self.target_exe.as_deref() {
+            Some(exe) => taskbar::process_image(taskbar::window_pid(active)) == exe,
+            None => true,
+        }
+    }
+}
+
+/// 等待异步显示的单个窗口。新的用户操作或前台切换可以撤销此请求。
+struct PendingWindowRestore {
+    hwnd: HWND,
+    pid: u32,
+    foreground: HWND,
+    input_sequence: Option<usize>,
+    input_tick: Option<u32>,
+    started: Instant,
+    retried: bool,
+}
+
 enum TrayClickTarget {
     Shelf(TrayItem),
     Dock(DockOpen),
@@ -414,7 +487,13 @@ impl DockOpen {
 
 enum TrayWork {
     // 图标采样中的用户点击排在其后，避免两个后台线程同时操作同一个原生托盘。
-    Refresh { cancel: Arc<CancelSignal>, reading_overflow: bool, queued_click: Option<TrayClick> },
+    Refresh {
+        cancel: Arc<CancelSignal>,
+        reading_overflow: bool,
+        queued_click: Option<TrayClick>,
+        /// 工作发起时刻：看门狗据此判定后台线程是否卡死。
+        started_at: Instant,
+    },
     Click {
         cancel: Arc<CancelSignal>,
         right: bool,
@@ -423,9 +502,53 @@ enum TrayWork {
         owner: HWND,
         is_popover: bool,
         dock_open: Option<DockOpen>,
+        /// 托盘左键发起时的用户操作序号，用于识别随后的点击或按键。
+        input_sequence: Option<usize>,
         queued_click: Option<TrayClick>,
+        /// 工作发起时刻：看门狗据此判定后台线程是否卡死。
+        started_at: Instant,
     },
 }
+
+impl TrayWork {
+    /// 工作已持续多久。
+    fn elapsed(&self) -> Duration {
+        match self {
+            TrayWork::Refresh { started_at, .. } | TrayWork::Click { started_at, .. } => started_at.elapsed(),
+        }
+    }
+
+    /// 取出排队中的点击（看门狗强制收尾时用于立即放行）。
+    fn take_queued_click(&mut self) -> Option<TrayClick> {
+        match self {
+            TrayWork::Refresh { queued_click, .. } | TrayWork::Click { queued_click, .. } => queued_click.take(),
+        }
+    }
+
+    /// 将返回结果与发起该工作的取消信号对应，过期任务不能退还新任务的借用。
+    fn signal(&self) -> &Arc<CancelSignal> {
+        match self {
+            TrayWork::Refresh { cancel, .. } | TrayWork::Click { cancel, .. } => cancel,
+        }
+    }
+
+    /// 取消在途工作。
+    fn cancel(&self) {
+        self.signal().cancel();
+    }
+}
+
+/// 在途托盘工作的硬超时：超过即判定后台线程卡死，强制收尾。
+///
+/// 实测曾出现点击排队 47 秒——工作线程被 Explorer 的跨进程调用拖住后不再返回，
+/// `tray_work` 永远不复位，后续点击全部无限期等待。
+const TRAY_WORK_TIMEOUT: Duration = Duration::from_millis(3000);
+/// 点击排在在途工作之后最多等这么久，超出即放弃等待并立即派发。
+const TRAY_CLICK_QUEUE_LIMIT: Duration = Duration::from_millis(800);
+/// 同一图标仍等待原生唤起时的去抖窗口，已经显示的窗口可立即再次切换。
+const TRAY_CLICK_DEBOUNCE: Duration = Duration::from_millis(350);
+/// 顶栏按下/拖拽状态超过该时长且物理按键已抬起，即判定为卡住并强制清理。
+const STUCK_PRESS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// 判断光标是否正处于指定显示器底部任务栏与 Dock 交互热区（用于延后后台托盘遮罩采样）。
 fn cursor_in_bottom_taskbar_zone(pt: POINT, mon: MonitorInfo) -> bool {
@@ -734,6 +857,27 @@ struct OverlayHooks {
 thread_local! {
     // 底层钩子在主消息线程安装并回调，使用线程局部存储避免跨线程锁竞争
     static OVERLAY_HOOKS: RefCell<OverlayHooks> = RefCell::new(OverlayHooks::default());
+    // 只保存操作序号，鼠标移动和 WinDock 自己合成的托盘输入不改变序号。
+    static DISCRETE_INPUT_SEQUENCE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// 两类低级钩子均已安装时，取当前线程的离散操作序号。
+fn tray_input_sequence() -> Option<usize> {
+    OVERLAY_HOOKS.with(|slot| {
+        let hooks = slot.try_borrow().ok()?;
+        (!hooks.mouse.is_invalid() && !hooks.keyboard.is_invalid())
+            .then(|| DISCRETE_INPUT_SEQUENCE.get())
+    })
+}
+
+/// 消息来自真实用户或远控输入时，只记录点击、滚轮与按键发生这一事实。
+fn count_tray_input(message: u32, extra_info: usize) {
+    if extra_info != crate::topbar::tray_popup::TRAY_INPUT_EXTRA_INFO
+        && matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN)
+    {
+        DISCRETE_INPUT_SEQUENCE.set(DISCRETE_INPUT_SEQUENCE.get().wrapping_add(1));
+    }
 }
 
 /// 卸载当前线程安装的非激活浮层输入钩子并清空共享状态。
@@ -759,6 +903,7 @@ unsafe extern "system" fn overlay_mouse_ll_proc(code: i32, wparam: WPARAM, lpara
     if code >= 0 && lparam.0 != 0 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let msg = wparam.0 as u32;
+        count_tray_input(msg, info.dwExtraInfo);
         let wheel_delta = crate::win32::hiword(info.mouseData as usize) as i16;
         let picked = OVERLAY_HOOKS.with(|slot| {
             slot.try_borrow().ok().map(|hooks| {
@@ -800,6 +945,7 @@ unsafe extern "system" fn overlay_keyboard_ll_proc(code: i32, wparam: WPARAM, lp
     if code >= 0 && lparam.0 != 0 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let msg = wparam.0 as u32;
+        count_tray_input(msg, info.dwExtraInfo);
         let alt_down = (info.flags.0 & LLKHF_ALTDOWN.0) != 0;
         let picked = OVERLAY_HOOKS.with(|slot| {
             slot.try_borrow().ok().map(|hooks| {
@@ -859,6 +1005,7 @@ pub struct App {
     pub snap: MonitorState,
     /// Dock 归并显示同路径窗口，后台恢复时仍优先回到上次使用的实例。
     recent_app_windows: HashMap<String, (isize, u32)>,
+    pending_window_restore: Option<PendingWindowRestore>,
     pub dock_visible: bool,
     pub topbar_visible: bool,
     pub dock_revealed: bool,
@@ -896,6 +1043,12 @@ pub struct App {
     pending_learn: HashMap<String, Instant>,
     /// 最近一次提醒状态变化的日志时间（同一原因限流）。
     last_attention_log: Option<Instant>,
+    /// 当前进行中的左键点击端到端追踪。
+    click_trace: Option<ClickTrace>,
+    /// 最近一次顶栏托盘图标按下的键与时刻（用于快速重复点击去抖）。
+    last_tray_click: Option<(String, Instant)>,
+    /// 顶栏托盘图标按下/拖拽开始的时刻：抬起事件丢失时据此强制清理。
+    topbar_press_at: Option<Instant>,
     /// 是否已向系统注册 Shell Hook 窗口通知。
     shell_hook_registered: bool,
     /// 最近一次已知运行应用可执行文件列表（变更时主动刷新托盘注册缓存）。
@@ -1032,6 +1185,7 @@ pub fn run(open_settings: bool) -> i32 {
         preview_suppressed_hover: None,
         snap: monitor::snapshot(),
         recent_app_windows: HashMap::new(),
+        pending_window_restore: None,
         dock_visible: true,
         topbar_visible: true,
         dock_revealed: false,
@@ -1060,6 +1214,9 @@ pub fn run(open_settings: bool) -> i32 {
         pending_evaluate: false,
         pending_learn: HashMap::new(),
         last_attention_log: None,
+        click_trace: None,
+        last_tray_click: None,
+        topbar_press_at: None,
         shell_hook_registered: false,
         known_running_exes: Vec::new(),
         tray_promotions: crate::topbar::tray_registry::TrayPromotionController::new(std::process::id()),
@@ -1235,6 +1392,13 @@ impl App {
             return;
         }
         self.exiting = true;
+        // 先交出任务栏隐藏所有权并取消在途托盘工作：卡住的后台线程此后不得再隐藏任务栏或留下遮罩，
+        // 否则会把已经还原的原生任务栏再次藏起来（退出后任务栏不出现）。
+        crate::taskbar::mark_exiting();
+        if let Some(work) = self.tray_work.take() {
+            work.cancel();
+        }
+        self.hide_tray_covers();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_FRAME);
             let _ = KillTimer(self.hwnd, TIMER_SLOW);
@@ -1245,6 +1409,7 @@ impl App {
             let _ = KillTimer(self.hwnd, TIMER_TOPBAR_LEAVE_SYNC);
             let _ = KillTimer(self.hwnd, TIMER_IME_SYNC);
             let _ = KillTimer(self.hwnd, TIMER_IME_RECHECK);
+            let _ = KillTimer(self.hwnd, TIMER_WINDOW_RESTORE);
         }
         self.topbar_leave_sync = None;
         self.frame_on = false;
@@ -2083,7 +2248,7 @@ impl App {
     ///
     /// 只绕过刷新间隔、输入空闲与冷却等节流门禁；仍在抓图进行中、全屏或原生菜单
     /// 打开时放弃，避免重复抓图、偷显任务栏与打断菜单。
-    /// 强制刷新需要借用任务栏并挂遮罩，因此自身也带最小间隔，避免图标高频更新时反复借用。
+    /// 保留最小间隔，合并短时间内连续到来的图标更新事件。
     fn force_tray_icon_refresh(&mut self) {
         let now = Instant::now();
         if self
@@ -2103,6 +2268,8 @@ impl App {
         self.last_forced_tray_refresh = Some(now);
         self.last_tray_refresh = None;
         self.tray_force_capture = true;
+        // 隐藏态靠应用提交到 Shell 的快照同步，图标变动时提前使旧快照失效。
+        self.tray_icons.invalidate_registrations();
         self.refresh_tray();
     }
 
@@ -2126,8 +2293,11 @@ impl App {
         {
             return;
         }
-        let peek = self.taskbar.begin_tray_peek();
         let reading_overflow = self.tray_details_pending;
+        // 已固定的动态图标需要读取 Explorer 的实时画面。底部有交互时只更新注册数据，
+        // 避免后台截图与 Dock 的显隐、悬停和动画竞争。
+        let capture_live = self.tracks_pinned_tray_notifications() && !self.dock_busy_for_tray_reveal();
+        let peek = if reading_overflow || capture_live { self.taskbar.begin_tray_peek() } else { None };
         let forced = std::mem::take(&mut self.tray_force_capture);
         let initial_live_sync = forced || reading_overflow || self.has_uncaptured_pinned_live();
         // 主动或首屏尚未完成 Live 同步时，不因鼠标轻抖立即中止采样
@@ -2155,14 +2325,17 @@ impl App {
                 self.tray_details_pending = false;
                 self.last_tray_details = self.last_tray_refresh;
             }
-            self.tray_work = Some(TrayWork::Refresh { cancel, reading_overflow, queued_click: None });
+            self.tray_work = Some(TrayWork::Refresh { cancel, reading_overflow, queued_click: None, started_at: Instant::now() });
         } else {
             self.taskbar.end_tray_peek();
         }
     }
 
     /// 后台采样退还主任务栏后，立即处理这段时间收到的图标点击。
-    fn on_tray_refresh(&mut self, snapshot: TraySnapshot) {
+    fn on_tray_refresh(&mut self, (source, snapshot): (Arc<CancelSignal>, TraySnapshot)) {
+        if !self.tray_work.as_ref().is_some_and(|work| Arc::ptr_eq(work.signal(), &source)) {
+            return;
+        }
         let Some(TrayWork::Refresh { queued_click, .. }) = self.tray_work.take() else { return };
         self.taskbar.end_tray_peek();
         // 从采样完成时刻重新计算冷却周期，防止连续采样长时间占用底部遮罩。
@@ -2549,7 +2722,7 @@ impl App {
                 self.open_popover(index);
             }
         }
-        // 首屏注册快照到达后，仅隐形刷新主任务栏区（溢出固定项由临时提升异步接管），不展开原生折叠面板
+        // 首屏注册快照到达后继续同步已可见区域和固定项元数据。
         let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
         if !foreground_has_menu() && (taskbar_open || !self.dock_busy_for_tray_reveal()) {
             self.refresh_tray();
@@ -3360,7 +3533,7 @@ impl App {
                     tray_mirror::spawn_live_window_icon_refresh(self.hwnd, jobs, self.tray_icons.clone());
                 }
             }
-            // 顶部固定的图标与收纳面板中的图标也需要跟随原生状态更新（仅隐形抓取主任务栏区像素）。
+            // 同步固定和收纳图标的注册数据，任务栏实际可见时同时更新像素。
             let tracks_visible_icons = popover_open || self.tracks_pinned_tray_notifications();
             let tracks_pinned = self.tracks_pinned_tray_notifications();
             let interval = self.effective_tray_refresh_interval(tracks_pinned, taskbar_open);
@@ -3373,6 +3546,8 @@ impl App {
                 self.refresh_tray();
             }
         }
+        // 输入自检兜底：残留的鼠标捕获或遮罩会让其它窗口"打开却点不了"。
+        self.release_stale_input_blockers();
         // 内存软水位降载
         if self.slow_ticks % 10 == 0 && Self::memory_bytes() > SOFT_WATERMARK {
             crate::log::log("内存超过 85MB 软水位，执行降载");
@@ -3613,6 +3788,7 @@ impl App {
             TIMER_SLOW => self.on_slow(),
             TIMER_EDGE => self.on_edge_timer(),
             TIMER_TRAY_CONTEXT => self.track_tray_context(),
+            TIMER_WINDOW_RESTORE => self.complete_window_restore(),
             TIMER_TRAY_TIP => {
                 // 计时器到点前再次确认当前悬停目标未被右键菜单抑制，避免弹窗前后竞态误显
                 let suppressed = self
@@ -4297,6 +4473,12 @@ impl App {
             let hit = dock.hit(x, y);
             (dock.drag.take(), dock.press.take(), hit)
         };
+        // 先读出拖拽状态，再在激活外部应用前归还捕获，避免新窗口收到点击时仍由 Dock 接管鼠标。
+        unsafe {
+            if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+        }
         if let Some(d) = drag {
             let entry = self.docks[i].entries.apps.get(d.from).cloned();
             if let Some(e) = entry.filter(|e| e.pinned.is_some()) {
@@ -4613,6 +4795,67 @@ impl App {
         self.open_dock_entry(dock_idx, i, true);
     }
 
+    /// Dock、顶部栏和窗口预览都按实时状态执行切换，恢复操作由同一个等待入口收尾。
+    fn switch_app_window(&mut self, hwnd: HWND, toggle: bool, restore_if_hidden: bool) {
+        self.cancel_background_tray_refresh();
+        let foreground = unsafe { GetForegroundWindow() };
+        self.pending_window_restore = None;
+        if toggle && items::window_is_active(hwnd, foreground) {
+            items::minimize_window(hwnd);
+        } else if items::activate_window(hwnd, restore_if_hidden) {
+            self.pending_window_restore = Some(PendingWindowRestore {
+                hwnd,
+                pid: taskbar::window_pid(hwnd),
+                foreground,
+                input_sequence: None,
+                input_tick: crate::topbar::tray_popup::last_input_tick(),
+                started: Instant::now(),
+                retried: false,
+            });
+        }
+        self.sync_overlay_hooks();
+        if let Some(pending) = &mut self.pending_window_restore {
+            pending.input_sequence = tray_input_sequence();
+            unsafe { let _ = SetTimer(self.hwnd, TIMER_WINDOW_RESTORE, 20, None); }
+        } else {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_WINDOW_RESTORE); }
+        }
+    }
+
+    /// 等候异步显示完成。只有原窗口仍匹配，且用户没有开始下一次操作时才请求前台。
+    fn complete_window_restore(&mut self) {
+        let Some(pending) = self.pending_window_restore.take() else {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_WINDOW_RESTORE); }
+            return;
+        };
+        let input_unchanged = pending.input_sequence.zip(tray_input_sequence())
+            .map_or_else(|| pending.input_tick == crate::topbar::tray_popup::last_input_tick(), |(a, b)| a == b);
+        let foreground = unsafe { GetForegroundWindow() };
+        let active = items::window_is_active(pending.hwnd, foreground);
+        let unchanged_foreground = foreground == pending.foreground || foreground.0.is_null()
+            || monitor::is_transient_tray_or_popup_class(&class_name(foreground));
+        if input_unchanged && (active || unchanged_foreground)
+            && taskbar::window_pid(pending.hwnd) == pending.pid && pending.pid != 0
+        {
+            if unsafe { IsWindowVisible(pending.hwnd).as_bool() && !IsIconic(pending.hwnd).as_bool() } {
+                items::activate_visible_window(pending.hwnd);
+            } else if pending.started.elapsed() < Duration::from_millis(1200) {
+                let mut pending = pending;
+                // 个别窗口会异步处理显示请求。仅在仍是最小化时补发一次原生还原命令。
+                if !pending.retried && pending.started.elapsed() >= Duration::from_millis(150)
+                    && unsafe { IsIconic(pending.hwnd).as_bool() }
+                {
+                    let _ = unsafe { PostMessageW(pending.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)) };
+                    pending.retried = true;
+                }
+                self.pending_window_restore = Some(pending);
+                return;
+            }
+        }
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_WINDOW_RESTORE); }
+        self.sync_overlay_hooks();
+    }
+
     /// 左键和「打开」共用现有窗口、后台托盘与正常启动的顺序。
     fn open_dock_entry(&mut self, dock_idx: usize, i: usize, toggle: bool) {
         let di = if dock_idx < self.docks.len() { dock_idx } else { 0 };
@@ -4634,12 +4877,7 @@ impl App {
         match windows.len() {
             1 => {
                 let target = HWND(windows[0].0 as *mut _);
-                let is_fg = unsafe { GetForegroundWindow() == target && !IsIconic(target).as_bool() };
-                if toggle && is_fg {
-                    items::minimize_window(target);
-                } else {
-                    items::activate_window(target);
-                }
+                self.switch_app_window(target, toggle, false);
             }
             0 => {
                 let pinned = e.pinned.and_then(|p| self.pinned_item(p));
@@ -4700,6 +4938,10 @@ impl App {
 
     pub fn topbar_mouse_move(&mut self, hwnd: HWND, x: i32, y: i32) {
         let Some(i) = self.topbar_index(hwnd) else { return };
+        // 合成光标移动不是用户输入：不得据此进入拖拽，否则抬起时会改写固定顺序。
+        if crate::topbar::tray_popup::synthetic_cursor_active() {
+            return;
+        }
         let just_entered = !self.topbars[i].mouse_in;
         self.topbars[i].mouse_in = true;
         let mut start_drag = false;
@@ -5023,6 +5265,24 @@ impl App {
         self.tray_gate.clear_suppressed();
         let Some(i) = self.topbar_index(hwnd) else { return };
         if let Some(Hit::TrayIcon(key)) = self.topbars[i].hit_test(x, y) {
+            // 合成光标移动期间不建立按下与捕获：
+            // 否则合成鼠标事件会被顶栏吞掉（点击派发不出去），或被误判为拖拽。
+            if crate::topbar::tray_popup::synthetic_cursor_active() {
+                return;
+            }
+            // 只在上一次唤起尚未办完时合并快速重复点击。
+            let now = Instant::now();
+            let pending = matches!(self.tray_work, Some(TrayWork::Click { right: false, .. }))
+                || self.pending_window_restore.as_ref().is_some_and(|pending| unsafe {
+                    IsIconic(pending.hwnd).as_bool() || !IsWindowVisible(pending.hwnd).as_bool()
+                });
+            if pending && self.last_tray_click.as_ref().is_some_and(|(last_key, at)| last_key == &key
+                && now.saturating_duration_since(*at) < TRAY_CLICK_DEBOUNCE)
+            {
+                return;
+            }
+            self.last_tray_click = Some((key.clone(), now));
+            self.topbar_press_at = Some(now);
             self.topbars[i].press_icon = Some((key, x, y));
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
@@ -5034,9 +5294,22 @@ impl App {
 
     pub fn topbar_lbutton_up(&mut self, hwnd: HWND, x: i32, y: i32) {
         let Some(i) = self.topbar_index(hwnd) else { return };
+        // 合成光标操作期间到达的抬起不属于用户输入：只清理状态，绝不重排固定顺序。
+        if crate::topbar::tray_popup::synthetic_cursor_active() {
+            self.topbar_press_at = None;
+            self.topbars[i].press_icon = None;
+            self.topbars[i].drag = None;
+            unsafe {
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+            }
+            return;
+        }
         if self.topbars[i].drag.is_some() {
             self.topbars[i].update_tray_drag(x);
         }
+        self.topbar_press_at = None;
         let press = self.topbars[i].press_icon.take();
         let drag = self.topbars[i].drag.take();
         unsafe {
@@ -5068,6 +5341,7 @@ impl App {
 
     pub fn topbar_capture_lost(&mut self, hwnd: HWND) {
         if let Some(i) = self.topbar_index(hwnd) {
+            self.topbar_press_at = None;
             self.topbars[i].press_icon = None;
             self.topbars[i].tray_draw_x.clear();
             self.topbars[i].tray_drop_settle = false;
@@ -5089,6 +5363,8 @@ impl App {
         let right = anchor.is_some();
         let screen = anchor.map_or(POINT::default(), |icon| POINT { x: icon.left, y: icon.bottom });
         if !right {
+            // 左键才需要端到端追踪；排队中的后续点击沿用最早受理时刻，才能量出排队等待。
+            self.begin_click_trace(&target);
             if let Some(menu) = self.tray_gate.context.as_ref().and_then(|ctx| ctx.menu) {
                 crate::topbar::tray_popup::dismiss_tray_menu(menu);
             }
@@ -5102,29 +5378,43 @@ impl App {
                 self.set_tray_context(owner, item.key.clone(), is_popover);
             }
         }
-        if let Some(work) = &mut self.tray_work {
-            let queued_click = match work {
-                TrayWork::Refresh { cancel, queued_click, .. } => {
-                    cancel.cancel();
-                    queued_click
+        // 已确认的窗口无需等待后台图标采集。只有上一次原生点击尚未完成时保持派发顺序。
+        if !right && !matches!(self.tray_work, Some(TrayWork::Click { .. })) {
+            if let TrayClickTarget::Shelf(item) = &target {
+                if self.invoke_window_shelf_item(item, false, screen) {
+                    self.mark_click_route("窗口快路径");
+                    self.finish_click_trace();
+                    return;
                 }
-                TrayWork::Click { cancel, dock_open, queued_click, .. } => {
-                    if let TrayClickTarget::Dock(open) = &target {
-                        if dock_open.as_ref().is_some_and(|pending| pending.exe == open.exe) {
-                            return;
-                        }
-                    }
-                    // 新的点击到来时让在途点击尽快收尾，避免排在其后长时间等待。
-                    cancel.cancel();
-                    queued_click
-                }
-            };
-            *queued_click = Some(TrayClick { target, anchor, owner, is_popover });
-            return;
+            }
         }
-        // 先结束仍在使用旧屏幕遮罩的工作，再切换窗口或恢复应用。
-        if let TrayClickTarget::Shelf(item) = &target {
-            if !right && self.invoke_window_shelf_item(item, false, screen) {
+        if let Some(work) = &mut self.tray_work {
+            // 在途工作已卡死时不再排队等待：强制收尾后立即派发本次点击。
+            if work.elapsed() >= TRAY_WORK_TIMEOUT {
+                crate::log::log(&format!(
+                    "托盘点击排队: 在途工作已超时 {}ms，强制收尾并立即派发",
+                    work.elapsed().as_millis()
+                ));
+                // 当前请求比已排队的旧点击更新，只派发当前请求。
+                let _ = self.force_finish_tray_work();
+            } else {
+                let queued_click = match work {
+                    TrayWork::Refresh { cancel, queued_click, .. } => {
+                        cancel.cancel();
+                        queued_click
+                    }
+                    TrayWork::Click { cancel, dock_open, queued_click, .. } => {
+                        if let TrayClickTarget::Dock(open) = &target {
+                            if dock_open.as_ref().is_some_and(|pending| pending.exe == open.exe) {
+                                return;
+                            }
+                        }
+                        // 新的点击到来时让在途点击尽快收尾，避免排在其后长时间等待。
+                        cancel.cancel();
+                        queued_click
+                    }
+                };
+                *queued_click = Some(TrayClick { target, anchor, owner, is_popover });
                 return;
             }
         }
@@ -5137,10 +5427,19 @@ impl App {
         let peek = self.taskbar.begin_tray_peek();
         let cover = self.tray_cover_context();
         let cancel = Arc::new(CancelSignal::new());
-        if tray_mirror::spawn_invocation(self.hwnd, request, anchor, peek, self.tray_icons.clone(), cover, Some(cancel.clone())) {
-            self.tray_work = Some(TrayWork::Click { cancel, right, screen, anchor, owner, is_popover, dock_open, queued_click: None });
+        if tray_mirror::spawn_invocation(self.hwnd, request, anchor, peek, self.tray_icons.clone(), cover, cancel.clone()) {
+            self.mark_click_route("原生托盘点击线程");
+            self.tray_work = Some(TrayWork::Click {
+                cancel, right, screen, anchor, owner, is_popover, dock_open,
+                input_sequence: None, queued_click: None, started_at: Instant::now(),
+            });
+            self.sync_overlay_hooks();
+            if let Some(TrayWork::Click { input_sequence, .. }) = &mut self.tray_work {
+                *input_sequence = tray_input_sequence();
+            }
         } else {
             self.taskbar.end_tray_peek();
+            self.finish_click_trace();
             if is_popover {
                 self.close_popover();
             } else if right {
@@ -5149,8 +5448,207 @@ impl App {
         }
     }
 
-    fn on_tray_invoked(&mut self, result: TrayInvocation) {
-        let Some(TrayWork::Click { right, screen, anchor, owner, is_popover, dock_open, queued_click, .. }) = self.tray_work.take() else { return };
+    /// 记录点击受理时刻与目标身份；已在追踪中的排队点击保留最早受理时刻。
+    fn begin_click_trace(&mut self, target: &TrayClickTarget) {
+        let now = Instant::now();
+        let trace = self.click_trace.get_or_insert_with(|| ClickTrace::new(now));
+        match target {
+            TrayClickTarget::Shelf(item) => {
+                if trace.target_exe.is_none() {
+                    trace.target_exe = item.app_exe.as_deref().map(taskbar::canonical_exe_lower);
+                }
+                if trace.target_hwnd.is_none() {
+                    trace.target_hwnd = item.app_hwnds.first().copied();
+                }
+            }
+            TrayClickTarget::Dock(open) => {
+                if trace.target_exe.is_none() {
+                    trace.target_exe = Some(open.exe.clone());
+                }
+            }
+        }
+    }
+
+    /// 记录本次点击实际走向，并累计被在途工作挡住的排队耗时。
+    fn mark_click_route(&mut self, route: &'static str) {
+        let now = Instant::now();
+        if let Some(trace) = self.click_trace.as_mut() {
+            trace.route = route;
+            trace.queued_ms = now.saturating_duration_since(trace.received_at).as_millis();
+            if route == "原生托盘点击线程" {
+                trace.thread_started = Some(now);
+            }
+        }
+    }
+
+    /// 结束追踪：在后台线程校验目标是否真正到前台，仅在超阈值或未到前台时写日志。
+    fn finish_click_trace(&mut self) {
+        let Some(mut trace) = self.click_trace.take() else { return };
+        if let Some(started) = trace.thread_started {
+            trace.thread_ms = started.elapsed().as_millis();
+        }
+        // 结果处理耗时必须在派发返回时就定格：后面的"到前台观察窗口"最长 3 秒，
+        // 若一起计入会把观察时间误报成处理耗时。
+        trace.handled_ms = trace
+            .received_at
+            .elapsed()
+            .as_millis()
+            .saturating_sub(trace.queued_ms + trace.thread_ms);
+        let dispatched_ms = trace.queued_ms + trace.thread_ms + trace.handled_ms;
+        let spawned = std::thread::Builder::new().name("click-trace".into()).spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(CLICK_E2E_WATCH_MS);
+            let mut reached_ms = None;
+            while Instant::now() < deadline {
+                if trace.reached(unsafe { GetForegroundWindow() }) {
+                    reached_ms = Some(trace.received_at.elapsed().as_millis());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // 正常点击不写日志；只有明显变慢或目标始终没到前台才记录，便于复现后定位。
+            if dispatched_ms > CLICK_E2E_LOG_MS || reached_ms.is_none() {
+                let active = unsafe { GetForegroundWindow() };
+                let active_desc = if active.0.is_null() {
+                    "无".to_string()
+                } else {
+                    format!(
+                        "{}({})",
+                        crate::win32::class_name(active),
+                        taskbar::process_image(taskbar::window_pid(active))
+                    )
+                };
+                crate::log::log(&format!(
+                    "托盘点击端到端: 走向={} 排队={}ms 点击线程={}ms 结果处理={}ms 派发完成={}ms 到前台={} 当前前台={}",
+                    trace.route,
+                    trace.queued_ms,
+                    trace.thread_ms,
+                    trace.handled_ms,
+                    dispatched_ms,
+                    reached_ms.map(|ms| format!("{ms}ms")).unwrap_or_else(|| "未到前台".into()),
+                    active_desc,
+                ));
+            }
+        });
+        if spawned.is_err() {
+            crate::log::log("点击端到端追踪线程创建失败");
+        }
+    }
+
+    /// 强制收尾卡死的在途托盘工作：取消、隐藏遮罩与被借用的任务栏、复位状态并放行排队点击。
+    ///
+    /// 后台线程被 Explorer 的跨进程调用拖住时不会返回，`tray_work` 永远不复位，
+    /// 后续点击会无限期排队（实测曾排队 47 秒），残留遮罩还会挡住应用窗口。
+    fn force_finish_tray_work(&mut self) -> Option<TrayClick> {
+        let mut work = self.tray_work.take()?;
+        work.cancel();
+        let queued = work.take_queued_click();
+        self.sync_overlay_hooks();
+        self.taskbar.end_tray_peek();
+        self.hide_tray_covers();
+        crate::log::log("托盘看门狗: 已取消在途工作并收回任务栏借用");
+        queued
+    }
+
+    /// 隐藏所有仍可见的托盘遮罩窗口，返回是否真的隐藏过。
+    ///
+    /// 后台采样遮罩不带 `WS_EX_TRANSPARENT`，残留即会挡住应用窗口并吃掉点击。
+    fn hide_tray_covers(&self) -> bool {
+        let mut hidden = false;
+        unsafe {
+            let mut previous = HWND::default();
+            while let Ok(cover) = FindWindowExW(None, previous, wide_static("WinDockTrayCover"), None) {
+                previous = cover;
+                if taskbar::window_pid(cover) == std::process::id() && IsWindowVisible(cover).as_bool() {
+                    let _ = ShowWindowAsync(cover, SW_HIDE);
+                    hidden = true;
+                }
+            }
+        }
+        hidden
+    }
+
+    /// 空闲时的输入自检兜底：释放 WinDock 残留的鼠标捕获，并隐藏没有对应托盘工作的可见遮罩。
+    ///
+    /// "窗口打开了但里面点不了"最常见的两个 WinDock 侧原因：残留的鼠标捕获会吞掉所有点击，
+    /// 后台采样遮罩（不穿透鼠标）会挡住任务栏区域。两者都只应在交互期间存在。
+    /// 顶栏按下/拖拽状态卡住时强制清理并释放鼠标捕获。
+    ///
+    /// 抬起事件丢失（例如被合成点击或捕获错位吞掉）会让 `press_icon`/`drag` 与捕获一直留着，
+    /// 之后所有点击都被送给 WinDock——表现就是"窗口打开了但里面点不了"。
+    /// 这段自愈必须先于 `interacting` 门禁执行，否则卡住状态本身会让门禁永远为真。
+    fn clear_stuck_topbar_press(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, VK_LBUTTON};
+        let Some(started) = self.topbar_press_at else { return };
+        // 物理按键仍按下时属于正常拖拽，不干预。
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 } || started.elapsed() < STUCK_PRESS_TIMEOUT {
+            return;
+        }
+        for bar in &mut self.topbars {
+            bar.press_icon = None;
+            bar.drag = None;
+            bar.last_drag_paint = None;
+        }
+        self.topbar_press_at = None;
+        unsafe {
+            if !GetCapture().0.is_null() {
+                let _ = ReleaseCapture();
+            }
+        }
+        crate::log::log("输入自检: 顶栏按下/拖拽状态超时且按键已抬起，已强制清理并释放捕获");
+    }
+
+    fn release_stale_input_blockers(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        // 卡住的按下/拖拽会持有鼠标捕获，必须先于下面的 interacting 门禁处理。
+        self.clear_stuck_topbar_press();
+        // 在途托盘工作卡死时优先强制收尾：遮罩与任务栏借用都必须清掉，否则会一直挡住应用窗口。
+        let timed_out = self.tray_work.as_ref().is_some_and(|work| work.elapsed() >= TRAY_WORK_TIMEOUT);
+        let queued_too_long = self.tray_work.as_ref().is_some_and(|work| {
+            matches!(work, TrayWork::Refresh { queued_click: Some(_), .. })
+                && self.click_trace.as_ref().is_some_and(|trace| trace.received_at.elapsed() >= TRAY_CLICK_QUEUE_LIMIT)
+        });
+        if timed_out || queued_too_long {
+            if let Some(click) = self.force_finish_tray_work() {
+                self.invoke_tray(click);
+            }
+        }
+        // 有任何交互在进行时不做干预，避免打断正常的拖拽与滑块操作。
+        let interacting = self.topbars.iter().any(|bar| bar.press_icon.is_some() || bar.drag.is_some())
+            || self.docks.iter().any(|dock| dock.press.is_some() || dock.drag.is_some())
+            || self.has_open_overlay()
+            || self.status_panel.is_dragging_slider()
+            || self.settings.is_some();
+        if interacting {
+            return;
+        }
+        unsafe {
+            let capture = GetCapture();
+            if !capture.0.is_null() && monitor::is_our_window(&class_name(capture)) {
+                crate::log::log("空闲自检: WinDock 残留鼠标捕获，已释放");
+                let _ = ReleaseCapture();
+            }
+        }
+        // 遮罩清理按"是否仍可见"判断，不依赖在途工作是否存在（在途工作卡死时它恰恰是残留来源）。
+        if self.tray_work.is_none() && self.hide_tray_covers() {
+            crate::log::log("空闲自检: 残留可见托盘遮罩，已隐藏");
+        }
+        // 任务栏本应隐藏却仍可见时，它会挡住应用窗口底部区域（微信输入框、IDE 底部栏）并吃掉点击。
+        if self.taskbar.active() && !self.taskbar.temporary_show() && self.tray_work.is_none() {
+            if let Some(tray) = taskbar::primary_taskbar().filter(|&tray| taskbar::is_visible(tray)) {
+                crate::log::log("空闲自检: 任务栏本应隐藏却仍可见，重新隐藏");
+                taskbar::hide_window(tray);
+                self.taskbar.run_rehide();
+            }
+        }
+    }
+
+    fn on_tray_invoked(&mut self, (source, result): (Arc<CancelSignal>, TrayInvocation)) {
+        if !self.tray_work.as_ref().is_some_and(|work| Arc::ptr_eq(work.signal(), &source)) {
+            return;
+        }
+        let Some(TrayWork::Click { right, screen, anchor, owner, is_popover, dock_open, queued_click, input_sequence, .. }) = self.tray_work.take() else { return };
+        let input_unchanged = input_sequence.zip(tray_input_sequence()).map(|(before, now)| before == now);
+        self.sync_overlay_hooks();
         self.taskbar.end_tray_peek();
         self.apply_tray_snapshot(result.snapshot);
         if let Some(open) = dock_open {
@@ -5159,7 +5657,7 @@ impl App {
                 TrayOutcome::DockHiddenWindow(handle, pid) => {
                     let hwnd = HWND(*handle as *mut _);
                     if taskbar::window_pid(hwnd) == *pid && taskbar::process_image(*pid) == open.exe {
-                        items::restore_hidden_window(hwnd);
+                        self.switch_app_window(hwnd, false, true);
                     }
                 }
                 _ => {}
@@ -5188,10 +5686,21 @@ impl App {
                 } else if right {
                     self.clear_tray_context();
                 }
+                self.finish_click_trace();
                 return;
             }
-            TrayOutcome::Native(item) => item,
-            _ => return,
+            TrayOutcome::Native(item, activation) => {
+                // 先收回借用的任务栏再切换窗口，避免 Explorer 的退出动画盖住刚唤起的应用。
+                if let Some(activation) = activation.filter(|_| !source.is_canceled()) {
+                    activation.apply(input_unchanged);
+                }
+                item
+            }
+
+            _ => {
+                self.finish_click_trace();
+                return;
+            }
         };
         if right
             && self
@@ -5218,6 +5727,7 @@ impl App {
                 }
             }
         }
+        self.finish_click_trace();
     }
 
     /// 等待后台扫描时若窗口已经打开，直接切换过去，避免二次启动。
@@ -5230,7 +5740,7 @@ impl App {
         }
         if let Some(app) = monitor::running_apps().into_iter().find(|app| app.key == open.exe) {
             if let Some(window) = app.windows.first() {
-                items::activate_window(window.hwnd);
+                self.switch_app_window(window.hwnd, false, false);
                 return;
             }
         }
@@ -5259,42 +5769,56 @@ impl App {
         }
     }
 
-    /// 可见窗口沿用切换和系统菜单。退到后台时，左键恢复这个托盘注册最近的窗口。
-    fn invoke_window_shelf_item(&self, item: &TrayItem, right: bool, screen: POINT) -> bool {
+    /// 先找真实前台，再用已记录的托盘窗口或当前唯一实例。最小化窗口也可以直接还原。
+    fn shelf_window(&self, item: &TrayItem) -> Option<HWND> {
+        let unique_entry = tray_mirror::tray_entry_is_unique(item, &self.tray_raw_items);
+        let shared_owner = tray_mirror::tray_owner_is_shared(item, &self.tray_raw_items);
+        let remembered = item.registration.and_then(|id| self.tray_icons.invoked_window(id))
+            .map(|(hwnd, _)| hwnd).filter(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() });
+        let valid = |hwnd| {
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } || !monitor::is_restorable_app_window(hwnd) {
+                return false;
+            }
+            if shared_owner && !item.app_hwnds.contains(&(hwnd.0 as isize)) {
+                return false;
+            }
+            let pid = taskbar::window_pid(hwnd);
+            tray_mirror::tray_owns_window(item, pid, &taskbar::process_image(pid), unique_entry)
+        };
         let foreground = unsafe { GetForegroundWindow() };
-        let target = item.app_hwnds.iter().map(|&handle| HWND(handle as *mut _)).filter(|&hwnd| {
-            (unsafe { IsWindowVisible(hwnd).as_bool() })
-                && item.owner_pid.is_none_or(|pid| taskbar::window_pid(hwnd) == pid)
-        }).min_by_key(|&hwnd| hwnd != foreground);
-        // 注册键可能被新进程沿用，恢复前再次核对原有进程与可执行文件。
-        let target = target.or_else(|| {
-            if right {
-                return None;
-            }
-            let (hwnd, pid) = self.tray_icons.invoked_window(item.registration?)?;
-            let exe = item.app_exe.as_deref()?;
-            (item.owner_pid.is_none_or(|owner| owner == pid)
-                && taskbar::process_image(pid) == taskbar::canonical_exe_lower(exe)).then_some(hwnd)
-        });
-        if let Some(target) = target {
-            if right {
-                self.show_native_window_system_menu(target, screen.x, screen.y);
-            } else {
-                if item.app_hwnds.contains(&(target.0 as isize)) {
-                    self.remember_shelf_window(item, target);
-                }
-                let is_fg = unsafe { foreground == target && !IsIconic(target).as_bool() };
-                if is_fg {
-                    items::minimize_window(target);
-                } else if !unsafe { IsWindowVisible(target).as_bool() } {
-                    items::restore_hidden_window(target);
-                } else {
-                    items::activate_window(target);
-                }
-            }
-            return true;
+        let foreground = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
+        if remembered == Some(foreground) || valid(foreground) {
+            return Some(foreground);
         }
-        false
+        if remembered.is_some() {
+            return remembered;
+        }
+        if let Some(hwnd) = item.app_hwnds.iter().map(|&h| HWND(h as *mut _)).find(|&hwnd| valid(hwnd)) {
+            return Some(hwnd);
+        }
+        let mut windows = self.snap.windows.iter()
+            .filter(|window| tray_mirror::tray_owns_window(item, window.pid, &window.exe, unique_entry))
+            .map(|window| window.hwnd)
+            .filter(|&hwnd| valid(hwnd));
+        windows.next().filter(|_| windows.next().is_none())
+    }
+
+    /// 顶栏左键共用 Dock 窗口切换逻辑。隐藏窗口仍交由原生托盘回调唤起。
+    fn invoke_window_shelf_item(&mut self, item: &TrayItem, right: bool, screen: POINT) -> bool {
+        if right && item.uia_key.is_some() {
+            return false;
+        }
+        let Some(target) = self.shelf_window(item) else { return false };
+        if right {
+            self.show_native_window_system_menu(target, screen.x, screen.y);
+        } else {
+            if let Some(trace) = self.click_trace.as_mut() {
+                trace.target_hwnd = Some(target.0 as isize);
+            }
+            self.remember_shelf_window(item, target);
+            self.switch_app_window(target, true, false);
+        }
+        true
     }
 
     fn show_native_window_system_menu(&self, target: HWND, sx: i32, sy: i32) {
@@ -5403,6 +5927,10 @@ impl App {
     pub fn topbar_click(&mut self, hwnd: HWND, x: i32, y: i32, right: bool) {
         let Some(i) = self.topbar_index(hwnd) else { return };
         let Some(hit) = self.topbars[i].hit_test(x, y) else { return };
+        // 顶部应用菜单由左键打开，右键只交给命中的托盘应用。
+        if right && !matches!(hit, Hit::TrayIcon(_)) {
+            return;
+        }
         let (anchor, dpi) = {
             let bar = &self.topbars[i];
             let mut wr = RECT::default();
@@ -5594,9 +6122,10 @@ impl App {
         self.sync_overlay_hooks();
     }
 
-    /// 根据当前开启的非激活浮层状态动态安装、更新或卸载 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 钩子。
+    /// 在浮层交互和原生托盘左键等待期间共享低级输入钩子，其他时段卸载。
     fn sync_overlay_hooks(&self) {
-        if self.hwnd.0.is_null() || self.exiting || !self.has_open_overlay() {
+        let waiting_for_tray_window = matches!(self.tray_work, Some(TrayWork::Click { right: false, .. }));
+        if self.hwnd.0.is_null() || self.exiting || (!self.has_open_overlay() && !waiting_for_tray_window && self.pending_window_restore.is_none()) {
             uninstall_overlay_hooks();
             return;
         }
@@ -5998,7 +6527,7 @@ impl App {
         match self.window_preview.on_lbutton_up(x, y) {
             PreviewClick::Activate(h) => {
                 self.close_window_preview();
-                items::activate_window(HWND(h as *mut _));
+                self.switch_app_window(HWND(h as *mut _), false, false);
             }
             PreviewClick::Close(h) => {
                 self.close_window_preview();
@@ -6373,7 +6902,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         crate::topbar::status::WM_APP_STATUS => {}
         crate::topbar::tray_mirror::WM_APP_TRAY_ITEMS => {
             if lparam.0 != 0 {
-                app.on_tray_refresh(*Box::from_raw(lparam.0 as *mut TraySnapshot));
+                app.on_tray_refresh(*Box::from_raw(lparam.0 as *mut (Arc<CancelSignal>, TraySnapshot)));
             }
         }
         crate::topbar::tray_mirror::WM_APP_TRAY_SEED => {
@@ -6383,7 +6912,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         crate::topbar::tray_mirror::WM_APP_TRAY_INVOKED => {
             if lparam.0 != 0 {
-                app.on_tray_invoked(*Box::from_raw(lparam.0 as *mut TrayInvocation));
+                app.on_tray_invoked(*Box::from_raw(lparam.0 as *mut (Arc<CancelSignal>, TrayInvocation)));
             }
         }
         WM_APP_TRAY_COVER_ZORDER => app.raise_dock_above_tray_cover(),
@@ -6441,6 +6970,19 @@ mod tests {
     use super::*;
     use crate::config::TopbarCfg;
     use crate::monitor::MaximizedWindow;
+
+    #[test]
+    fn tray_focus_tracks_discrete_input_and_ignores_pointer_motion() {
+        let before = DISCRETE_INPUT_SEQUENCE.get();
+        count_tray_input(WM_MOUSEMOVE, 0);
+        count_tray_input(WM_KEYDOWN, crate::topbar::tray_popup::TRAY_INPUT_EXTRA_INFO);
+        count_tray_input(WM_LBUTTONDOWN, crate::topbar::tray_popup::TRAY_INPUT_EXTRA_INFO);
+        assert_eq!(DISCRETE_INPUT_SEQUENCE.get(), before);
+        count_tray_input(WM_MOUSEHWHEEL, 0);
+        count_tray_input(WM_LBUTTONDOWN, 0);
+        count_tray_input(WM_SYSKEYDOWN, 0);
+        assert_eq!(DISCRETE_INPUT_SEQUENCE.get(), before.wrapping_add(3));
+    }
 
     #[test]
     fn transient_popups_do_not_break_maximized_bar_fusion() {
@@ -7141,6 +7683,7 @@ mod tests {
             preview_suppressed_hover: None,
             snap: MonitorState::default(),
             recent_app_windows: HashMap::new(),
+            pending_window_restore: None,
             dock_visible: true,
             topbar_visible: true,
             dock_revealed: false,
@@ -7169,6 +7712,9 @@ mod tests {
             pending_evaluate: false,
             pending_learn: HashMap::new(),
             last_attention_log: None,
+            click_trace: None,
+            last_tray_click: None,
+            topbar_press_at: None,
             shell_hook_registered: false,
             known_running_exes: Vec::new(),
             tray_promotions: crate::topbar::tray_registry::TrayPromotionController::new(std::process::id()),
