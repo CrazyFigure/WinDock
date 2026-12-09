@@ -3,13 +3,9 @@
 //! 单一复用分层窗口，点击外部或按 Esc 立即隐藏并释放 DIB 缓冲；
 //! 避免无意义跳转到系统设置或微软商店，所有常用调节均在原位弹窗内直接完成。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::{w, BSTR, GUID, HRESULT, Interface, PCWSTR, VARIANT};
-use windows::Win32::Devices::Display::{
-    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
-    GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
-};
+use windows::core::{w, GUID, HRESULT, Interface, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, FreeLibrary, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetMonitorInfoW, AC_SRC_OVER, BLENDFUNCTION, HFONT, HGDIOBJ, MONITORINFO,
@@ -26,11 +22,7 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_CONNECTION_MODE, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_ALL,
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_IMP_LEVEL_IMPERSONATE, STGM_READ,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme, PowerReadFriendlyName,
@@ -38,10 +30,6 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Registry::HKEY;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Wmi::{
-    IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
-};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD,
@@ -50,7 +38,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::Appearance;
+use crate::config::{Appearance, BrightnessMode};
+use crate::topbar::brightness::{self, Event as BrightnessEvent};
 use crate::topbar::ime::{self, ImeLayoutItem};
 use crate::ui::*;
 use crate::win32::{dp, get_x_lparam, get_y_lparam, wide, wide_static};
@@ -62,6 +51,8 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
 };
+/// 面板较多屏幕时分页，保证每块屏都可达并维持和其他状态面板接近的高度。
+const BRIGHTNESS_PAGE_ROWS: usize = 4;
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -122,7 +113,9 @@ pub enum PanelHit {
     WifiNet(usize),
     NetSettings,
     // 亮度
-    BrightSlider,
+    BrightSlider(BrightnessTarget),
+    BrightMode(BrightnessMode),
+    BrightPage(usize),
     // 声音
     VolMute,
     VolSlider,
@@ -148,6 +141,32 @@ pub enum PanelHit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrightnessTarget {
+    All,
+    One(usize),
+}
+
+struct BrightnessRow {
+    display: brightness::Display,
+    revision: u64,
+    failed: bool,
+}
+
+/// 联动按同一百分比下发，单屏拖动只生成被选中显示器的请求。
+fn brightness_writes(
+    rows: &[BrightnessRow], target: BrightnessTarget, level: u8, revision: u64,
+) -> Vec<brightness::Write> {
+    rows.iter().enumerate().filter_map(|(index, row)| {
+        let chosen = match target {
+            BrightnessTarget::All => true,
+            BrightnessTarget::One(wanted) => wanted == index,
+        };
+        (chosen && row.display.level.is_some_and(|current| current != level || row.failed))
+            .then_some(brightness::Write { index, revision, level })
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CalView {
     Days,
     Months,
@@ -163,6 +182,7 @@ pub enum PanelAction {
     SwitchKind(PanelKind),
     ToggleTheme,
     VolumeChanged(i32, bool),
+    BrightnessModeChanged(BrightnessMode),
     ImeChanged { close: bool },
     LockScreen,
     Sleep,
@@ -183,7 +203,7 @@ pub struct StatusPanel {
     hover: PanelHit,
     pressed: PanelHit,
     drag_slider: bool,
-    drag_bright: bool,
+    drag_bright: Option<BrightnessTarget>,
     zones: Vec<(RECT, PanelHit)>,
     // 面板数据
     ime_layouts: Vec<ImeLayoutItem>,
@@ -191,8 +211,14 @@ pub struct StatusPanel {
     ime_cur_chinese: bool,
     net_data: NetworkData,
     net_token: u64,
-    brightness: i32,
-    bright_supported: bool,
+    pub brightness_mode: BrightnessMode,
+    bright_worker: brightness::Worker,
+    bright_rows: Vec<BrightnessRow>,
+    bright_loading: bool,
+    bright_page: usize,
+    bright_token: u64,
+    bright_revision: u64,
+    bright_reply_window: HWND,
     vol_level: i32,
     vol_mute: bool,
     audio_devs: Vec<AudioDeviceItem>,
@@ -230,15 +256,21 @@ impl Default for StatusPanel {
             hover: PanelHit::None,
             pressed: PanelHit::None,
             drag_slider: false,
-            drag_bright: false,
+            drag_bright: None,
             zones: Vec::new(),
             ime_layouts: Vec::new(),
             ime_native: true,
             ime_cur_chinese: false,
             net_data: NetworkData::default(),
             net_token: 0,
-            brightness: 80,
-            bright_supported: true,
+            brightness_mode: BrightnessMode::default(),
+            bright_worker: brightness::Worker::default(),
+            bright_rows: Vec::new(),
+            bright_loading: false,
+            bright_page: 0,
+            bright_token: 0,
+            bright_revision: 0,
+            bright_reply_window: HWND::default(),
             vol_level: 50,
             vol_mute: false,
             audio_devs: Vec::new(),
@@ -346,14 +378,14 @@ impl StatusPanel {
 
     /// 当前是否正在拖拽亮度或音量滑块。
     pub fn is_dragging_slider(&self) -> bool {
-        self.drag_slider || self.drag_bright
+        self.drag_slider || self.drag_bright.is_some()
     }
 
     /// 中断滑块拖拽并重置按压态（捕获丢失时调用，不关闭面板）。
     pub fn cancel_drag(&mut self) {
-        if self.drag_slider || self.drag_bright || self.pressed != PanelHit::None {
+        if self.is_dragging_slider() || self.pressed != PanelHit::None {
             self.drag_slider = false;
-            self.drag_bright = false;
+            self.drag_bright = None;
             self.pressed = PanelHit::None;
             if self.visible {
                 self.render();
@@ -407,7 +439,7 @@ impl StatusPanel {
         self.hover = PanelHit::None;
         self.pressed = PanelHit::None;
         self.drag_slider = false;
-        self.drag_bright = false;
+        self.drag_bright = None;
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -439,7 +471,7 @@ impl StatusPanel {
         self.hover = PanelHit::None;
         self.pressed = PanelHit::None;
         self.drag_slider = false;
-        self.drag_bright = false;
+        self.drag_bright = None;
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -473,7 +505,7 @@ impl StatusPanel {
 
     pub fn close(&mut self) {
         self.drag_slider = false;
-        self.drag_bright = false;
+        self.drag_bright = None;
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -505,6 +537,7 @@ impl StatusPanel {
 
     pub fn destroy(&mut self) {
         self.close();
+        self.bright_worker.stop();
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -530,12 +563,12 @@ impl StatusPanel {
                 spawn_network_query(main_hwnd, self.net_token);
             }
             PanelKind::Brightness => {
-                if let Some(b) = read_system_brightness() {
-                    self.brightness = b;
-                    self.bright_supported = true;
-                } else {
-                    self.bright_supported = false;
-                }
+                self.bright_rows.clear();
+                self.bright_page = 0;
+                self.bright_token = self.bright_token.wrapping_add(1);
+                self.bright_reply_window = main_hwnd;
+                // DDC/CI 与 WMI 探测可能较慢，先画出面板，后台返回后展开屏幕列表。
+                self.bright_loading = !main_hwnd.0.is_null() && self.bright_worker.read(main_hwnd, self.bright_token);
             }
             PanelKind::Volume => {
                 if let Some((v, m)) = crate::topbar::status::volume() {
@@ -576,6 +609,28 @@ impl StatusPanel {
         }
     }
 
+    /// 只接收当前面板的读数和各屏最新滑块请求的结果，防止较早的回复覆盖正在拖动的位置。
+    pub fn on_brightness_data(&mut self, event: BrightnessEvent) {
+        if !self.is_open() || self.kind != PanelKind::Brightness {
+            return;
+        }
+        match event {
+            BrightnessEvent::Loaded { token, displays } if token == self.bright_token => {
+                self.bright_rows = displays.into_iter()
+                    .map(|display| BrightnessRow { display, revision: 0, failed: false }).collect();
+                self.bright_loading = false;
+                self.resize_and_position();
+            }
+            BrightnessEvent::Written { token, index, revision, level, ok } if token == self.bright_token => {
+                let Some(row) = self.bright_rows.get_mut(index).filter(|row| row.revision == revision) else { return };
+                row.display.level = Some(level);
+                row.failed = !ok;
+            }
+            _ => return,
+        }
+        self.render();
+    }
+
     /// 当输入法面板处于打开态时，按需同步外部切换后的模式与当前输入法选中状态。
     pub fn sync_ime_if_open(&mut self) {
         if !self.is_open() || self.kind != PanelKind::Ime {
@@ -589,6 +644,29 @@ impl StatusPanel {
             self.resize_and_position();
             self.render();
         }
+    }
+
+    fn bright_linked_level(&self) -> Option<(u8, bool)> {
+        let mut levels = self.bright_rows.iter().filter_map(|row| row.display.level);
+        let first = levels.next()?;
+        let (total, count, mixed) = levels.fold((usize::from(first), 1, false), |(sum, n, mixed), level| {
+            (sum + usize::from(level), n + 1, mixed || level != first)
+        });
+        Some((((total + count / 2) / count) as u8, mixed))
+    }
+
+    /// 只在多块屏幕存在时显示模式，在联动模式中显示各屏当前值供用户比较。
+    fn brightness_height_dp(&self) -> i32 {
+        if self.bright_rows.is_empty() {
+            return 88;
+        }
+        let count = self.bright_rows.len().saturating_sub(self.bright_page * BRIGHTNESS_PAGE_ROWS)
+            .min(BRIGHTNESS_PAGE_ROWS) as i32;
+        let linked = self.brightness_mode == BrightnessMode::Linked && self.bright_rows.len() > 1;
+        let mode = if self.bright_rows.len() > 1 { 36 } else { 0 };
+        let master = if linked && self.bright_linked_level().is_some() { 42 } else { 0 };
+        let page = if self.bright_rows.len() > BRIGHTNESS_PAGE_ROWS { 30 } else { 0 };
+        58 + mode + master + count * if linked { 28 } else { 56 } + page
     }
 
     fn resize_and_position(&mut self) {
@@ -608,7 +686,7 @@ impl StatusPanel {
                 };
                 (dp(300, d), dp(140, d) + list_h)
             }
-            PanelKind::Brightness => (dp(296, d), dp(96, d)),
+            PanelKind::Brightness => (dp(296, d), dp(self.brightness_height_dp(), d)),
             PanelKind::Volume => {
                 let rows = self.audio_devs.len().clamp(1, 5) as i32;
                 (dp(300, d), dp(132, d) + rows * dp(34, d))
@@ -654,8 +732,8 @@ impl StatusPanel {
             self.render();
             return act;
         }
-        if self.drag_bright {
-            self.apply_bright_slider_x(x);
+        if let Some(target) = self.drag_bright {
+            self.apply_bright_slider_x(target, x);
             self.render();
             return PanelAction::None;
         }
@@ -671,7 +749,7 @@ impl StatusPanel {
         if !self.is_open() {
             return;
         }
-        if !self.drag_slider && !self.drag_bright && self.hover != PanelHit::None {
+        if !self.is_dragging_slider() && self.hover != PanelHit::None {
             self.hover = PanelHit::None;
             self.render();
         }
@@ -692,12 +770,12 @@ impl StatusPanel {
             self.render();
             return act;
         }
-        if hit == PanelHit::BrightSlider {
-            self.drag_bright = true;
+        if let PanelHit::BrightSlider(target) = hit {
+            self.drag_bright = Some(target);
             unsafe {
                 let _ = SetCapture(self.hwnd);
             }
-            self.apply_bright_slider_x(x);
+            self.apply_bright_slider_x(target, x);
             self.render();
             return PanelAction::None;
         }
@@ -709,9 +787,12 @@ impl StatusPanel {
         if !self.is_open() {
             return PanelAction::None;
         }
-        if self.drag_slider || self.drag_bright {
+        if self.is_dragging_slider() {
+            if let Some(target) = self.drag_bright {
+                self.apply_bright_slider_x(target, x);
+            }
             self.drag_slider = false;
-            self.drag_bright = false;
+            self.drag_bright = None;
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -751,21 +832,45 @@ impl StatusPanel {
         PanelAction::None
     }
 
-    fn apply_bright_slider_x(&mut self, x: i32) {
-        if !self.bright_supported {
-            return;
-        }
-        let Some(pct) = self.slider_pct_from_x(PanelHit::BrightSlider, x) else {
+    fn apply_bright_slider_x(&mut self, target: BrightnessTarget, x: i32) {
+        let Some(pct) = self.slider_pct_from_x(PanelHit::BrightSlider(target), x) else {
             return;
         };
-        if pct != self.brightness {
-            self.brightness = pct;
-            apply_brightness_async(pct);
+        self.bright_revision = self.bright_revision.wrapping_add(1);
+        let writes = brightness_writes(&self.bright_rows, target, pct as u8, self.bright_revision);
+        if writes.is_empty() {
+            return;
+        }
+        let queued = self.bright_worker.write(self.bright_reply_window, self.bright_token, writes.clone());
+        for write in writes {
+            let row = &mut self.bright_rows[write.index];
+            row.failed = !queued;
+            if queued {
+                row.revision = write.revision;
+                row.display.level = Some(write.level);
+            }
         }
     }
 
     fn activate(&mut self, main_hwnd: HWND, hit: PanelHit) -> PanelAction {
         match hit {
+            PanelHit::BrightMode(mode) => {
+                if self.brightness_mode != mode {
+                    self.brightness_mode = mode;
+                    self.resize_and_position();
+                    self.render();
+                    PanelAction::BrightnessModeChanged(mode)
+                } else {
+                    self.render();
+                    PanelAction::None
+                }
+            }
+            PanelHit::BrightPage(page) => {
+                self.bright_page = page;
+                self.resize_and_position();
+                self.render();
+                PanelAction::None
+            }
             PanelHit::ImeMode(native) => {
                 let _ = ime::set_ime_native(self.prev_fg, native);
                 self.ime_native = native;
@@ -862,7 +967,7 @@ impl StatusPanel {
                 let _ = crate::win32::open_shell_path("open", "explorer.exe", Some("ms-settings:powersleep"));
                 PanelAction::Close
             }
-            PanelHit::BrightSlider | PanelHit::VolSlider => PanelAction::None,
+            PanelHit::BrightSlider(_) | PanelHit::VolSlider => PanelAction::None,
             PanelHit::CtrlTheme => PanelAction::ToggleTheme,
             PanelHit::CtrlNotify | PanelHit::CalNotify => PanelAction::NotificationCenter,
             PanelHit::CtrlLock => PanelAction::LockScreen,
@@ -1118,23 +1223,98 @@ impl StatusPanel {
                 self.zones.push((foot, PanelHit::NetSettings));
             }
             PanelKind::Brightness => {
-                let title_rc = RECT { left: pad, top: y, right: w - pad - dp(48, d), bottom: y + dp(24, d) };
+                let title_rc = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(24, d) };
                 draw_transparent_text_aligned(&mut sf, &mut self.scratch, "屏幕亮度", self.font_bold, &title_rc, fg, TextAlign::Left, false, s);
-                let pct_rc = RECT { left: w - pad - dp(48, d), top: y, right: w - pad, bottom: y + dp(24, d) };
-                let pct_txt = if self.bright_supported { format!("{}%", self.brightness) } else { "不支持".to_string() };
-                draw_transparent_text_aligned(&mut sf, &mut self.scratch, &pct_txt, self.font, &pct_rc, fg_dim, TextAlign::Right, false, s);
                 y += dp(30, d);
 
-                let row = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(40, d) };
-                sf.fill_rrect(&row, 9.0 * s, card_bg);
-                if self.bright_supported {
-                    draw_glyph(&mut sf, Glyph::Sun, row.left as f32 + 19.0 * s, (row.top + row.bottom) as f32 * 0.5, 15.0 * s, fg);
-                    let slider_r = RECT { left: row.left + dp(34, d), top: row.top, right: row.right - dp(8, d), bottom: row.bottom };
-                    let frac = (self.brightness as f32 / 100.0).clamp(0.0, 1.0);
-                    self.draw_slider(&mut sf, &slider_r, frac, dark, acc, s);
-                    self.zones.push((slider_r, PanelHit::BrightSlider));
-                } else {
-                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, "当前显示器不支持系统亮度调节", self.font_sub, &row, fg_dim, TextAlign::Center, false, s);
+                let linked = self.brightness_mode == BrightnessMode::Linked && self.bright_rows.len() > 1;
+                if self.bright_rows.len() > 1 {
+                    let segment = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(28, d) };
+                    sf.fill_rrect(&segment, 8.0 * s, card_bg);
+                    let middle = (segment.left + segment.right) / 2;
+                    for (mode, title, left, right) in [
+                        (BrightnessMode::Separate, "分别调节", segment.left, middle),
+                        (BrightnessMode::Linked, "联动调节", middle, segment.right),
+                    ] {
+                        let r = RECT { left: left + dp(2, d), right: right - dp(2, d), top: y + dp(2, d), bottom: segment.bottom - dp(2, d) };
+                        let hit = PanelHit::BrightMode(mode);
+                        let active = self.brightness_mode == mode;
+                        if self.pressed == hit {
+                            sf.fill_rrect(&r, 6.0 * s, press_bg);
+                        } else if self.hover == hit {
+                            sf.fill_rrect(&r, 6.0 * s, hov_bg);
+                        } else if active {
+                            sf.fill_rrect(&r, 6.0 * s, acc_soft);
+                        }
+                        draw_transparent_text_aligned(&mut sf, &mut self.scratch, title, self.font, &r, if active { acc } else { fg }, TextAlign::Center, false, s);
+                        self.zones.push((r, hit));
+                    }
+                    y += dp(36, d);
+                }
+                if linked {
+                    if let Some((level, mixed)) = self.bright_linked_level() {
+                        let summary = if mixed { "亮度不同".into() } else { format!("{level}%") };
+                        let summary_rect = RECT { left: w - pad - dp(78, d), ..title_rc };
+                        draw_transparent_text_aligned(&mut sf, &mut self.scratch, &summary, self.font_sub, &summary_rect, fg_dim, TextAlign::Right, false, s);
+                        let row = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(36, d) };
+                        sf.fill_rrect(&row, 9.0 * s, card_bg);
+                        draw_glyph(&mut sf, Glyph::Sun, row.left as f32 + 19.0 * s, (row.top + row.bottom) as f32 * 0.5, 15.0 * s, fg);
+                        let track = RECT { left: row.left + dp(34, d), right: row.right - dp(8, d), ..row };
+                        self.draw_slider(&mut sf, &track, f32::from(level) / 100.0, dark, acc, s);
+                        self.zones.push((track, PanelHit::BrightSlider(BrightnessTarget::All)));
+                        y += dp(42, d);
+                    }
+                }
+                if self.bright_rows.is_empty() {
+                    let row = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(30, d) };
+                    let text = if self.bright_loading { "正在读取显示器…" } else { "未检测到可用显示器" };
+                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, text, self.font, &row, fg_dim, TextAlign::Center, false, s);
+                }
+                for (index, row) in self.bright_rows.iter().enumerate()
+                    .skip(self.bright_page * BRIGHTNESS_PAGE_ROWS).take(BRIGHTNESS_PAGE_ROWS)
+                {
+                    let header = RECT { left: pad + dp(8, d), top: y, right: w - pad - dp(8, d), bottom: y + dp(24, d) };
+                    let (text, value) = match (row.display.level, row.failed) {
+                        (None, _) => ("不可调".into(), fg_dim),
+                        (Some(level), true) => (format!("{level}% · 调节失败"), fg_dim),
+                        (Some(level), false) => (format!("{level}%"), fg_dim),
+                    };
+                    let split = header.right - dp(if row.failed { 106 } else { 60 }, d);
+                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, &row.display.name, self.font, &RECT { right: split, ..header }, fg, TextAlign::Left, false, s);
+                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, &text, self.font_sub, &RECT { left: split, ..header }, value, TextAlign::Right, false, s);
+                    if !linked {
+                        if let Some(level) = row.display.level {
+                            let track = RECT { top: y + dp(22, d), bottom: y + dp(50, d), ..header };
+                            self.draw_slider(&mut sf, &track, f32::from(level) / 100.0, dark, acc, s);
+                            self.zones.push((track, PanelHit::BrightSlider(BrightnessTarget::One(index))));
+                        }
+                        y += dp(56, d);
+                    } else {
+                        y += dp(28, d);
+                    }
+                }
+                let pages = self.bright_rows.len().div_ceil(BRIGHTNESS_PAGE_ROWS);
+                if pages > 1 {
+                    let center = w / 2;
+                    let footer = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(28, d) };
+                    let page = format!("{} / {pages}", self.bright_page + 1);
+                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, &page, self.font_sub, &footer, fg_dim, TextAlign::Center, false, s);
+                    for (target, label, left) in [
+                        (self.bright_page.checked_sub(1), "上一页", center - dp(100, d)),
+                        (Some(self.bright_page + 1).filter(|page| *page < pages), "下一页", center + dp(32, d)),
+                    ] {
+                        if let Some(page) = target {
+                            let r = RECT { left, right: left + dp(68, d), ..footer };
+                            let hit = PanelHit::BrightPage(page);
+                            if self.pressed == hit {
+                                sf.fill_rrect(&r, 6.0 * s, press_bg);
+                            } else if self.hover == hit {
+                                sf.fill_rrect(&r, 6.0 * s, hov_bg);
+                            }
+                            draw_transparent_text_aligned(&mut sf, &mut self.scratch, label, self.font_sub, &r, fg, TextAlign::Center, false, s);
+                            self.zones.push((r, hit));
+                        }
+                    }
                 }
             }
             PanelKind::Volume => {
@@ -1472,243 +1652,6 @@ impl StatusPanel {
         sf.fill_circle(kx, cy + 1.0 * s, kr, (0.0, 0.0, 0.0, 0.16));
         sf.fill_circle(kx, cy, kr, rgb(0xFFFFFF, 1.0));
         sf.stroke_circle(kx, cy, kr, 1.0, (0.0, 0.0, 0.0, 0.12));
-    }
-}
-
-// ---------- 屏幕亮度读取与合并异步调节 ----------
-
-const RPC_C_AUTHN_WINNT: u32 = 10;
-const RPC_C_AUTHZ_NONE: u32 = 0;
-
-static PENDING_BRIGHT: AtomicI32 = AtomicI32::new(-1);
-static BRIGHT_RUNNING: AtomicBool = AtomicBool::new(false);
-
-fn connect_wmi_root() -> Option<IWbemServices> {
-    unsafe {
-        let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
-        let svc = loc
-            .ConnectServer(&BSTR::from("root\\wmi"), None, None, None, 0, None, None)
-            .ok()?;
-        let _ = CoSetProxyBlanket(
-            &svc,
-            RPC_C_AUTHN_WINNT,
-            RPC_C_AUTHZ_NONE,
-            None,
-            RPC_C_AUTHN_LEVEL_CALL,
-            RPC_C_IMP_LEVEL_IMPERSONATE,
-            None,
-            EOAC_NONE,
-        );
-        Some(svc)
-    }
-}
-
-fn read_wmi_brightness() -> Option<i32> {
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let need_uninit = hr.is_ok();
-        let res = (|| {
-            let svc = connect_wmi_root()?;
-            let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
-            let en: IEnumWbemClassObject = svc
-                .ExecQuery(
-                    &BSTR::from("WQL"),
-                    &BSTR::from("SELECT CurrentBrightness FROM WmiMonitorBrightness"),
-                    flags,
-                    None,
-                )
-                .ok()?;
-            let mut objs = [None];
-            let mut ret = 0u32;
-            if en.Next(1500, &mut objs, &mut ret).is_err() || ret == 0 {
-                return None;
-            }
-            let obj = objs[0].as_ref()?;
-            let mut val = VARIANT::default();
-            obj.Get(w!("CurrentBrightness"), 0, &mut val, None, None).ok()?;
-            u32::try_from(&val).ok().map(|v| (v as i32).clamp(0, 100))
-        })();
-        if need_uninit {
-            CoUninitialize();
-        }
-        res
-    }
-}
-
-fn set_wmi_brightness(pct: i32) -> bool {
-    let level = pct.clamp(0, 100) as u8;
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let need_uninit = hr.is_ok();
-        let ok = (|| -> Option<bool> {
-            let svc = connect_wmi_root()?;
-            let mut cls: Option<IWbemClassObject> = None;
-            svc.GetObject(
-                &BSTR::from("WmiMonitorBrightnessMethods"),
-                WBEM_GENERIC_FLAG_TYPE(0),
-                None,
-                Some(&mut cls),
-                None,
-            )
-            .ok()?;
-            let cls = cls?;
-            let mut in_sig: Option<IWbemClassObject> = None;
-            cls.GetMethod(w!("WmiSetBrightness"), 0, &mut in_sig, std::ptr::null_mut())
-                .ok()?;
-            let in_params = in_sig?.SpawnInstance(0).ok()?;
-            // WMI COM 规范要求 CIM_UINT32 使用 VT_I4（传 VT_UI4 会触发 WBEM_E_TYPE_MISMATCH）
-            in_params.Put(w!("Timeout"), 0, &VARIANT::from(0i32), 0).ok()?;
-            // CIM_UINT8 优先使用 VT_UI1，兼容驱动回退 VT_I4
-            if in_params.Put(w!("Brightness"), 0, &VARIANT::from(level), 0).is_err() {
-                in_params.Put(w!("Brightness"), 0, &VARIANT::from(level as i32), 0).ok()?;
-            }
-
-            let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
-            let en = svc
-                .ExecQuery(
-                    &BSTR::from("WQL"),
-                    &BSTR::from("SELECT * FROM WmiMonitorBrightnessMethods"),
-                    flags,
-                    None,
-                )
-                .ok()?;
-            let _ = CoSetProxyBlanket(
-                &en,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                None,
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
-            );
-            let mut any = false;
-            loop {
-                let mut objs = [None];
-                let mut ret = 0u32;
-                if en.Next(1500, &mut objs, &mut ret).is_err() || ret == 0 {
-                    break;
-                }
-                if let Some(inst) = objs[0].as_ref() {
-                    let mut pvar = VARIANT::default();
-                    let got_path = inst.Get(w!("__RELPATH"), 0, &mut pvar, None, None).is_ok()
-                        || inst.Get(w!("__PATH"), 0, &mut pvar, None, None).is_ok();
-                    if got_path {
-                        if let Ok(path) = BSTR::try_from(&pvar) {
-                            match svc.ExecMethod(
-                                &path,
-                                &BSTR::from("WmiSetBrightness"),
-                                WBEM_GENERIC_FLAG_TYPE(0),
-                                None,
-                                &in_params,
-                                None,
-                                None,
-                            ) {
-                                Ok(_) => any = true,
-                                Err(e) => crate::log::log(&format!("WMI 调节亮度失败: {}", crate::win32::error_string(e))),
-                            }
-                        }
-                    }
-                }
-            }
-            Some(any)
-        })()
-        .unwrap_or(false);
-        if need_uninit {
-            CoUninitialize();
-        }
-        ok
-    }
-}
-
-fn read_ddc_brightness() -> Option<i32> {
-    for mon in crate::win32::all_monitors() {
-        let mut count = 0u32;
-        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(mon.hmonitor, &mut count) }.is_err() || count == 0 {
-            continue;
-        }
-        let mut list = vec![PHYSICAL_MONITOR::default(); count as usize];
-        if unsafe { GetPhysicalMonitorsFromHMONITOR(mon.hmonitor, &mut list) }.is_ok() {
-            let mut out = None;
-            for pm in &list {
-                let (mut mn, mut cur, mut mx) = (0u32, 0u32, 0u32);
-                if unsafe { GetMonitorBrightness(pm.hPhysicalMonitor, &mut mn, &mut cur, &mut mx) } != 0 && mx > mn {
-                    out = Some((((cur - mn) as f32 / (mx - mn) as f32) * 100.0).round() as i32);
-                    break;
-                }
-            }
-            unsafe {
-                let _ = DestroyPhysicalMonitors(&list);
-            }
-            if out.is_some() {
-                return out.map(|v| v.clamp(0, 100));
-            }
-        }
-    }
-    None
-}
-
-fn set_ddc_brightness(pct: i32) -> bool {
-    let frac = (pct.clamp(0, 100) as f32) / 100.0;
-    let mut any = false;
-    for mon in crate::win32::all_monitors() {
-        let mut count = 0u32;
-        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(mon.hmonitor, &mut count) }.is_err() || count == 0 {
-            continue;
-        }
-        let mut list = vec![PHYSICAL_MONITOR::default(); count as usize];
-        if unsafe { GetPhysicalMonitorsFromHMONITOR(mon.hmonitor, &mut list) }.is_ok() {
-            for pm in &list {
-                let (mut mn, mut cur, mut mx) = (0u32, 0u32, 0u32);
-                if unsafe { GetMonitorBrightness(pm.hPhysicalMonitor, &mut mn, &mut cur, &mut mx) } != 0 && mx >= mn {
-                    let target = mn + ((mx - mn) as f32 * frac).round() as u32;
-                    if unsafe { SetMonitorBrightness(pm.hPhysicalMonitor, target) } != 0 {
-                        any = true;
-                    }
-                }
-            }
-            unsafe {
-                let _ = DestroyPhysicalMonitors(&list);
-            }
-        }
-    }
-    any
-}
-
-/// 读取当前屏幕亮度（优先 WMI 笔记本内屏接口，回退 DDC/CI 外接显示器）。
-fn read_system_brightness() -> Option<i32> {
-    read_wmi_brightness().or_else(read_ddc_brightness)
-}
-
-/// 合并拖拽期间的亮度写入请求：仅保留单后台工作线程消化最新目标亮度，避免 COM 拥堵。
-fn apply_brightness_async(pct: i32) {
-    PENDING_BRIGHT.store(pct.clamp(0, 100), Ordering::SeqCst);
-    if BRIGHT_RUNNING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        std::thread::spawn(|| {
-            loop {
-                let val = PENDING_BRIGHT.swap(-1, Ordering::SeqCst);
-                if val < 0 {
-                    BRIGHT_RUNNING.store(false, Ordering::SeqCst);
-                    // 双重检查：若释放标志瞬间又有新请求则继续消化
-                    if PENDING_BRIGHT.load(Ordering::SeqCst) >= 0
-                        && BRIGHT_RUNNING
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                    {
-                        continue;
-                    }
-                    break;
-                }
-                let wmi_ok = set_wmi_brightness(val);
-                // 仅当 WMI 不可用或存在多屏时补充 DDC/CI 调节，避免单屏笔记本拖动时被 DDC 阻塞
-                if !wmi_ok || crate::win32::all_monitors().len() > 1 {
-                    let _ = set_ddc_brightness(val);
-                }
-            }
-        });
     }
 }
 
@@ -2242,11 +2185,16 @@ mod tests {
     }
 
     #[test]
-    fn wmi_brightness_roundtrip_preserves_current_level() {
-        // 本机支持 WMI 内屏亮度时验证写入接口真正可用（原样写回当前亮度，不改变屏幕视觉）
-        if let Some(cur) = read_wmi_brightness() {
-            assert!(set_wmi_brightness(cur), "WmiSetBrightness 应能成功写入当前亮度 {cur}");
-        }
+    fn brightness_sliders_send_to_only_the_selected_display_or_all_supported_displays() {
+        let rows = [Some(30), Some(70), None].into_iter().map(|level| BrightnessRow {
+            display: brightness::Display { name: String::new(), level }, revision: 0, failed: false,
+        }).collect::<Vec<_>>();
+        let indexes = |target, level| brightness_writes(&rows, target, level, 4)
+            .into_iter().map(|write| (write.index, write.level)).collect::<Vec<_>>();
+        assert_eq!(indexes(BrightnessTarget::One(1), 50), vec![(1, 50)]);
+        assert!(indexes(BrightnessTarget::One(2), 50).is_empty());
+        assert_eq!(indexes(BrightnessTarget::All, 50), vec![(0, 50), (1, 50)]);
+        assert_eq!(indexes(BrightnessTarget::All, 30), vec![(1, 30)]);
     }
 
     #[test]

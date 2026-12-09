@@ -6327,6 +6327,7 @@ impl App {
         let main_hwnd = self.hwnd;
         let appearance = self.config.appearance.clone();
         self.status_panel_bar = Some((bi, hit));
+        self.status_panel.brightness_mode = self.config.topbar.brightness_mode;
         self.status_panel.open(ptr, main_hwnd, kind, anchor, dpi, prev_fg, &appearance);
         self.sync_topbar_active();
         self.mark_overlay_opened();
@@ -6442,6 +6443,10 @@ impl App {
                     bar.status.volume = Some((v, m));
                     invalidate(bar.hwnd);
                 }
+            }
+            PanelAction::BrightnessModeChanged(mode) => {
+                self.config.topbar.brightness_mode = mode;
+                let _ = self.store.save_config(&self.config);
             }
             PanelAction::ImeChanged { close } => {
                 self.sync_ime_status(true);
@@ -6922,6 +6927,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         crate::topbar::tray_mirror::WM_APP_LIVE_ICON_CHANGED => app.redraw_shelf_views(),
         crate::topbar::panel::WM_APP_PANEL_DATA => app.on_panel_data(lparam.0),
+        crate::topbar::brightness::WM_APP_BRIGHTNESS_DATA => {
+            if lparam.0 != 0 {
+                let event = *Box::from_raw(lparam.0 as *mut crate::topbar::brightness::Event);
+                app.status_panel.on_brightness_data(event);
+                app.sync_overlay_hooks();
+            }
+        }
         WM_APP_OVERLAY_DISMISS => app.on_overlay_dismiss(wparam.0),
         WM_APP_OVERLAY_WHEEL => app.on_overlay_wheel(wparam.0, lparam.0 as i16),
         WM_APP_OVERLAY_KEY => app.on_overlay_key(wparam.0, lparam.0 as u32),

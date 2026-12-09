@@ -145,6 +145,16 @@ impl DockCfg {
 
 // ---------- 顶部栏 ----------
 
+/// 亮度面板记住最后使用的调节方式；切换方式本身不会写入显示器。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrightnessMode {
+    Linked,
+    #[default]
+    #[serde(other)]
+    Separate,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TopbarCfg {
@@ -162,6 +172,7 @@ pub struct TopbarCfg {
     /// 一次性迁移标记：为旧版配置自动补齐顶部栏亮度按钮，后续遵循用户手动开关。
     #[serde(default)]
     pub brightness_status_migrated: bool,
+    pub brightness_mode: BrightnessMode,
     pub pinned_tray_keys: Vec<String>,
     pub fullscreen_yield: bool,
     /// 托盘提醒（闪烁）总开关。
@@ -190,6 +201,7 @@ impl Default for TopbarCfg {
             clock_format: "M月d日 E HH:mm".into(),
             status_items: vec!["ime".into(), "network".into(), "volume".into(), "brightness".into(), "battery".into()],
             brightness_status_migrated: false,
+            brightness_mode: BrightnessMode::default(),
             pinned_tray_keys: Vec::new(),
             fullscreen_yield: true,
             tray_attention: true,
@@ -610,6 +622,7 @@ mod tests {
         assert_eq!(c.dock.icon_size_dp, 96);
         assert_eq!(c.dock.display_mode, "all");
         assert_eq!(c.topbar.display_mode, "all");
+        assert_eq!(c.topbar.brightness_mode, BrightnessMode::Separate);
         assert_eq!(c.topbar.height_dp, 38);
         assert_eq!(c.topbar.color_transition_ms, 100);
         assert!(c.general.hide_taskbar_on_start);
@@ -642,6 +655,15 @@ mod tests {
         ).unwrap().normalized();
         assert_eq!(c.dock.display_mode, "primary");
         assert_eq!(c.topbar.display_mode, "primary");
+    }
+
+    #[test]
+    fn brightness_mode_survives_saving_and_reopening_the_config() {
+        let mut config = Config::default();
+        config.topbar.brightness_mode = BrightnessMode::Linked;
+        let saved = serde_json::to_vec(&config).unwrap();
+        let reopened = serde_json::from_slice::<Config>(&saved).unwrap().normalized();
+        assert_eq!(reopened.topbar.brightness_mode, BrightnessMode::Linked);
     }
 
     #[test]
