@@ -1,4 +1,6 @@
-//! 屏幕亮度设备发现和按实例读写。WMI 与 DDC/CI 都在面板的后台线程处理。
+//! 显示器发现和按实例读写。WMI 亮度与 DDC/CI 调节都在面板后台线程处理。
+
+pub(crate) mod color;
 
 use std::collections::HashMap;
 use std::mem::{self, size_of};
@@ -36,6 +38,8 @@ const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
 pub(crate) struct Display {
     pub name: String,
     pub level: Option<u8>,
+    // 有独立物理句柄的屏幕可展开并按需探测 DDC/CI 色彩。
+    pub has_ddc: bool,
 }
 
 pub(crate) enum Event {
@@ -50,6 +54,13 @@ pub(crate) enum Event {
         level: u8,
         ok: bool,
     },
+    Color {
+        token: u64,
+        index: usize,
+        revision: u64,
+        values: color::Values,
+        ok: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +68,13 @@ pub(crate) struct Write {
     pub index: usize,
     pub revision: u64,
     pub level: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ColorJob {
+    pub index: usize,
+    pub revision: u64,
+    pub action: color::Action,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +88,7 @@ struct Pending {
     read: Option<Request>,
     // 按读取代次和显示器合并，快速交替拖动两块屏也不会丢掉其中一块的最后一次请求。
     writes: HashMap<(u64, usize), (Request, Write)>,
+    colors: Vec<(Request, ColorJob)>,
 }
 
 impl Pending {
@@ -78,6 +97,21 @@ impl Pending {
             self.writes
                 .insert((request.token, write.index), (request, write));
         }
+    }
+
+    /// 合并同一滑块连续拖动的请求，保留色温、读取和重置的执行顺序。
+    fn set_color(&mut self, request: Request, job: ColorJob) {
+        if let Some((prev, last)) = self.colors.last_mut() {
+            if let (color::Action::Gain(channel, _), color::Action::Gain(last_channel, _)) =
+                (job.action, last.action)
+            {
+                if request.token == prev.token && job.index == last.index && channel == last_channel {
+                    *last = job;
+                    return;
+                }
+            }
+        }
+        self.colors.push((request, job));
     }
 }
 
@@ -116,6 +150,15 @@ impl Worker {
         self.wake()
     }
 
+    pub fn color(&mut self, hwnd: HWND, token: u64, job: ColorJob) -> bool {
+        if !self.start() {
+            return false;
+        }
+        let request = Request { hwnd: hwnd.0 as isize, token };
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).set_color(request, job);
+        self.wake()
+    }
+
     pub fn stop(&mut self) {
         self.wake = None;
     }
@@ -151,12 +194,17 @@ impl Worker {
 /// WMI 接口和 DDC 句柄始终由同一线程持有。新快照发出前先完成上一代已排队的调节。
 fn run(wake: Receiver<()>, pending: Arc<Mutex<Pending>>) {
     let _com = ComGuard::enter();
-    let mut session = None;
+    let mut session: Option<Session> = None;
+    // 按设备路径保留调前的色彩值，关闭面板后仍可恢复。
+    let mut originals = HashMap::new();
     while wake.recv().is_ok() {
         let jobs = mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
-        for (request, write) in jobs.writes.into_values() {
-            if let Some(session) = session.as_mut() {
-                Session::write(session, request, write);
+        if let Some(session) = session.as_mut() {
+            for (request, write) in jobs.writes.into_values() {
+                session.write(request, write);
+            }
+            for (request, job) in jobs.colors {
+                session.color(request, job, &mut originals);
             }
         }
         if let Some(request) = jobs.read {
@@ -233,13 +281,11 @@ impl BrightnessRange {
     }
 }
 
-/// 外屏返回不匹配的 DDC/CI 命令时重读一次。其他错误仍按当前不可读取处理。
-fn read_ddc(handle: HANDLE) -> Option<(BrightnessRange, u8)> {
+/// 外屏返回不匹配的 DDC/CI 命令时重读一次，其他读取错误交给调用端处理。
+fn retry_ddc_read<T>(mut read: impl FnMut() -> Option<T>) -> Option<T> {
     for attempt in 0..2 {
-        let (mut min, mut current, mut max) = (0, 0, 0);
-        if unsafe { GetMonitorBrightness(handle, &mut min, &mut current, &mut max) } != 0 {
-            let range = BrightnessRange { min, max };
-            return (max > min).then(|| (range, range.percent(current)));
+        if let Some(value) = read() {
+            return Some(value);
         }
         if attempt != 0
             || unsafe { GetLastError().0 } != ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND.0 as u32
@@ -251,13 +297,29 @@ fn read_ddc(handle: HANDLE) -> Option<(BrightnessRange, u8)> {
     None
 }
 
+fn read_ddc(handle: HANDLE) -> Option<(BrightnessRange, u8)> {
+    let (mut min, mut current, mut max) = (0, 0, 0);
+    retry_ddc_read(|| {
+        (unsafe { GetMonitorBrightness(handle, &mut min, &mut current, &mut max) } != 0)
+            .then_some(())
+    })?;
+    let range = BrightnessRange { min, max };
+    (max > min).then(|| (range, range.percent(current)))
+}
+
 enum Endpoint {
     Wmi(WmiEndpoint),
-    Ddc {
-        group: usize,
-        index: usize,
-        range: BrightnessRange,
-    },
+    Ddc(DdcEndpoint),
+}
+
+struct DdcEndpoint {
+    group: usize,
+    index: usize,
+    range: Option<BrightnessRange>,
+    device_key: Option<String>,
+    values: color::Values,
+    // 无法唯一匹配 Windows 设备路径时，只在这个物理句柄的会话内保留原值。
+    original: Option<color::Original>,
 }
 
 struct WmiEndpoint {
@@ -320,17 +382,16 @@ impl Session {
                 let group_index = output.physical.len();
                 let multiple = group.0.len() > 1;
                 for (index, physical) in group.0.iter().enumerate() {
-                    let (level, endpoint) =
-                        read_ddc(physical.hPhysicalMonitor).map_or((0, None), |(range, level)| {
-                            (
-                                level,
-                                Some(Endpoint::Ddc {
-                                    group: group_index,
-                                    index,
-                                    range,
-                                }),
-                            )
-                        });
+                    let (range, level) = read_ddc(physical.hPhysicalMonitor)
+                        .map_or((None, 0), |(range, level)| (Some(range), level));
+                    let endpoint = Some(Endpoint::Ddc(DdcEndpoint {
+                        group: group_index,
+                        index,
+                        range,
+                        device_key: (!multiple && devices.len() == 1).then(|| devices[0].key.clone()),
+                        values: color::Values::default(),
+                        original: None,
+                    }));
                     let name = if multiple {
                         format!("{title} · {}", index + 1)
                     } else {
@@ -359,7 +420,11 @@ impl Session {
             .iter()
             .map(|monitor| Display {
                 name: monitor.name.clone(),
-                level: monitor.endpoint.as_ref().map(|_| monitor.level),
+                level: match &monitor.endpoint {
+                    Some(Endpoint::Wmi(_) | Endpoint::Ddc(DdcEndpoint { range: Some(_), .. })) => Some(monitor.level),
+                    _ => None,
+                },
+                has_ddc: matches!(&monitor.endpoint, Some(Endpoint::Ddc(_))),
             })
             .collect()
     }
@@ -376,17 +441,18 @@ impl Session {
                 .wmi
                 .as_ref()
                 .and_then(|svc| write_wmi(svc, path, write.level)),
-            Some(Endpoint::Ddc {
+            Some(Endpoint::Ddc(DdcEndpoint {
                 group,
                 index,
-                range,
-            }) => {
+                range: Some(range),
+                ..
+            })) => {
                 let handle = self.physical[*group].0[*index].hPhysicalMonitor;
                 let target = range.value(write.level);
                 (unsafe { SetMonitorBrightness(handle, target) } != 0)
                     .then(|| range.percent(target))
             }
-            None => None,
+            _ => None,
         };
         if let Some(level) = level {
             monitor.level = level;
@@ -401,6 +467,36 @@ impl Session {
                 ok: level.is_some(),
             },
         );
+    }
+
+    /// 复用同一物理句柄串行访问亮度和色彩，代次失配的请求直接丢弃。
+    fn color(&mut self, request: Request, job: ColorJob, originals: &mut HashMap<String, color::Original>) {
+        if self.token != request.token {
+            return;
+        }
+        let Some(Monitor { endpoint: Some(Endpoint::Ddc(endpoint)), .. }) =
+            self.monitors.get_mut(job.index) else { return };
+        let handle = self.physical[endpoint.group].0[endpoint.index].hPhysicalMonitor;
+        let mut original = if let Some(key) = &endpoint.device_key {
+            originals.remove(key)
+        } else {
+            endpoint.original.take()
+        };
+        let ok = color::apply(handle, &mut endpoint.values, &mut original, job.action);
+        if let Some(saved) = original {
+            if let Some(key) = &endpoint.device_key {
+                originals.insert(key.clone(), saved);
+            } else {
+                endpoint.original = Some(saved);
+            }
+        }
+        post(request, Event::Color {
+            token: request.token,
+            index: job.index,
+            revision: job.revision,
+            values: endpoint.values.clone(),
+            ok,
+        });
     }
 }
 
@@ -651,6 +747,20 @@ mod tests {
         assert_eq!(jobs.writes.len(), 2);
         assert_eq!(jobs.writes[&(3, 0)].1.level, 25);
         assert_eq!(jobs.writes[&(3, 1)].1.level, 60);
+    }
+
+    #[test]
+    fn color_drag_requests_preserve_other_channels_and_reset_order() {
+        use color::Action::{Gain, Reset};
+
+        let mut jobs = Pending::default();
+        let source = Request { hwnd: 0, token: 3 };
+        let actions = [Gain(0, 30), Gain(0, 40), Gain(1, 60), Reset, Gain(1, 50)];
+        for (revision, action) in actions.into_iter().enumerate() {
+            jobs.set_color(source, ColorJob { index: 0, revision: revision as u64, action });
+        }
+        let queued: Vec<_> = jobs.colors.iter().map(|(_, job)| job.action).collect();
+        assert_eq!(queued, [Gain(0, 40), Gain(1, 60), Reset, Gain(1, 50)]);
     }
 
     #[test]

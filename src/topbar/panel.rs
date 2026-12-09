@@ -3,6 +3,8 @@
 //! 单一复用分层窗口，点击外部或按 Esc 立即隐藏并释放 DIB 缓冲；
 //! 避免无意义跳转到系统设置或微软商店，所有常用调节均在原位弹窗内直接完成。
 
+mod display_color;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{w, GUID, HRESULT, Interface, PCWSTR};
@@ -43,6 +45,7 @@ use crate::topbar::brightness::{self, Event as BrightnessEvent};
 use crate::topbar::ime::{self, ImeLayoutItem};
 use crate::ui::*;
 use crate::win32::{dp, get_x_lparam, get_y_lparam, wide, wide_static};
+use display_color::{ColorEditor, ColorPalette};
 
 pub const CLASS_PANEL: &str = "WinDockStatusPanel";
 pub const WM_APP_PANEL_DATA: u32 = WM_APP + 35;
@@ -113,9 +116,12 @@ pub enum PanelHit {
     WifiNet(usize),
     NetSettings,
     // 亮度
-    BrightSlider(BrightnessTarget),
+    DisplaySlider(DisplaySlider),
     BrightMode(BrightnessMode),
     BrightPage(usize),
+    ColorToggle(usize),
+    ColorPreset(usize, u8),
+    ColorReset(usize),
     // 声音
     VolMute,
     VolSlider,
@@ -146,10 +152,17 @@ pub enum BrightnessTarget {
     One(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplaySlider {
+    Brightness(BrightnessTarget),
+    Gain { index: usize, channel: usize },
+}
+
 struct BrightnessRow {
     display: brightness::Display,
     revision: u64,
     failed: bool,
+    color: ColorEditor,
 }
 
 /// 联动按同一百分比下发，单屏拖动只生成被选中显示器的请求。
@@ -203,7 +216,7 @@ pub struct StatusPanel {
     hover: PanelHit,
     pressed: PanelHit,
     drag_slider: bool,
-    drag_bright: Option<BrightnessTarget>,
+    drag_display: Option<DisplaySlider>,
     zones: Vec<(RECT, PanelHit)>,
     // 面板数据
     ime_layouts: Vec<ImeLayoutItem>,
@@ -219,6 +232,7 @@ pub struct StatusPanel {
     bright_token: u64,
     bright_revision: u64,
     bright_reply_window: HWND,
+    color_open: Option<usize>,
     vol_level: i32,
     vol_mute: bool,
     audio_devs: Vec<AudioDeviceItem>,
@@ -256,7 +270,7 @@ impl Default for StatusPanel {
             hover: PanelHit::None,
             pressed: PanelHit::None,
             drag_slider: false,
-            drag_bright: None,
+            drag_display: None,
             zones: Vec::new(),
             ime_layouts: Vec::new(),
             ime_native: true,
@@ -271,6 +285,7 @@ impl Default for StatusPanel {
             bright_token: 0,
             bright_revision: 0,
             bright_reply_window: HWND::default(),
+            color_open: None,
             vol_level: 50,
             vol_mute: false,
             audio_devs: Vec::new(),
@@ -378,14 +393,14 @@ impl StatusPanel {
 
     /// 当前是否正在拖拽亮度或音量滑块。
     pub fn is_dragging_slider(&self) -> bool {
-        self.drag_slider || self.drag_bright.is_some()
+        self.drag_slider || self.drag_display.is_some()
     }
 
     /// 中断滑块拖拽并重置按压态（捕获丢失时调用，不关闭面板）。
     pub fn cancel_drag(&mut self) {
         if self.is_dragging_slider() || self.pressed != PanelHit::None {
             self.drag_slider = false;
-            self.drag_bright = None;
+            self.drag_display = None;
             self.pressed = PanelHit::None;
             if self.visible {
                 self.render();
@@ -439,7 +454,7 @@ impl StatusPanel {
         self.hover = PanelHit::None;
         self.pressed = PanelHit::None;
         self.drag_slider = false;
-        self.drag_bright = None;
+        self.drag_display = None;
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -471,7 +486,7 @@ impl StatusPanel {
         self.hover = PanelHit::None;
         self.pressed = PanelHit::None;
         self.drag_slider = false;
-        self.drag_bright = None;
+        self.drag_display = None;
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -505,7 +520,7 @@ impl StatusPanel {
 
     pub fn close(&mut self) {
         self.drag_slider = false;
-        self.drag_bright = None;
+        self.drag_display = None;
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -565,6 +580,7 @@ impl StatusPanel {
             PanelKind::Brightness => {
                 self.bright_rows.clear();
                 self.bright_page = 0;
+                self.color_open = None;
                 self.bright_token = self.bright_token.wrapping_add(1);
                 self.bright_reply_window = main_hwnd;
                 // DDC/CI 与 WMI 探测可能较慢，先画出面板，后台返回后展开屏幕列表。
@@ -617,7 +633,7 @@ impl StatusPanel {
         match event {
             BrightnessEvent::Loaded { token, displays } if token == self.bright_token => {
                 self.bright_rows = displays.into_iter()
-                    .map(|display| BrightnessRow { display, revision: 0, failed: false }).collect();
+                    .map(|display| BrightnessRow { display, revision: 0, failed: false, color: ColorEditor::default() }).collect();
                 self.bright_loading = false;
                 self.resize_and_position();
             }
@@ -625,6 +641,13 @@ impl StatusPanel {
                 let Some(row) = self.bright_rows.get_mut(index).filter(|row| row.revision == revision) else { return };
                 row.display.level = Some(level);
                 row.failed = !ok;
+            }
+            BrightnessEvent::Color { token, index, revision, values, ok } if token == self.bright_token => {
+                let Some(row) = self.bright_rows.get_mut(index).filter(|row| row.color.revision == revision) else { return };
+                let height_changed = row.color.update(values, ok);
+                if self.color_open == Some(index) && height_changed {
+                    self.resize_and_position();
+                }
             }
             _ => return,
         }
@@ -666,7 +689,8 @@ impl StatusPanel {
         let mode = if self.bright_rows.len() > 1 { 36 } else { 0 };
         let master = if linked && self.bright_linked_level().is_some() { 42 } else { 0 };
         let page = if self.bright_rows.len() > BRIGHTNESS_PAGE_ROWS { 30 } else { 0 };
-        58 + mode + master + count * if linked { 28 } else { 56 } + page
+        let color = self.color_open.map_or(0, |index| self.bright_rows[index].color.height());
+        58 + mode + master + count * if linked { 28 } else { 56 } + page + color
     }
 
     fn resize_and_position(&mut self) {
@@ -732,8 +756,8 @@ impl StatusPanel {
             self.render();
             return act;
         }
-        if let Some(target) = self.drag_bright {
-            self.apply_bright_slider_x(target, x);
+        if let Some(target) = self.drag_display {
+            self.apply_display_slider_x(target, x);
             self.render();
             return PanelAction::None;
         }
@@ -770,12 +794,12 @@ impl StatusPanel {
             self.render();
             return act;
         }
-        if let PanelHit::BrightSlider(target) = hit {
-            self.drag_bright = Some(target);
+        if let PanelHit::DisplaySlider(target) = hit {
+            self.drag_display = Some(target);
             unsafe {
                 let _ = SetCapture(self.hwnd);
             }
-            self.apply_bright_slider_x(target, x);
+            self.apply_display_slider_x(target, x);
             self.render();
             return PanelAction::None;
         }
@@ -788,11 +812,11 @@ impl StatusPanel {
             return PanelAction::None;
         }
         if self.is_dragging_slider() {
-            if let Some(target) = self.drag_bright {
-                self.apply_bright_slider_x(target, x);
+            if let Some(target) = self.drag_display {
+                self.apply_display_slider_x(target, x);
             }
             self.drag_slider = false;
-            self.drag_bright = None;
+            self.drag_display = None;
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -810,11 +834,16 @@ impl StatusPanel {
     }
 
     fn slider_pct_from_x(&self, target: PanelHit, x: i32) -> Option<i32> {
+        self.slider_fraction_from_x(target, x).map(|frac| (frac * 100.0).round() as i32)
+    }
+
+    /// 复用滑块的轨道内边距，RGB 使用固件的原始范围。
+    fn slider_fraction_from_x(&self, target: PanelHit, x: i32) -> Option<f32> {
         let (r, _) = self.zones.iter().find(|(_, h)| *h == target)?;
         let pad = dp(8, self.dpi) as f32;
         let w = ((r.right - r.left) as f32 - pad * 2.0).max(1.0);
         let frac = ((x - r.left) as f32 - pad) / w;
-        Some((frac.clamp(0.0, 1.0) * 100.0).round() as i32)
+        Some(frac.clamp(0.0, 1.0))
     }
 
     fn apply_slider_x(&mut self, x: i32) -> PanelAction {
@@ -832,12 +861,19 @@ impl StatusPanel {
         PanelAction::None
     }
 
-    fn apply_bright_slider_x(&mut self, target: BrightnessTarget, x: i32) {
-        let Some(pct) = self.slider_pct_from_x(PanelHit::BrightSlider(target), x) else {
+    fn apply_display_slider_x(&mut self, target: DisplaySlider, x: i32) {
+        let Some(fraction) = self.slider_fraction_from_x(PanelHit::DisplaySlider(target), x) else {
             return;
         };
+        match target {
+            DisplaySlider::Brightness(target) => self.apply_bright_slider(target, (fraction * 100.0).round() as u8),
+            DisplaySlider::Gain { index, channel } => self.apply_gain_slider(index, channel, fraction),
+        }
+    }
+
+    fn apply_bright_slider(&mut self, target: BrightnessTarget, level: u8) {
         self.bright_revision = self.bright_revision.wrapping_add(1);
-        let writes = brightness_writes(&self.bright_rows, target, pct as u8, self.bright_revision);
+        let writes = brightness_writes(&self.bright_rows, target, level, self.bright_revision);
         if writes.is_empty() {
             return;
         }
@@ -866,9 +902,14 @@ impl StatusPanel {
                 }
             }
             PanelHit::BrightPage(page) => {
+                self.color_open = None;
                 self.bright_page = page;
                 self.resize_and_position();
                 self.render();
+                PanelAction::None
+            }
+            PanelHit::ColorToggle(index) | PanelHit::ColorPreset(index, _) | PanelHit::ColorReset(index) => {
+                self.activate_color(index, hit);
                 PanelAction::None
             }
             PanelHit::ImeMode(native) => {
@@ -967,7 +1008,7 @@ impl StatusPanel {
                 let _ = crate::win32::open_shell_path("open", "explorer.exe", Some("ms-settings:powersleep"));
                 PanelAction::Close
             }
-            PanelHit::BrightSlider(_) | PanelHit::VolSlider => PanelAction::None,
+            PanelHit::DisplaySlider(_) | PanelHit::VolSlider => PanelAction::None,
             PanelHit::CtrlTheme => PanelAction::ToggleTheme,
             PanelHit::CtrlNotify | PanelHit::CalNotify => PanelAction::NotificationCenter,
             PanelHit::CtrlLock => PanelAction::LockScreen,
@@ -1261,7 +1302,7 @@ impl StatusPanel {
                         draw_glyph(&mut sf, Glyph::Sun, row.left as f32 + 19.0 * s, (row.top + row.bottom) as f32 * 0.5, 15.0 * s, fg);
                         let track = RECT { left: row.left + dp(34, d), right: row.right - dp(8, d), ..row };
                         self.draw_slider(&mut sf, &track, f32::from(level) / 100.0, dark, acc, s);
-                        self.zones.push((track, PanelHit::BrightSlider(BrightnessTarget::All)));
+                        self.zones.push((track, PanelHit::DisplaySlider(DisplaySlider::Brightness(BrightnessTarget::All))));
                         y += dp(42, d);
                     }
                 }
@@ -1270,27 +1311,46 @@ impl StatusPanel {
                     let text = if self.bright_loading { "正在读取显示器…" } else { "未检测到可用显示器" };
                     draw_transparent_text_aligned(&mut sf, &mut self.scratch, text, self.font, &row, fg_dim, TextAlign::Center, false, s);
                 }
-                for (index, row) in self.bright_rows.iter().enumerate()
-                    .skip(self.bright_page * BRIGHTNESS_PAGE_ROWS).take(BRIGHTNESS_PAGE_ROWS)
-                {
+                let palette = ColorPalette { card_bg, hov_bg, press_bg, fg, fg_dim };
+                let start = self.bright_page * BRIGHTNESS_PAGE_ROWS;
+                let end = (start + BRIGHTNESS_PAGE_ROWS).min(self.bright_rows.len());
+                for index in start..end {
+                    let row = &self.bright_rows[index];
                     let header = RECT { left: pad + dp(8, d), top: y, right: w - pad - dp(8, d), bottom: y + dp(24, d) };
                     let (text, value) = match (row.display.level, row.failed) {
                         (None, _) => ("不可调".into(), fg_dim),
                         (Some(level), true) => (format!("{level}% · 调节失败"), fg_dim),
                         (Some(level), false) => (format!("{level}%"), fg_dim),
                     };
-                    let split = header.right - dp(if row.failed { 106 } else { 60 }, d);
+                    let toggle = RECT { left: header.right - dp(54, d), ..header };
+                    let has_ddc = row.display.has_ddc;
+                    let value_right = if has_ddc { toggle.left - dp(4, d) } else { header.right };
+                    let value_width = match (has_ddc, row.failed) {
+                        (true, false) => 48,
+                        (_, true) => 106,
+                        (false, false) => 60,
+                    };
+                    let split = value_right - dp(value_width, d);
                     draw_transparent_text_aligned(&mut sf, &mut self.scratch, &row.display.name, self.font, &RECT { right: split, ..header }, fg, TextAlign::Left, false, s);
-                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, &text, self.font_sub, &RECT { left: split, ..header }, value, TextAlign::Right, false, s);
+                    draw_transparent_text_aligned(&mut sf, &mut self.scratch, &text, self.font_sub, &RECT { left: split, right: value_right, ..header }, value, TextAlign::Right, false, s);
                     if !linked {
                         if let Some(level) = row.display.level {
                             let track = RECT { top: y + dp(22, d), bottom: y + dp(50, d), ..header };
                             self.draw_slider(&mut sf, &track, f32::from(level) / 100.0, dark, acc, s);
-                            self.zones.push((track, PanelHit::BrightSlider(BrightnessTarget::One(index))));
+                            self.zones.push((track, PanelHit::DisplaySlider(DisplaySlider::Brightness(BrightnessTarget::One(index)))));
                         }
                         y += dp(56, d);
                     } else {
                         y += dp(28, d);
+                    }
+                    if has_ddc {
+                        self.draw_color_toggle(&mut sf, toggle, index, palette);
+                    }
+                    if self.color_open == Some(index) {
+                        let height = dp(self.bright_rows[index].color.height(), d);
+                        let area = RECT { left: pad, right: w - pad, top: y, bottom: y + height };
+                        self.draw_color_editor(&mut sf, area, index, palette);
+                        y += height;
                     }
                 }
                 let pages = self.bright_rows.len().div_ceil(BRIGHTNESS_PAGE_ROWS);
@@ -2187,7 +2247,8 @@ mod tests {
     #[test]
     fn brightness_sliders_send_to_only_the_selected_display_or_all_supported_displays() {
         let rows = [Some(30), Some(70), None].into_iter().map(|level| BrightnessRow {
-            display: brightness::Display { name: String::new(), level }, revision: 0, failed: false,
+            display: brightness::Display { name: String::new(), level, has_ddc: false },
+            revision: 0, failed: false, color: ColorEditor::default(),
         }).collect::<Vec<_>>();
         let indexes = |target, level| brightness_writes(&rows, target, level, 4)
             .into_iter().map(|write| (write.index, write.level)).collect::<Vec<_>>();
