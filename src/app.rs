@@ -1169,7 +1169,7 @@ pub fn run(open_settings: bool) -> i32 {
         dock_items,
         icons: Arc::new(IconCache::default()),
         icon_worker,
-        tray_icons: Arc::new(TrayIconCache::default()),
+        tray_icons: Arc::new(TrayIconCache::new(hwnd)),
         text_scratch: DibTarget::default(),
         tray: Tray::new(hwnd, hinst),
         taskbar,
@@ -2797,8 +2797,11 @@ impl App {
             };
             self.remember_shelf_window(item, HWND(handle as *mut _));
         }
-        for exe in items.iter().filter_map(|item| item.app_exe.as_deref()).filter(|exe| !exe.is_empty()) {
-            self.icon_worker.request(exe, DOCK_ICON_SRC_SIZE);
+        // 只请求还缺少应用资源的条目。已提取的图标和 Dock 共用缓存。
+        for key in items.iter().filter_map(|item| item.app_icon_key.as_deref()) {
+            if self.icons.pixels(key, DOCK_ICON_SRC_SIZE).is_none() {
+                self.icon_worker.request(key, DOCK_ICON_SRC_SIZE);
+            }
         }
         // 兼容旧版按托盘注册 ID 或提示文字保存的固定项，保留已有排序。
         let pins = tray_mirror::resolve_pinned_keys(&self.config.topbar.pinned_tray_keys, &items);
@@ -3750,6 +3753,13 @@ impl App {
         if let Some(px) = result.pixels {
             self.icons.insert(&result.key, result.size, px, result.w, result.h, crate::dock::icons::current_generation());
             self.ensure_frame();
+            // 收纳浮层不一定仍在动画，应用静态图标提取完成后主动替换已显示的占位。
+            if self.topbars.first().is_some_and(|bar| bar.tray_items.iter()
+                .any(|item| item.app_icon_key.as_deref() == Some(result.key.as_str())))
+            {
+                self.redraw_shelf_views();
+                return;
+            }
         }
         if let Some(s) = &self.settings {
             s.invalidate();
@@ -6925,7 +6935,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 app.on_attention_event(*Box::from_raw(lparam.0 as *mut crate::attention::RawEvent));
             }
         }
-        crate::topbar::tray_mirror::WM_APP_LIVE_ICON_CHANGED => app.redraw_shelf_views(),
+        crate::topbar::tray_mirror::WM_APP_TRAY_ICONS_CHANGED => app.redraw_shelf_views(),
         crate::topbar::panel::WM_APP_PANEL_DATA => app.on_panel_data(lparam.0),
         crate::topbar::brightness::WM_APP_BRIGHTNESS_DATA => {
             if lparam.0 != 0 {
@@ -7130,6 +7140,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: false,
             app_exe: None,
+            app_icon_key: None,
             owner_pid: None,
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
@@ -7441,6 +7452,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow,
             app_exe: None,
+            app_icon_key: None,
             owner_pid: None,
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };

@@ -142,7 +142,7 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
                         &mut sf, &mut bar.scratch, bar.font, item, &app_icons, tray_icons, cx, cy, 16.0 * s, !bar.dark_text, s, attention,
                     );
                 } else if let Some(p) = tray_icons.get(key) {
-                    sf.draw_icon_adaptive(&p, cx, cy, 16.0 * s, !bar.dark_text, false, 0.0);
+                    sf.draw_tray_icon(&p, cx, cy, 16.0 * s, !bar.dark_text);
                 }
             }
             Hit::Ime => {
@@ -218,7 +218,7 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
         if let Some(item) = bar.tray_items.iter().find(|t| t.key == drag.key) {
             crate::topbar::tray_popover::draw_shelf_item_icon(&mut sf, &mut bar.scratch, bar.font, item, &app_icons, tray_icons, draw_cx, h as f32 * 0.5, 17.5 * s, !bar.dark_text, s);
         } else if let Some(p) = tray_icons.get(&drag.key) {
-            sf.draw_icon_adaptive(&p, draw_cx, h as f32 * 0.5, 17.5 * s, !bar.dark_text, false, 0.0);
+            sf.draw_tray_icon(&p, draw_cx, h as f32 * 0.5, 17.5 * s, !bar.dark_text);
         }
     }
 

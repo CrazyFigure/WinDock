@@ -66,6 +66,11 @@ pub struct IconPixels {
 /// 判断预乘 BGRA 图标是否为「带透明底的纯暗色低饱和单色图标」（如 ChatGPT / Seer 黑色线稿）。
 /// 这类图标在深色背景上几乎不可见，绘制时应自动提亮为柔和浅白。
 pub fn is_dark_monochrome_icon(icon: &IconPixels) -> bool {
+    is_monochrome_icon(icon, false)
+}
+
+/// 识别透明底单色线稿。浅色线稿用反向亮度检测，并要求主体更接近白色，避开彩色标志和灰色徽标。
+fn is_monochrome_icon(icon: &IconPixels, bright: bool) -> bool {
     let total = (icon.w as usize).saturating_mul(icon.h as usize);
     if total == 0 || icon.px.len() < total * 4 {
         return false;
@@ -96,7 +101,8 @@ pub fn is_dark_monochrome_icon(icon: &IconPixels) -> bool {
             let b = (px[off] as f32 / af).clamp(0.0, 1.0);
             let g = (px[off + 1] as f32 / af).clamp(0.0, 1.0);
             let r = (px[off + 2] as f32 / af).clamp(0.0, 1.0);
-            let luma = 0.114 * b + 0.587 * g + 0.299 * r;
+            let luma = icon_luma(b, g, r);
+            let luma = if bright { 1.0 - luma } else { luma };
             let sat = b.max(g).max(r) - b.min(g).min(r);
             let w = af / 255.0;
             vis_w += w;
@@ -140,8 +146,14 @@ pub fn is_dark_monochrome_icon(icon: &IconPixels) -> bool {
         && color_ratio < 0.16
         && (core_w <= 0.5 || core_color_ratio < 0.12)
         && core_very_bright_ratio < 0.16
+        && (!bright || avg_luma < 0.25)
         && ((avg_luma < 0.36 && bright_ratio < 0.22)
             || (core_frac >= 0.25 && core_avg_luma < 0.30 && core_bright_ratio < 0.16 && avg_luma < 0.48))
+}
+
+/// 统一单色判定与渲染使用的图标亮度计算。
+fn icon_luma(b: f32, g: f32, r: f32) -> f32 {
+    0.114 * b + 0.587 * g + 0.299 * r
 }
 
 /// 判断彩色/混合透明图标的外轮廓是否主要为极暗色（如 QQ 企鹅黑轮廓、暗边剪影），
@@ -386,6 +398,31 @@ pub struct Surface {
     pub h: usize,
     pub ptr: *mut u32,
     pub clip: Option<RECT>,
+}
+
+/// 单色透明图标的显示色调，变换仅发生在绘图时。
+#[derive(Clone, Copy)]
+enum IconTone {
+    Original,
+    Light,
+    Dark,
+}
+
+impl IconTone {
+    /// 仅调整预乘颜色，保留原图透明度与抗锯齿覆盖。
+    fn colors(self, b: u32, g: u32, r: u32, a: u32) -> (u32, u32, u32) {
+        let (peak, falloff, neutral) = match self {
+            Self::Original => return (b, g, r),
+            Self::Light => (0.96, 0.32, 0.99),
+            Self::Dark => (0.48, 0.30, 1.0),
+        };
+        let alpha = a as f32;
+        let luma = icon_luma(b as f32 / alpha, g as f32 / alpha, r as f32 / alpha);
+        let value = peak - falloff * luma;
+        let blue = (value * alpha).round() as u32;
+        let rest = (value * neutral * alpha).round() as u32;
+        (blue, rest, rest)
+    }
 }
 
 impl Surface {
@@ -1245,7 +1282,7 @@ impl Surface {
 
     /// 高质量缩放并绘制预乘 BGRA 图标：缩小时使用精确像素足迹区域平均消除锯齿，放大时使用预乘双线性插值。
     pub fn draw_icon_bilinear(&mut self, icon: &IconPixels, cx: f32, cy: f32, target_size: f32, with_shadow: bool, shadow_offset: f32) {
-        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, false, false);
+        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, IconTone::Original, false);
     }
 
     /// 自适应背景深浅的高质量图标绘制：
@@ -1262,7 +1299,17 @@ impl Surface {
     ) {
         let lift_dark = dark_bg && is_dark_monochrome_icon(icon);
         let rim_glow = dark_bg && !lift_dark && needs_dark_bg_rim_glow(icon);
-        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, lift_dark, rim_glow);
+        let tone = if lift_dark { IconTone::Light } else { IconTone::Original };
+        self.draw_icon_resampled(icon, cx, cy, target_size, with_shadow, shadow_offset, tone, rim_glow);
+    }
+
+    /// 托盘浅底也可能遇到为深色系统托盘设计的白色线稿，按像素降低亮度以保留轮廓。
+    pub fn draw_tray_icon(&mut self, icon: &IconPixels, cx: f32, cy: f32, size: f32, dark_bg: bool) {
+        if !dark_bg && is_monochrome_icon(icon, true) {
+            self.draw_icon_resampled(icon, cx, cy, size, false, 0.0, IconTone::Dark, false);
+        } else {
+            self.draw_icon_adaptive(icon, cx, cy, size, dark_bg, false, 0.0);
+        }
     }
 
     /// 绕深色不透明外轮廓绘制克制的柔和冷白微光，避免黑轮廓图标（如 QQ）在深色背景中沉没。
@@ -1398,7 +1445,7 @@ impl Surface {
         target_size: f32,
         with_shadow: bool,
         shadow_offset: f32,
-        lift_dark: bool,
+        tone: IconTone,
         rim_glow: bool,
     ) {
         if icon.w == 0 || icon.h == 0 || target_size <= 1.0 {
@@ -1505,25 +1552,12 @@ impl Surface {
                     if a == 0 {
                         continue;
                     }
-                    let (b, g, r) = if lift_dark {
-                        // 将深色单色透明图标统一提亮为纯净柔和浅白，消除残余蓝紫/暖黄偏色并保留完整抗锯齿边缘
-                        let af = a as f32;
-                        let lb = ((sb * inv_w) / af).clamp(0.0, 1.0);
-                        let lg = ((sg * inv_w) / af).clamp(0.0, 1.0);
-                        let lr = ((sr * inv_w) / af).clamp(0.0, 1.0);
-                        let luma = 0.114 * lb + 0.587 * lg + 0.299 * lr;
-                        let v = (0.96 - 0.32 * luma).clamp(0.62, 0.97);
-                        let nb = (v * af).round().clamp(0.0, af) as u32;
-                        let ng = (v * 0.99 * af).round().clamp(0.0, af) as u32;
-                        let nr = (v * 0.99 * af).round().clamp(0.0, af) as u32;
-                        (nb, ng, nr)
-                    } else {
-                        (
-                            (sb * inv_w).round().clamp(0.0, a as f32) as u32,
-                            (sg * inv_w).round().clamp(0.0, a as f32) as u32,
-                            (sr * inv_w).round().clamp(0.0, a as f32) as u32,
-                        )
-                    };
+                    let (b, g, r) = tone.colors(
+                        (sb * inv_w).round() as u32,
+                        (sg * inv_w).round() as u32,
+                        (sr * inv_w).round() as u32,
+                        a,
+                    );
                     self.blend_premul_u8(x, y, b, g, r, a);
                 }
             }
@@ -1565,20 +1599,7 @@ impl Surface {
                 let raw_b = ((src[i00] as u32 * w00 + src[i10] as u32 * w10 + src[i01] as u32 * w01 + src[i11] as u32 * w11 + 128) >> 8).min(a);
                 let raw_g = ((src[i00 + 1] as u32 * w00 + src[i10 + 1] as u32 * w10 + src[i01 + 1] as u32 * w01 + src[i11 + 1] as u32 * w11 + 128) >> 8).min(a);
                 let raw_r = ((src[i00 + 2] as u32 * w00 + src[i10 + 2] as u32 * w10 + src[i01 + 2] as u32 * w01 + src[i11 + 2] as u32 * w11 + 128) >> 8).min(a);
-                let (b, g, r) = if lift_dark {
-                    let af = a as f32;
-                    let lb = (raw_b as f32 / af).clamp(0.0, 1.0);
-                    let lg = (raw_g as f32 / af).clamp(0.0, 1.0);
-                    let lr = (raw_r as f32 / af).clamp(0.0, 1.0);
-                    let luma = 0.114 * lb + 0.587 * lg + 0.299 * lr;
-                    let v = (0.96 - 0.32 * luma).clamp(0.62, 0.97);
-                    let nb = (v * af).round().clamp(0.0, af) as u32;
-                    let ng = (v * 0.99 * af).round().clamp(0.0, af) as u32;
-                    let nr = (v * 0.99 * af).round().clamp(0.0, af) as u32;
-                    (nb, ng, nr)
-                } else {
-                    (raw_b, raw_g, raw_r)
-                };
+                let (b, g, r) = tone.colors(raw_b, raw_g, raw_r, a);
                 self.blend_premul_u8(x, y, b, g, r, a);
             }
         }
@@ -3879,6 +3900,40 @@ mod tests {
             }
         }
         assert!(!is_dark_monochrome_icon(&IconPixels { w: sz, h: sz, px: std::sync::Arc::new(wechat_px) }));
+    }
+
+    #[test]
+    fn tray_white_glyph_adapts_only_on_light_background() {
+        let mut source = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let offset = (y * 16 + x) * 4;
+                let color = if x == 4 { [128, 128, 128, 128] } else { [255; 4] };
+                source[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+        let glyph = IconPixels { w: 16, h: 16, px: std::sync::Arc::new(source) };
+        let qq = make_mock_qq_icon(32);
+        assert!(is_monochrome_icon(&glyph, true));
+        assert!(!is_monochrome_icon(&qq, true), "彩色图标应保留原色");
+
+        // 同时覆盖原尺寸放置与缩小绘制，比较透明区域、轮廓与实心像素。
+        let mut dib = DibTarget::default();
+        assert!(dib.ensure(32, 32));
+        for size in [8.0, 16.0] {
+            let render = |dib: &mut DibTarget, dark| {
+                let mut surface = dib.surface().unwrap();
+                surface.clear(rgb(if dark { 0x252629 } else { 0xF8F9FC }, 1.0));
+                surface.draw_tray_icon(&glyph, 16.0, 16.0, size, dark);
+                let pixels = unsafe { std::slice::from_raw_parts(dib.ptr as *const u32, 32 * 32) };
+                let edge = if size == 16.0 { 12 } else { 14 };
+                (pixels[0] & 0xFF, pixels[16 * 32 + edge] & 0xFF, pixels[16 * 32 + 16] & 0xFF)
+            };
+            let (background, edge, center) = render(&mut dib, false);
+            assert!(center < 90 && center < edge && edge < background);
+            let (_, _, center) = render(&mut dib, true);
+            assert!(center > 245, "深色背景应保留白色线稿");
+        }
     }
 
     #[test]

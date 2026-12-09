@@ -16,7 +16,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{DockItem, DockItems};
-use crate::dock::icons::running_image_key;
 use crate::monitor::RuntimeApp;
 use crate::win32::{bring_to_front, fnv1a64, open_shell_path, wide};
 
@@ -186,8 +185,8 @@ pub fn build_entries(items: &DockItems, apps: &[RuntimeApp], show_running: bool)
                     // 自定义图标优先，运行中的固定项也使用映像资源策略。
                     icon_key: if !item.custom_icon.is_empty() {
                         item.custom_icon.clone()
-                    } else if app.is_some() {
-                        running_image_key(&exe)
+                    } else if let Some(app) = app {
+                        app.icon_key()
                     } else {
                         exe
                     },
@@ -206,7 +205,7 @@ pub fn build_entries(items: &DockItems, apps: &[RuntimeApp], show_running: bool)
                 pinned: None,
                 running_exe: Some(app.key.clone()),
                 label: app.label.clone(),
-                icon_key: running_image_key(&app.exe),
+                icon_key: app.icon_key(),
                 windows: app.windows.iter().map(|w| (w.hwnd.0 as isize, w.title.clone())).collect(),
             });
         }

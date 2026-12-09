@@ -14,7 +14,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Appearance;
-use crate::dock::icons::DOCK_ICON_SRC_SIZE;
 use crate::topbar::tray_mirror::TrayItem;
 use crate::ui::*;
 use crate::win32::{dp, get_wheel_delta, get_x_lparam, get_y_lparam, wide_static};
@@ -51,7 +50,7 @@ mod tests {
         TrayItem {
             key: key.into(), name: name.into(), native_tip: Some("随时变化的托盘状态".into()),
             uia_key: None, registration: None, legacy_slot: None, legacy_keys: Vec::new(), overflow: false,
-            app_exe: None, owner_pid: None, app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
+            app_exe: None, app_icon_key: None, owner_pid: None, app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         }
     }
 
@@ -902,23 +901,10 @@ pub fn draw_shelf_item_icon_with_attention(
     s: f32,
     attention: Option<crate::attention::AttentionVisual>,
 ) {
-    if let Some(px) = item
-        .uia_key
-        .as_deref()
-        .and_then(|k| tray_icons.displayed_icon(k))
-        .or_else(|| tray_icons.get(&format!("win:{}", item.key)))
-        .or_else(|| tray_icons.get(&item.key))
-    {
-        sf.draw_icon_adaptive(&px, cx, cy, size, dark, false, 0.0);
+    if let Some(px) = crate::topbar::tray_mirror::shelf_icon_pixels(item, app_icons, tray_icons) {
+        sf.draw_tray_icon(&px, cx, cy, size, dark);
         draw_attention_badge(sf, cx, cy, size, s, attention);
         return;
-    }
-    if let Some(exe) = &item.app_exe {
-        if let Some(px) = app_icons.pixels(exe, DOCK_ICON_SRC_SIZE) {
-            sf.draw_icon_adaptive(&px, cx, cy, size, dark, false, 0.0);
-            draw_attention_badge(sf, cx, cy, size, s, attention);
-            return;
-        }
     }
     let ch: String = item
         .name

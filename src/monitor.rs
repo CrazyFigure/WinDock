@@ -45,6 +45,8 @@ pub struct WinInfo {
     pub exe: String,
     /// 进程映像原始路径（保留大小写）
     pub exe_raw: String,
+    /// Windows 确认的包应用标识，用于独立解析图标。
+    pub aumid: Option<String>,
     /// 面向用户展示的应用名称（中文/正确大小写）
     pub display_name: String,
     pub minimized: bool,
@@ -108,6 +110,14 @@ pub struct RuntimeApp {
     pub label: String,
     pub exe: String,
     pub windows: Vec<WinInfo>,
+}
+
+impl RuntimeApp {
+    /// 打包应用优先取正式应用资产，普通运行映像沿用原有图标提取策略。
+    pub fn icon_key(&self) -> String {
+        let aumid = self.windows.iter().find_map(|window| window.aumid.as_deref());
+        crate::dock::icons::running_app_icon_key(&self.exe, aumid)
+    }
 }
 
 static STATE: Mutex<MonitorState> = Mutex::new(MonitorState {
@@ -1143,6 +1153,8 @@ fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
 
 struct EnumScan {
     windows: Vec<WinInfo>,
+    /// 同一轮多个窗口共用进程身份查询，下一轮可跟进新启动或重新挂载的进程。
+    app_ids_by_pid: HashMap<u32, Option<String>>,
     maximized: Vec<MaximizedWindow>,
     fullscreen_monitors: Vec<isize>,
     decided_monitors: Vec<isize>,
@@ -1163,6 +1175,7 @@ pub fn refresh() -> bool {
     let mut new_state = MonitorState::default();
     let mut scan = EnumScan {
         windows: Vec::new(),
+        app_ids_by_pid: HashMap::new(),
         maximized: Vec::new(),
         fullscreen_monitors: Vec::new(),
         decided_monitors: Vec::new(),
@@ -1287,7 +1300,8 @@ pub fn refresh() -> bool {
                 .windows
                 .iter()
                 .zip(new_state.windows.iter())
-                .any(|(a, b)| a.hwnd != b.hwnd || a.title != b.title || a.minimized != b.minimized || a.exe != b.exe);
+                .any(|(a, b)| a.hwnd != b.hwnd || a.title != b.title || a.minimized != b.minimized
+                    || a.exe != b.exe || a.aumid != b.aumid);
         *cur = new_state;
         changed
     };
@@ -1315,7 +1329,11 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 
     if is_app_window_with_class(hwnd, &class) {
-        let (_pid_val, exe, exe_raw) = resolve_window_process(hwnd);
+        let (pid, exe, exe_raw) = resolve_window_process(hwnd);
+        // 框架窗口的属性在内部窗口尚未挂载时也能指明实际应用。
+        let aumid = (class == "ApplicationFrameWindow").then(|| frame_app_user_model_id(hwnd)).flatten()
+            .or_else(|| scan.app_ids_by_pid.entry(pid)
+                .or_insert_with(|| crate::taskbar::process_app_user_model_id(pid)).clone());
         let title = window_text(hwnd);
         let display_name = app_display_name(&exe_raw, Some(&title));
         let minimized = IsIconic(hwnd).as_bool();
@@ -1352,15 +1370,37 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
         scan.windows.push(WinInfo {
             hwnd,
-            pid: _pid_val,
+            pid,
             title,
             exe,
             exe_raw,
+            aumid,
             display_name,
             minimized,
         });
     }
     BOOL::from(true)
+}
+
+/// 读取框架窗口自行声明的应用标识。这里只接受可用于查找打包应用的标识。
+fn frame_app_user_model_id(hwnd: HWND) -> Option<String> {
+    use windows::Win32::Storage::Packaging::Appx::APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToString;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+
+    // System.AppUserModel.ID 的标准属性键。
+    const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let value = store.GetValue(&APP_USER_MODEL_ID).ok()?;
+        let mut buffer = [0u16; APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize + 1];
+        PropVariantToString(&value, &mut buffer).ok()?;
+        let id = crate::win32::from_wide(&buffer);
+        id.contains('!').then_some(id)
+    }
 }
 
 pub fn snapshot() -> MonitorState {

@@ -1116,6 +1116,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: false,
             app_exe: None,
+            app_icon_key: None,
             owner_pid: None,
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };

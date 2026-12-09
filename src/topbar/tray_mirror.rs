@@ -43,7 +43,7 @@ use super::tray_popup::{self, CancelSignal, CoverContext, CursorMove, DesktopCov
 use super::tray_registry::{self, Registration};
 
 pub const WM_APP_TRAY_ITEMS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 31;
-pub const WM_APP_LIVE_ICON_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 56;
+pub const WM_APP_TRAY_ICONS_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 56;
 pub const WM_APP_TRAY_INVOKED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 57;
 pub const WM_APP_TRAY_SEED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 58;
 
@@ -60,6 +60,8 @@ pub struct TrayItem {
     pub legacy_keys: Vec<String>,
     pub overflow: bool,
     pub app_exe: Option<String>,
+    /// 应用静态资源的共享缓存键，独立于用来匹配托盘归属的映像路径。
+    pub app_icon_key: Option<String>,
     /// 已确认的回调窗口进程。GUID 图标不一定能从 Shell 查询到进程。
     pub owner_pid: Option<u32>,
     pub app_hwnds: Vec<isize>,
@@ -76,6 +78,21 @@ impl TrayItem {
     pub fn belongs_to_hwnd(&self, hwnd: isize) -> bool {
         self.callback_hwnd == Some(hwnd) || self.app_hwnds.contains(&hwnd)
     }
+}
+
+/// 托盘各视图共用像素优先级，只有原生与窗口图标都缺失时才读应用的静态资源。
+pub fn shelf_icon_pixels(
+    item: &TrayItem,
+    app_icons: &crate::dock::icons::IconCache,
+    tray_icons: &TrayIconCache,
+) -> Option<IconPixels> {
+    item.uia_key.as_deref().and_then(|key| tray_icons.get(key))
+        .or_else(|| tray_icons.get(&format!("win:{}", item.key)))
+        .or_else(|| tray_icons.get(&item.key))
+        .or_else(|| {
+            let key = item.app_icon_key.as_deref()?;
+            app_icons.pixels(key, crate::dock::icons::DOCK_ICON_SRC_SIZE)
+        })
 }
 
 impl TrayItem {
@@ -241,6 +258,7 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
         legacy_keys: Vec::new(),
         overflow: false,
         app_exe: Some(app.exe.clone()),
+        app_icon_key: Some(app.icon_key()),
         owner_pid: None,
         app_hwnds: app.windows.iter().map(|w| w.hwnd.0 as isize).collect(),
         callback_hwnd: None,
@@ -254,9 +272,13 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
             let mut item = tray.clone();
             if let (Some(pid), Some(exe)) = (tray.owner_pid.filter(|pid| icons_by_pid.get(pid) == Some(&1)), tray.app_exe.as_deref()) {
                 let exe = canonical_exe_lower(exe);
-                item.app_hwnds.extend(apps.iter().filter(|app| app.key == exe)
-                    .flat_map(|app| &app.windows).filter(|window| window.pid == pid)
-                    .map(|window| window.hwnd.0 as isize));
+                if let Some(app) = apps.iter().find(|app| app.key == exe) {
+                    item.app_hwnds.extend(app.windows.iter().filter(|window| window.pid == pid)
+                        .map(|window| window.hwnd.0 as isize));
+                    if !item.app_hwnds.is_empty() {
+                        item.app_icon_key = Some(app.icon_key());
+                    }
+                }
             }
             items.push(item);
             continue;
@@ -411,7 +433,8 @@ impl TraySnapshot {
                             legacy_slot: fallback.legacy_slot,
                             // 实例身份必须跟随注册项刷新，否则多开实例会沿用上一轮的错误归属。
                             callback_hwnd: fallback.callback_hwnd, callback_uid: fallback.callback_uid,
-                            owner_pids: fallback.owner_pids.clone(), ..old.clone() })
+                            owner_pids: fallback.owner_pids.clone(), app_exe: fallback.app_exe.clone(),
+                            app_icon_key: fallback.app_icon_key.clone(), ..old.clone() })
                         .unwrap_or(fallback);
                     next.push(item);
                 }
@@ -1082,7 +1105,7 @@ fn enumerate_surface(
             // runtime ID 供提醒事件区分同名多开实例，点击路径不需要，同样省掉一次跨进程读取。
             let runtime_id = if for_click { Vec::new() } else { crate::attention::element_runtime_id(&element) };
             let item = TrayItem { key: key.clone(), native_tip: Some(name.clone()), name, uia_key: Some(key), registration: None, legacy_slot: None, legacy_keys: Vec::new(),
-                overflow, app_exe: None, owner_pid: None, app_hwnds: Vec::new(),
+                overflow, app_exe: None, app_icon_key: None, owner_pid: None, app_hwnds: Vec::new(),
                 callback_hwnd: None, callback_uid: None, owner_pids: Vec::new() };
             items.push(NativeButton { item, element, root: hwnd, button_rect, image_rect, owner_pids: Vec::new(), runtime_id, attention_sampled: false });
         }
@@ -1093,6 +1116,7 @@ fn enumerate_surface(
 fn registration_item(entry: &Registration) -> TrayItem {
     let key = entry.key();
     let app_exe = (!entry.system()).then(|| entry.exe.clone());
+    let app_icon_key = app_exe.as_deref().map(crate::dock::icons::running_image_key);
     let mut legacy_keys: Vec<_> = entry.names.iter().map(|name| tray_key(name, 0)).collect();
     if entry.id == entry.settings_id {
         if let Some(exe) = &app_exe {
@@ -1110,6 +1134,7 @@ fn registration_item(entry: &Registration) -> TrayItem {
         legacy_keys,
         overflow: entry.overflow,
         app_exe,
+        app_icon_key,
         owner_pid: entry.owner_pid,
         app_hwnds: Vec::new(),
         // 实例身份：同名多开实例靠回调窗口 + uid + 进程集合区分。
@@ -1146,10 +1171,11 @@ fn read_registrations(
     *legacy_owners = next_owners;
     let active_ids: HashSet<u64> = registered.iter().map(|entry| entry.id).collect();
     cache.sync_active_ids(&active_ids);
+    let mut icons_changed = false;
     for entry in &mut registered {
         let key = entry.key();
         if let Some(pixels) = entry.pixels.take() {
-            cache.insert_if_changed(&key, pixels, generation);
+            icons_changed |= cache.insert_if_changed(&key, pixels, generation);
             if let Some(hash) = entry.snapshot_hash {
                 cache.record_snapshot_hash(entry.id, hash, generation);
             }
@@ -1159,6 +1185,14 @@ fn read_registrations(
     let mut latest = cache.registrations.lock().unwrap_or_else(|error| error.into_inner());
     if latest.as_ref().is_none_or(|(_, current, _, _)| *current <= generation) {
         *latest = Some((crate::taskbar::window_pid(tray), generation, Some(Instant::now()), registered.clone()));
+    }
+    drop(latest);
+    // 扫描可能在调用者超时后才完成，图标变化仍要独立通知 UI，避免旧占位一直留在浮层。
+    if icons_changed && cache.notify_window != 0 {
+        unsafe {
+            let target = HWND(cache.notify_window as *mut _);
+            let _ = PostMessageW(target, WM_APP_TRAY_ICONS_CHANGED, WPARAM(0), LPARAM(0));
+        }
     }
     Some(registered)
 }
@@ -1901,20 +1935,17 @@ fn capture_overflow_buttons(
                 stable_bounds = 1;
             }
             // 遮罩上方的桌面像素包含遮罩本身，单独取 Explorer 窗口可以保持远控画面不受影响。
-            let frame = if covered {
-                print_surface(overflow_hwnd)
-            } else {
-                tray_popup::capture_desktop_region(bounds).map(|dib| (bounds, dib))
-                    .or_else(|| print_surface(overflow_hwnd))
-            };
-            if let Some((bounds, dib)) = frame {
+            let frame = (!covered).then(|| tray_popup::capture_desktop_region(bounds)).flatten()
+                .map(|dib| (bounds, dib, true))
+                .or_else(|| print_surface(overflow_hwnd).map(|(bounds, dib)| (bounds, dib, false)));
+            if let Some((bounds, dib, from_screen)) = frame {
                 let hash = sample_buttons_surface_hash(&bounds, &dib, buttons);
                 if prev_hash == Some(hash) && hash != 0 {
-                    captured = Some((bounds, dib));
+                    captured = Some((bounds, dib, from_screen));
                     break;
                 }
                 prev_hash = Some(hash);
-                last_valid = Some((bounds, dib));
+                last_valid = Some((bounds, dib, from_screen));
             }
         }
         if step < 5 && wait_cancelable(cancel, 35) {
@@ -1922,12 +1953,13 @@ fn capture_overflow_buttons(
         }
     }
     // 若溢出区存在持续闪烁图标导致整面哈希未连续相等，窗口位置已连续稳定两拍时仍采用最新有效帧提取各静态图标
-    let Some((bounds, dib)) = captured.or_else(|| (stable_bounds >= 2).then_some(last_valid).flatten()) else {
+    let Some((bounds, dib, from_screen)) = captured.or_else(|| (stable_bounds >= 2).then_some(last_valid).flatten()) else {
         return (false, false);
     };
 
     let mut icons_changed = false;
     let mut completed = true;
+    let mut unobstructed = None;
     for button in buttons.iter_mut() {
         if cancel.is_some_and(|sig| sig.is_canceled()) {
             completed = false;
@@ -1940,10 +1972,15 @@ fn capture_overflow_buttons(
             continue;
         }
         let Some(area) = complete_overflow_icon_area(icon, button.button_rect, bounds) else { continue };
-        if tray_popup::is_occluded_by_external_window(overflow_hwnd, area) {
-            continue;
-        }
-        if let Some(pixels) = icon_from_surface(&bounds, &dib, area)
+        // 桌面截图会混入遮挡窗口，必要时复用一张单独的 Explorer 窗口截图。
+        // PrintWindow 已绕开外部遮挡，按图标样本本身的完整性判定即可。
+        let raw = if from_screen && tray_popup::is_occluded_by_external_window(overflow_hwnd, area) {
+            unobstructed.get_or_insert_with(|| print_surface(overflow_hwnd)).as_ref()
+                .and_then(|(bounds, dib)| icon_from_surface(bounds, dib, area))
+        } else {
+            icon_from_surface(&bounds, &dib, area)
+        };
+        if let Some(pixels) = raw
             .as_ref()
             .and_then(crop_opaque)
             .filter(|cropped| looks_like_real_icon(cropped))
@@ -2558,6 +2595,8 @@ const OVERFLOW_REUSE_BACKOFF: Duration = Duration::from_secs(6);
 
 /// 图标像素缓存（托盘镜像与窗口实时图标，预算 2 MB）。
 pub struct TrayIconCache {
+    /// 主窗口接收异步像素更新通知，未绑定的缓存可用于单测和初始视图。
+    notify_window: isize,
     inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
     bytes: std::sync::atomic::AtomicUsize,
     mouse_menus: Mutex<HashSet<String>>,
@@ -2598,6 +2637,7 @@ pub const TRAY_ICON_BUDGET: usize = 2 * 1024 * 1024;
 impl Default for TrayIconCache {
     fn default() -> Self {
         Self {
+            notify_window: 0,
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
             bytes: std::sync::atomic::AtomicUsize::new(0),
             mouse_menus: Default::default(),
@@ -2622,6 +2662,11 @@ impl Default for TrayIconCache {
 }
 
 impl TrayIconCache {
+    /// 绑定接收异步图标通知的主窗口。
+    pub fn new(target: HWND) -> Self {
+        Self { notify_window: target.0 as isize, ..Self::default() }
+    }
+
     /// 获取 TTL 内仍然新鲜的注册表扫描结果，减少常规轮询的前置耗时。
     fn fresh_registrations(&self, tray_pid: u32) -> Option<Arc<[Registration]>> {
         self.fresh_registrations_at(tray_pid, Instant::now())
@@ -3010,10 +3055,6 @@ impl TrayIconCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|(p, _, _, _)| p.clone())
     }
 
-    pub fn displayed_icon(&self, key: &str) -> Option<IconPixels> {
-        self.get(key)
-    }
-
     /// 提醒视觉状态：处于提醒态时返回当前相位，供渲染层叠加强调色角标。
     pub fn attention_visual(&self, key: &str) -> Option<crate::attention::AttentionVisual> {
         self.attention.lock().unwrap_or_else(|error| error.into_inner()).visual(key)
@@ -3162,7 +3203,7 @@ pub fn spawn_live_window_icon_refresh(target: HWND, jobs: Vec<(String, Vec<isize
             LIVE_IN_FLIGHT.store(false, Ordering::SeqCst);
             if changed {
                 unsafe {
-                    let _ = PostMessageW(HWND(target_raw as *mut _), WM_APP_LIVE_ICON_CHANGED, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(HWND(target_raw as *mut _), WM_APP_TRAY_ICONS_CHANGED, WPARAM(0), LPARAM(0));
                 }
             }
         })
@@ -3311,6 +3352,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow,
             app_exe: None,
+            app_icon_key: None,
             owner_pid: None,
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         }
@@ -3349,6 +3391,28 @@ mod tests {
         items[0].owner_pid = Some(20);
         assert!(resolve_attention_owner(&items, 20, None, || exe.into()).is_none());
         assert_eq!(resolve_attention_owner(&items, 20, Some(200), || exe.into()).unwrap().registration, Some(2));
+    }
+
+    #[test]
+    fn delayed_shelf_icon_prefers_native_pixels_when_they_arrive() {
+        use crate::dock::icons::{running_image_key, IconCache, DOCK_ICON_SRC_SIZE};
+        let app_icons = IconCache::default();
+        let tray_icons = TrayIconCache::default();
+        let path = r"C:\Example\app.dat";
+        let key = running_image_key(path);
+        let item = TrayItem {
+            app_icon_key: Some(key.clone()),
+            ..registered_tray_item(path, 1)
+        };
+        let fallback = solid_icon_32([20, 30, 100, 255]);
+        let native = solid_icon_32([30, 170, 40, 255]);
+
+        // 首次绘制可能还没收到像素，之后应能先显示应用资源，再采用同一注册项的原生像素。
+        assert!(shelf_icon_pixels(&item, &app_icons, &tray_icons).is_none());
+        app_icons.insert(&key, DOCK_ICON_SRC_SIZE, fallback.px.clone(), fallback.w, fallback.h, 1);
+        assert_eq!(shelf_icon_pixels(&item, &app_icons, &tray_icons).unwrap().px, fallback.px);
+        assert!(tray_icons.insert_if_changed(&item.key, native.clone(), 2));
+        assert_eq!(shelf_icon_pixels(&item, &app_icons, &tray_icons).unwrap().px, native.px);
     }
 
     #[test]
@@ -3434,6 +3498,7 @@ mod tests {
                 title: "微信".into(),
                 exe: exe.to_lowercase(),
                 exe_raw: exe.into(),
+                aumid: None,
                 display_name: "微信".into(),
                 minimized: false,
             }],
@@ -3487,7 +3552,7 @@ mod tests {
         let mut app = RuntimeApp { key: exe.into(), exe: exe.into(), label: "Example".into(), windows: vec![] };
         for (pid, handle) in [(20, 2), (10, 1)] {
             app.windows.push(WinInfo {
-                hwnd: HWND(handle as *mut _), pid, exe: exe.into(), exe_raw: exe.into(),
+                hwnd: HWND(handle as *mut _), pid, exe: exe.into(), exe_raw: exe.into(), aumid: None,
                 title: "Example".into(), display_name: "Example".into(), minimized: false,
             });
         }
@@ -3532,7 +3597,7 @@ mod tests {
         let replacement = registered_tray_item(exe, 55);
         let saved = ["tray:42", "neighbor", "tray:99"].map(String::from);
         let windows = [(10, 1), (20, 2)].into_iter().map(|(pid, handle)| WinInfo {
-            hwnd: HWND(handle as *mut _), pid, exe: exe.to_lowercase(), exe_raw: exe.into(),
+            hwnd: HWND(handle as *mut _), pid, exe: exe.to_lowercase(), exe_raw: exe.into(), aumid: None,
             title: "Example".into(), display_name: "Example".into(), minimized: true,
         }).collect();
         let apps = [RuntimeApp { key: exe.to_lowercase(), exe: exe.into(), label: "Example".into(), windows }];
@@ -3721,6 +3786,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: true,
             app_exe: None,
+            app_icon_key: None,
             owner_pid: None,
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         }];
@@ -3735,6 +3801,7 @@ mod tests {
             legacy_keys: vec![tray_key("同步成功", 0)],
             overflow: true,
             app_exe: Some(r"C:\BaiduNetdiskUnite.exe".into()),
+            app_icon_key: None,
             owner_pid: Some(42),
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
@@ -4155,6 +4222,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: false,
             app_exe: Some(r"C:\Apps\WeChat\WeChat.exe".into()),
+            app_icon_key: None,
             owner_pid: Some(pid),
             app_hwnds: Vec::new(),
             callback_hwnd: Some(hwnd),
@@ -4188,6 +4256,7 @@ mod tests {
             legacy_keys: Vec::new(),
             overflow: true,
             app_exe: None,
+            app_icon_key: None,
             owner_pid: None,
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
         };
@@ -4224,7 +4293,7 @@ mod tests {
         assert!(cache.is_flashing(key));
         assert_eq!(cache.attention_reason(key), Some(crate::attention::AttentionReason::IconUpdate));
         // 图标像素不受提醒状态影响，提醒视觉由渲染层叠加。
-        assert_eq!(cache.displayed_icon(key).unwrap().px, icon.px);
+        assert_eq!(cache.get(key).unwrap().px, icon.px);
         assert!(cache.attention_visual(key).is_some());
 
         assert!(cache.stop_flash(key));

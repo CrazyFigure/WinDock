@@ -2596,20 +2596,11 @@ fn paint_tray_list(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
             let icy = (r.top + r.bottom) as f32 * 0.5;
             let half = isz as f32 * 0.5;
             sf.fill_rrect(&rc((icx - half) as i32, (icy - half) as i32, (icx + half) as i32, (icy + half) as i32), 5.0 * s, p.control_bg);
-            let live_px = it
-                .uia_key
-                .as_deref()
-                .and_then(|k| app.tray_icons.get(k))
-                .or_else(|| app.tray_icons.get(&format!("win:{}", it.key)))
-                .or_else(|| app.tray_icons.get(&it.key));
-            if let Some(px) = live_px {
-                // 深色设置页托盘列表同步开启暗色单色图标自适应提亮
-                sf.draw_icon_adaptive(&px, icx, icy, isz as f32, dlg.dark, false, 0.0);
-            } else if let Some(exe) = &it.app_exe {
-                app.icon_worker.request(exe, DOCK_ICON_SRC_SIZE);
-                if let Some(px) = app.icons.pixels(exe, DOCK_ICON_SRC_SIZE) {
-                    sf.draw_icon_adaptive(&px, icx, icy, isz as f32, dlg.dark, false, 0.0);
-                }
+            // 设置列表沿用顶部栏和收纳区的图标来源及背景适配规则。
+            if let Some(px) = crate::topbar::tray_mirror::shelf_icon_pixels(it, &app.icons, &app.tray_icons) {
+                sf.draw_tray_icon(&px, icx, icy, isz as f32, dlg.dark);
+            } else if let Some(key) = &it.app_icon_key {
+                app.icon_worker.request(key, DOCK_ICON_SRC_SIZE);
             }
             let pill = rc(r.right - dlg.px(78.0), (icy - dlg.px(11.0) as f32) as i32, r.right - dlg.px(14.0), (icy + dlg.px(11.0) as f32) as i32);
             sf.fill_rrect(&pill, 6.0 * s, if pinned { accent_alpha(p, dlg.dark, 0.14) } else { p.control_bg });

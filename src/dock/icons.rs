@@ -37,6 +37,7 @@ pub const ICON_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 /// Dock 图标统一高清源图尺寸（悬停放大不跨档重提，杜绝退回字母块闪烁）。
 pub const DOCK_ICON_SRC_SIZE: u32 = 128;
 const IMAGE_RESOURCE_PREFIX: &str = "image-resource:";
+const PACKAGED_IMAGE_PREFIX: &str = "packaged-image:";
 
 pub type IconKey = (String, u32);
 
@@ -290,7 +291,8 @@ pub fn worker_extract_from_file(req_path: &Path) {
         let Some(out_str) = parts.next() else { continue };
         let size = sz_str.parse::<u32>().unwrap_or(96);
         let out_path = Path::new(out_str);
-        if out_path.exists() {
+        // 文件存在但内容不完整时也要重新提取，否则同一个缓存键每次请求都会落回占位图标。
+        if read_cache_file(out_path).is_some() {
             continue;
         }
         if let Some((px, w, h)) = std::panic::catch_unwind(|| extract(key, size)).ok().flatten() {
@@ -316,6 +318,11 @@ pub fn running_image_key(path: &str) -> String {
     } else {
         format!("{IMAGE_RESOURCE_PREFIX}{path}")
     }
+}
+
+/// 同时保留包标识和映像路径：优先读应用资产，Shell 无法解析时仍可尝试原映像。
+pub fn running_app_icon_key(path: &str, aumid: Option<&str>) -> String {
+    aumid.map_or_else(|| running_image_key(path), |id| format!("{PACKAGED_IMAGE_PREFIX}{id}|{path}"))
 }
 
 /// 在 XML 片段中按词边界读取指定属性的值（自动跳过引号内部与注释干扰）。
@@ -517,6 +524,10 @@ fn resolve_packaged_app_icon_key(key: &str) -> Option<String> {
 
 /// 按键提取未归一化的原始图标位图（`uwp:` / `WindowsApps` 优先走 `shell:AppsFolder`，`.lnk` 兼顾打包目标与自身图标）。
 fn extract_raw_icon(key: &str, fetch_sz: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if let Some((aumid, path)) = key.strip_prefix(PACKAGED_IMAGE_PREFIX).and_then(|key| key.split_once('|')) {
+        return extract_item(&format!("shell:AppsFolder\\{aumid}"), fetch_sz)
+            .or_else(|| extract_raw_icon(&running_image_key(path), fetch_sz));
+    }
     // 便携应用可能用 .dat 承载可执行映像，Shell 按扩展名只会返回文件类型图标。
     if let Some(path) = key.strip_prefix(IMAGE_RESOURCE_PREFIX) {
         if let Some(app_key) = resolve_packaged_app_icon_key(path) {
@@ -2186,11 +2197,17 @@ mod tests {
 
         let path = image.to_str().unwrap();
         let key = running_image_key(path);
+        let cache_path = IconWorker::cache_path(dir.path(), &key, DOCK_ICON_SRC_SIZE);
         assert_ne!(
-            IconWorker::cache_path(dir.path(), &key, DOCK_ICON_SRC_SIZE),
+            cache_path,
             IconWorker::cache_path(dir.path(), path, DOCK_ICON_SRC_SIZE)
         );
-        let (px, w, h) = extract(&key, DOCK_ICON_SRC_SIZE).expect("应提取 .dat 中的应用图标");
+        // 模拟缓存写坏后再次请求，工作进程应覆盖旧文件并恢复真实图标。
+        std::fs::write(&cache_path, b"WDF4").unwrap();
+        let request = dir.path().join("request");
+        std::fs::write(&request, format!("{key}\t{DOCK_ICON_SRC_SIZE}\t{}\n", cache_path.display())).unwrap();
+        worker_extract_from_file(&request);
+        let (px, w, h) = read_cache_file(&cache_path).expect("应修复损坏缓存并提取 .dat 中的应用图标");
         assert_eq!((w, h), (DOCK_ICON_SRC_SIZE, DOCK_ICON_SRC_SIZE));
         assert!(px.chunks_exact(4).any(|p| p[3] > 200 && p[2].abs_diff(p[0]) > 60));
     }
@@ -2550,6 +2567,27 @@ mod tests {
         for p in px.chunks_exact(4) {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
         }
+    }
+
+    #[test]
+    #[ignore = "需要在当前 Windows 桌面打开系统设置窗口"]
+    fn running_system_settings_uses_the_registered_app_asset() {
+        // 从真实窗口开始，检查 Dock 运行条目是否将 Windows 的包标识交给图标提取器。
+        let _com = crate::win32::ComGuard::enter();
+        crate::monitor::refresh();
+        let apps = crate::monitor::running_apps();
+        let app = apps.iter().find(|app| app.windows.iter().any(|window| {
+            window.aumid.as_deref().is_some_and(|id| id.contains("immersivecontrolpanel"))
+        })).expect("请先打开 Windows 设置，确保可从该会话读取应用身份");
+        let entries = crate::dock::items::build_entries(&crate::config::DockItems::default(), &apps, true);
+        let entry = entries.apps.iter().find(|entry| entry.running_exe.as_deref() == Some(app.key.as_str()))
+            .expect("已识别的窗口应出现在 Dock 的运行条目中");
+        let (aumid, path) = entry.icon_key.strip_prefix(PACKAGED_IMAGE_PREFIX)
+            .and_then(|key| key.split_once('|')).expect("Dock 应优先请求包应用图标");
+        assert!(!path.is_empty(), "同一个键应保留原映像路径供回退");
+        let expected = extract(&format!("uwp:{aumid}"), DOCK_ICON_SRC_SIZE).expect("Windows 应返回已注册的图标");
+        let actual = extract(&entry.icon_key, DOCK_ICON_SRC_SIZE).expect("运行条目的图标应可提取");
+        assert!(actual == expected, "运行条目应显示同一份 Windows 应用图标");
     }
 
     #[test]

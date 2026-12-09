@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+use windows::Win32::Storage::Packaging::Appx::{GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH};
 use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -122,6 +123,24 @@ pub fn process_image_raw(pid: u32) -> String {
             return String::new();
         }
         crate::win32::from_wide(&buf[..size as usize])
+    }
+}
+
+/// 查询进程的 Windows 应用标识，系统组件、商店应用和其他安装位置的包使用同一入口。
+pub(crate) fn process_app_user_model_id(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // 返回的长度包含结尾空字符，普通 Win32 进程没有包应用标识。
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize + 1];
+        let mut len = buffer.len() as u32;
+        let status = GetApplicationUserModelId(process, &mut len, windows::core::PWSTR(buffer.as_mut_ptr()));
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        status.ok().ok()?;
+        let id = crate::win32::from_wide(&buffer);
+        (!id.is_empty()).then_some(id)
     }
 }
 
