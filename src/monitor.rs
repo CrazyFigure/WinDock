@@ -74,6 +74,8 @@ pub struct MonitorState {
     pub maximized_rect: Option<RECT>,
     /// 各显示器按 Z 序最上层可见（未最小化）最大化窗口列表
     pub maximized_windows: Vec<MaximizedWindow>,
+    /// 覆盖其所在显示器的全屏窗口，供各个顶部栏独立让位。
+    pub fullscreen_monitors: Vec<isize>,
     pub fullscreen: bool,
     pub windows: Vec<WinInfo>,
 }
@@ -88,6 +90,11 @@ impl MonitorState {
     pub fn is_monitor_maximized(&self, hmon: isize) -> bool {
         self.maximized_on(hmon).is_some()
             || (self.maximized_monitor != 0 && self.maximized_monitor == hmon)
+    }
+
+    /// 判断这块屏幕是否有可见的全屏应用。
+    pub fn is_monitor_fullscreen(&self, hmon: isize) -> bool {
+        self.fullscreen_monitors.contains(&hmon)
     }
 }
 
@@ -113,6 +120,7 @@ static STATE: Mutex<MonitorState> = Mutex::new(MonitorState {
     maximized_exe: String::new(),
     maximized_rect: None,
     maximized_windows: Vec::new(),
+    fullscreen_monitors: Vec::new(),
     fullscreen: false,
     windows: Vec::new(),
 });
@@ -933,7 +941,7 @@ fn resolve_window_process(hwnd: HWND) -> (u32, String, String) {
 }
 
 /// 读取窗口的 DWM 可见矩形（回退 GetWindowRect）。
-fn visible_window_rect(hwnd: HWND) -> RECT {
+pub(crate) fn visible_window_rect(hwnd: HWND) -> RECT {
     let mut r = RECT::default();
     unsafe {
         if DwmGetWindowAttribute(
@@ -1136,6 +1144,7 @@ fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
 struct EnumScan {
     windows: Vec<WinInfo>,
     maximized: Vec<MaximizedWindow>,
+    fullscreen_monitors: Vec<isize>,
     decided_monitors: Vec<isize>,
 }
 
@@ -1155,6 +1164,7 @@ pub fn refresh() -> bool {
     let mut scan = EnumScan {
         windows: Vec::new(),
         maximized: Vec::new(),
+        fullscreen_monitors: Vec::new(),
         decided_monitors: Vec::new(),
     };
     unsafe {
@@ -1241,6 +1251,10 @@ pub fn refresh() -> bool {
         } else {
             None
         };
+        // 少数独占全屏由 Shell 报告，窗口本身没有可用的全屏边界。没有几何证据时才使用前台屏幕兜底。
+        if new_state.fullscreen && scan.fullscreen_monitors.is_empty() {
+            scan.fullscreen_monitors.extend(active_hmon);
+        }
         let primary_max = active_hmon
             .and_then(|hm| scan.maximized.iter().find(|w| w.monitor == hm))
             .or_else(|| scan.maximized.first());
@@ -1254,6 +1268,8 @@ pub fn refresh() -> bool {
     scan.windows.sort_by(|a, b| (a.hwnd.0 as isize).cmp(&(b.hwnd.0 as isize)));
     new_state.windows = scan.windows;
     new_state.maximized_windows = scan.maximized;
+    scan.fullscreen_monitors.sort_unstable();
+    new_state.fullscreen_monitors = scan.fullscreen_monitors;
     let changed = {
         let mut cur = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let changed = cur.foreground != new_state.foreground
@@ -1264,6 +1280,7 @@ pub fn refresh() -> bool {
             || cur.maximized_exe != new_state.maximized_exe
             || cur.maximized_rect != new_state.maximized_rect
             || cur.maximized_windows != new_state.maximized_windows
+            || cur.fullscreen_monitors != new_state.fullscreen_monitors
             || cur.fullscreen != new_state.fullscreen
             || cur.windows.len() != new_state.windows.len()
             || cur
@@ -1325,6 +1342,7 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
                             scan.decided_monitors.push(hmon);
                         }
                         WindowCoverage::Fullscreen => {
+                            scan.fullscreen_monitors.push(hmon);
                             scan.decided_monitors.push(hmon);
                         }
                         WindowCoverage::None => {}

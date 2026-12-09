@@ -102,13 +102,15 @@ pub fn run(parent_pid: u32, setup: &Path, target: &Path) -> i32 {
         launch(target, &["--settings"]);
         return 1;
     }
-    // 2. 确认任务栏恢复可见；残留记录则兜底修复
-    if !taskbar::wait_taskbar_visible(8_000) {
-        let store = Store::open();
-        if let Some(rec) = RecoveryRecord::load(&store) {
-            rec.restore();
-            RecoveryRecord::clear(&store);
+    // 2. 主任务栏先恢复可见时，副屏的绘制区域仍可能没有恢复。检查残留记录后再更新。
+    taskbar::wait_taskbar_visible(8_000);
+    let store = Store::open();
+    if let Some(rec) = RecoveryRecord::load(&store) {
+        if !rec.restore() {
+            notify("Windows 任务栏尚未恢复，更新已取消。", true);
+            return 1;
         }
+        RecoveryRecord::clear(&store);
     }
     if !setup.is_file() {
         notify("更新安装包不存在，更新已取消。", true);

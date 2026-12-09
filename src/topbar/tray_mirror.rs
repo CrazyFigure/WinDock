@@ -98,6 +98,43 @@ impl TrayItem {
     }
 }
 
+/// 先在所有注册项中判定唯一归属，调用方再检查是否固定，避免把折叠区实例的提醒送到固定项。
+pub(crate) fn resolve_attention_owner(
+    items: &[TrayItem],
+    pid: u32,
+    hwnd: Option<isize>,
+    exe: impl FnOnce() -> String,
+) -> Option<&TrayItem> {
+    let registered = || items.iter().filter(|item| item.registration.is_some());
+    if let Some(hwnd) = hwnd {
+        let mut exact = registered().filter(|item| {
+            item.owner_pid.is_none_or(|owner| owner == pid) && item.belongs_to_hwnd(hwnd)
+        });
+        if let Some(item) = exact.next().filter(|_| exact.next().is_none()) {
+            return Some(item);
+        }
+    }
+    let mut exact = registered().filter(|item| item.owner_pid == Some(pid));
+    if let Some(item) = exact.next() {
+        return exact.next().is_none().then_some(item);
+    }
+    let mut owners = registered().filter(|item| item.owner_pid.is_none() && item.owner_pids.contains(&pid));
+    if let Some(item) = owners.next() {
+        return owners.next().is_none().then_some(item);
+    }
+    let exe = exe();
+    if exe.is_empty() {
+        return None;
+    }
+    let mut matches = registered().filter(|item| {
+        item.app_exe.as_deref().is_some_and(|path| canonical_exe_lower(path) == exe)
+    });
+    // 已知属于其他进程的图标不能只凭相同 exe 冒领事件。
+    matches.next().filter(|item| {
+        item.owner_pid.is_none() && item.owner_pids.is_empty() && matches.next().is_none()
+    })
+}
+
 /// 原生托盘只有唯一入口时，允许跟踪同一安装目录中的主程序和托盘辅助进程。
 pub(crate) fn tray_entry_is_unique(item: &TrayItem, entries: &[TrayItem]) -> bool {
     let (Some(id), Some(exe)) = (item.registration, item.app_exe.as_deref()) else { return false };
@@ -341,12 +378,14 @@ pub struct TraySnapshot {
     main: Option<Vec<TrayItem>>,
     overflow: Option<Vec<TrayItem>>,
     registered: Option<Vec<TrayItem>>,
-    generation: u64,
+    pub(crate) generation: u64,
     icons_changed: bool,
     /// 本轮刷新是否因取消信号提前中止。
     pub(crate) canceled: bool,
     /// 本轮是否完成过溢出面板的稳定抓图。
     pub(crate) overflow_captured: bool,
+    /// 本轮确实抓到、位置也经过复核的注册图标及其原生控件身份。
+    pub(crate) attention_samples: HashMap<String, Vec<i32>>,
 }
 
 impl TraySnapshot {
@@ -475,6 +514,7 @@ struct NativeButton {
     owner_pids: Vec<u32>,
     /// 元素实例身份，用于提醒事件精确区分同名多开实例。
     runtime_id: Vec<i32>,
+    attention_sampled: bool,
 }
 
 const OVERFLOW_CLASSES: &[&str] = &["TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow", "Xaml_WindowedPopupClass"];
@@ -657,7 +697,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             let overflow_win = overflow.as_ref().and_then(|_| overflow_window(tray, true));
             let mut snapshot = collect_snapshot(
                 uia,
-                main.as_deref(),
+                main.as_deref_mut(),
                 overflow.as_deref_mut(),
                 overflow_win,
                 &cache,
@@ -679,6 +719,10 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             }
             if !stop() {
                 publish_attention_targets(main.as_deref(), overflow.as_deref(), &pinned);
+                snapshot.attention_samples = main.iter().chain(overflow.iter()).flatten()
+                    .filter(|button| button.attention_sampled && pinned.contains(&button.item.key))
+                    .map(|button| (button.item.key.clone(), button.runtime_id.clone()))
+                    .collect();
             }
             if stop() {
                 snapshot.canceled = true;
@@ -918,11 +962,9 @@ fn publish_attention_targets(
         .into_iter()
         .chain(overflow)
         .flatten()
-        .filter(|button| pinned.contains(&button.item.key))
+        .filter(|button| button.item.registration.is_some() && pinned.contains(&button.item.key))
         .map(|button| crate::attention::Target {
-            // 绑定注册项后 name 是注册表标题，实时提示单独发布，两者都参与名称过滤。
-            name: button.item.name.clone(),
-            live_tip: button.item.native_tip.clone(),
+            key: button.item.key.clone(),
             runtime_id: button.runtime_id.clone(),
         })
         .collect();
@@ -1042,7 +1084,7 @@ fn enumerate_surface(
             let item = TrayItem { key: key.clone(), native_tip: Some(name.clone()), name, uia_key: Some(key), registration: None, legacy_slot: None, legacy_keys: Vec::new(),
                 overflow, app_exe: None, owner_pid: None, app_hwnds: Vec::new(),
                 callback_hwnd: None, callback_uid: None, owner_pids: Vec::new() };
-            items.push(NativeButton { item, element, root: hwnd, button_rect, image_rect, owner_pids: Vec::new(), runtime_id });
+            items.push(NativeButton { item, element, root: hwnd, button_rect, image_rect, owner_pids: Vec::new(), runtime_id, attention_sampled: false });
         }
         Some(items)
     }
@@ -1286,7 +1328,7 @@ fn read_hidden_overflow(
     }
     // 主动刷新稳定采一张全图；后台通知采样路径则先刷新一次最新图片坐标避免滑入动画坐标偏移。
     let (overflow_captured, live_changed) = if explicit {
-        capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel), true)
+        capture_overflow_buttons(uia, popup.window, &mut buttons, cache, generation, Some(cancel), true, registered)
     } else {
         refresh_button_image_rects(uia, &mut buttons);
         (false, false)
@@ -1675,10 +1717,16 @@ fn associate_buttons(
         let horizontal = buttons.first().is_none_or(|button| horizontal_tray(button.root));
         let main_slots: Vec<_> = registered.iter()
             .filter_map(|entry| entry.live_rect().map(|rect| (entry, rect))).collect();
-        for button in buttons {
-            let mut matches = main_slots.iter().filter(|(entry, rect)| !main_ids.contains(&entry.id)
-                && same_slot(*rect, button.button_rect, horizontal));
-            if let Some((entry, _)) = matches.next().filter(|_| matches.next().is_none()) {
+        // UIA 与 Shell 分开枚举，重排时两个按钮可能暂时指向同一槽位。只提交双向唯一的绑定。
+        let candidates: Vec<_> = buttons.iter().map(|button| {
+            let mut matches = main_slots.iter().enumerate()
+                .filter(|(_, (_, rect))| same_slot(*rect, button.button_rect, horizontal));
+            matches.next().filter(|_| matches.next().is_none()).map(|(index, _)| index)
+        }).collect();
+        let mut assigned = vec![None; buttons.len()];
+        commit_unique_candidates(&candidates, &mut assigned, &mut vec![false; main_slots.len()]);
+        for (button, slot) in buttons.iter_mut().zip(assigned) {
+            if let Some((entry, _)) = slot.map(|index| main_slots[index]) {
                 bind_button(button, entry);
                 main_ids.insert(entry.id);
             }
@@ -1813,6 +1861,7 @@ fn capture_overflow_buttons(
     generation: u64,
     cancel: Option<&CancelSignal>,
     covered: bool,
+    registered: Option<&[Registration]>,
 ) -> (bool, bool) {
     if buttons.is_empty() || overflow_hwnd.0.is_null() {
         return (false, false);
@@ -1879,7 +1928,7 @@ fn capture_overflow_buttons(
 
     let mut icons_changed = false;
     let mut completed = true;
-    for button in buttons.iter() {
+    for button in buttons.iter_mut() {
         if cancel.is_some_and(|sig| sig.is_canceled()) {
             completed = false;
             break;
@@ -1900,6 +1949,7 @@ fn capture_overflow_buttons(
             .filter(|cropped| looks_like_real_icon(cropped))
             .and_then(|p| normalize_square(&p, 32))
         {
+            button.attention_sampled = verified_sample_owner(button, registered);
             icons_changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
         }
     }
@@ -1908,15 +1958,38 @@ fn capture_overflow_buttons(
 
 /// 图像与一像素背景边界必须完整落在面板内，UIA 返回滑动中的半截图像时跳过采样。
 fn complete_overflow_icon_area(icon: RECT, button: RECT, surface: RECT) -> Option<RECT> {
-    let contains = |outer: RECT, inner: RECT| inner.left >= outer.left && inner.top >= outer.top
-        && inner.right <= outer.right && inner.bottom <= outer.bottom;
     let area = RECT { left: icon.left - 1, top: icon.top - 1, right: icon.right + 1, bottom: icon.bottom + 1 };
-    (contains(button, icon) && contains(surface, area)).then_some(area)
+    (rect_contains(button, icon) && rect_contains(surface, area)).then_some(area)
+}
+
+/// 确认采样范围属于对应控件，避免子图像尚未就位时采到相邻控件。
+fn rect_contains(outer: RECT, inner: RECT) -> bool {
+    inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
+}
+
+/// 截图后再次向 Explorer 核对该注册项的原生槽位，防止重绘、折叠和重排时读到旁边的图标。
+fn verified_sample_owner(button: &NativeButton, registered: Option<&[Registration]>) -> bool {
+    if button.runtime_id.is_empty() {
+        return false;
+    }
+    let Some(entry) = registered.and_then(|entries| {
+        entries.iter().find(|entry| button.item.registration == Some(entry.id))
+    }) else { return false };
+    if unsafe { button.element.CurrentBoundingRectangle() }.ok() != Some(button.button_rect) {
+        return false;
+    }
+    entry.live_rect().is_some_and(|rect| {
+        if button.item.overflow {
+            same_overflow_slot(rect, button.button_rect)
+        } else {
+            same_slot(rect, button.button_rect, horizontal_tray(button.root))
+        }
+    })
 }
 
 fn collect_snapshot(
     uia: &IUIAutomation,
-    main: Option<&[NativeButton]>,
+    main: Option<&mut [NativeButton]>,
     mut overflow: Option<&mut [NativeButton]>,
     overflow_win: Option<HWND>,
     cache: &TrayIconCache,
@@ -1928,7 +2001,7 @@ fn collect_snapshot(
     let main = main.map(|buttons| {
         let mut printed = None;
         buttons
-            .iter()
+            .iter_mut()
             .map(|button| {
                 if let Some(pixels) = capture_button(button, covered, &mut printed)
                     .as_ref()
@@ -1936,6 +2009,7 @@ fn collect_snapshot(
                     .filter(|cropped| looks_like_real_icon(cropped))
                     .and_then(|p| normalize_square(&p, 32))
                 {
+                    button.attention_sampled = verified_sample_owner(button, registered);
                     let first_live = !cache.is_live(&button.item.key);
                     let changed = cache.insert_live_if_changed(&button.item.key, pixels, generation);
                     if let Some(id) = button.item.registration.filter(|_| first_live && changed) {
@@ -1949,7 +2023,7 @@ fn collect_snapshot(
     });
     let mut overflow_captured = false;
     if let (Some(buttons), Some(hwnd)) = (overflow.as_deref_mut(), overflow_win) {
-        let (captured, changed) = capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None, covered);
+        let (captured, changed) = capture_overflow_buttons(uia, hwnd, buttons, cache, generation, None, covered, registered);
         overflow_captured |= captured;
         icons_changed |= changed;
     }
@@ -1962,6 +2036,7 @@ fn collect_snapshot(
         icons_changed,
         canceled: false,
         overflow_captured,
+        attention_samples: HashMap::new(),
     }
 }
 
@@ -1969,7 +2044,7 @@ fn capture_button(button: &NativeButton, covered: bool, printed: &mut Option<Opt
     let icon = button.image_rect;
     let width = icon.right - icon.left;
     let height = icon.bottom - icon.top;
-    if !(8..=128).contains(&width) || !(8..=128).contains(&height) {
+    if !(8..=128).contains(&width) || !(8..=128).contains(&height) || !rect_contains(button.button_rect, icon) {
         return None;
     }
     // 多取一像素作为原生背景色键，避免用图标内部像素作为背景色。
@@ -2921,6 +2996,12 @@ impl TrayIconCache {
             .is_some_and(|(_, _, _, source)| *source == IconSource::Live)
     }
 
+    /// 提醒判定要求缓存仍持有这轮实时采样，防止使用旧帧或其他线程写入的注册表快照。
+    pub fn has_live_sample(&self, key: &str, generation: u64) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+            .is_some_and(|entry| entry.1 == generation && entry.3 == IconSource::Live)
+    }
+
     pub fn insert(&self, key: &str, px: IconPixels, generation: u64) {
         let _ = self.insert_if_changed(key, px, generation);
     }
@@ -3246,6 +3327,39 @@ mod tests {
             legacy_keys: vec![format!("app:{}", canonical_exe_lower(exe))],
             ..tray_item("微信", true)
         }
+    }
+
+    #[test]
+    fn attention_does_not_transfer_between_icons_of_the_same_application() {
+        let exe = r"c:\apps\chat.exe";
+        let mut pinned = registered_tray_item(exe, 1);
+        pinned.owner_pid = Some(10);
+        pinned.overflow = false;
+        let mut neighbor = registered_tray_item(exe, 2);
+        neighbor.owner_pid = Some(20);
+        neighbor.callback_hwnd = Some(200);
+
+        // 未固定实例发来的闪烁必须仍然归未固定实例，之后才检查固定状态。
+        let items = [pinned, neighbor];
+        assert_eq!(resolve_attention_owner(&items, 20, Some(200), || exe.into()).unwrap().registration, Some(2));
+        assert!(resolve_attention_owner(&items[..1], 20, Some(200), || exe.into()).is_none());
+
+        // 同一进程发出一个没有归属窗口的事件，无法安全选中它的某一个图标。
+        let mut items = items;
+        items[0].owner_pid = Some(20);
+        assert!(resolve_attention_owner(&items, 20, None, || exe.into()).is_none());
+        assert_eq!(resolve_attention_owner(&items, 20, Some(200), || exe.into()).unwrap().registration, Some(2));
+    }
+
+    #[test]
+    fn only_the_current_live_frame_can_confirm_an_attention_event() {
+        let cache = TrayIconCache::default();
+        let icon = solid_icon_32([30, 175, 65, 255]);
+        cache.insert_live_if_changed("tray:1", icon.clone(), 4);
+        cache.insert_if_changed("tray:2", icon, 5);
+        assert!(cache.has_live_sample("tray:1", 4));
+        assert!(!cache.has_live_sample("tray:1", 5));
+        assert!(!cache.has_live_sample("tray:2", 5));
     }
 
     #[test]

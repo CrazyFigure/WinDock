@@ -10,6 +10,7 @@ pub mod tray_popover;
 pub(crate) mod tray_tooltip;
 pub(crate) mod tray_popup;
 pub mod tray_registry;
+pub(crate) mod work_area;
 
 use std::time::Instant;
 
@@ -445,6 +446,8 @@ impl TopBar {
             if hidden {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             } else {
+                // 全屏期间开启的顶栏已预留工作区，退出全屏后才真正显示。
+                self.visible = true;
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
             }
         }
@@ -865,7 +868,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_APP_APPBAR => {
             // AppBar 回调：wparam 才是通知码（ABN_POSCHANGED=1 / ABN_FULLSCREENAPP=2）
-            crate::app::with_app(hwnd, |app| app.topbar_appbar_notify(hwnd, wparam.0 as u32, lparam.0 != 0));
+            crate::app::with_app(hwnd, |app| app.topbar_appbar_notify(hwnd, wparam.0 as u32));
             return LRESULT(0);
         }
         WM_DPICHANGED => {

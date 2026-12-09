@@ -8,7 +8,7 @@
 //!
 //! 回调内只做过滤与 `PostMessageW`，不抓图、不访问主线程状态。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -51,10 +51,8 @@ const RESUBSCRIBE_INTERVAL: Duration = Duration::from_millis(500);
 /// 需要关注的已固定托盘项（由托盘刷新线程发布）。
 #[derive(Clone, Debug)]
 pub struct Target {
-    /// 注册表标题（`Registration::title()`）。
-    pub name: String,
-    /// 实时 UIA 提示文字，可能与注册表标题不同，也可能为空。
-    pub live_tip: Option<String>,
+    /// Shell 注册项的实例键。
+    pub key: String,
     /// 元素实例身份（`IUIAutomationElement::GetRuntimeId`），实例级唯一。
     pub runtime_id: Vec<i32>,
 }
@@ -64,9 +62,8 @@ pub struct Target {
 pub enum RawEvent {
     /// 某个已固定托盘图标的原生按钮刚被应用触碰。
     ///
-    /// 事件**不定位实例**：同名多开实例无法靠名称/矩形可靠区分，定位正是串台的源头。
-    /// `value_changed` 为 false 表示 Explorer 重绘导致的同值重抛，只用于刷新像素。
-    TrayIconUpdated { value_changed: bool },
+    /// 同值重抛只用于刷新像素。起闪前还必须用下一轮采样核对控件和注册项。
+    TrayIconUpdated { target: Target, value_changed: bool },
     /// 某个窗口进入前台（任意激活路径：Alt+Tab / 任务栏 / 开始菜单 / Win+Tab / Dock / 托盘 / 通知点击）。
     Foreground { hwnd: isize, pid: u32 },
     /// 某个应用窗口变为可见（被还原、重新显示）。上层窗口最小化或关闭后，
@@ -82,8 +79,6 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 static RESUBSCRIBE: AtomicBool = AtomicBool::new(false);
 static TARGETS: Mutex<Vec<Target>> = Mutex::new(Vec::new());
-static WATCHED_NAMES: std::sync::LazyLock<Mutex<HashSet<String>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 /// (元素身份, 属性 ID) → 上一次观测到的值，用于过滤"值未变化"的重抛事件。
 static LAST_VALUES: std::sync::LazyLock<Mutex<HashMap<(Vec<i32>, i32), String>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -92,25 +87,22 @@ const VALUE_CACHE_LIMIT: usize = 512;
 
 /// 发布当前需要关注的已固定托盘项（托盘刷新线程调用）。
 pub fn update_targets(targets: Vec<Target>) {
-    // 同时登记完整名、实时提示与基础名：回调里的实时提示文字可能带未读数等状态后缀。
-    let mut names: HashSet<String> = HashSet::new();
-    for target in &targets {
-        for text in [Some(target.name.as_str()), target.live_tip.as_deref()].into_iter().flatten() {
-            names.insert(text.to_string());
-            names.insert(crate::topbar::tray_mirror::stable_tray_base_name(text).to_string());
-        }
+    let mut previous = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    // Explorer 可能复用控件 ID。只有控件及对应注册项都没变时才保留上一个属性值。
+    LAST_VALUES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| {
+        find_target(&previous, id).zip(find_target(&targets, id))
+            .is_some_and(|(old, new)| old.key == new.key)
+    });
+    *previous = targets;
+}
+
+/// UIA 名称与位置会随托盘重排变化。只有唯一命中的控件才能提交提醒事件。
+fn find_target<'a>(targets: &'a [Target], runtime_id: &[i32]) -> Option<&'a Target> {
+    if runtime_id.is_empty() {
+        return None;
     }
-    // 只保留仍在目标集合中的元素身份，避免缓存随图标增删无限增长。
-    let ids: HashSet<Vec<i32>> =
-        targets.iter().map(|target| target.runtime_id.clone()).filter(|id| !id.is_empty()).collect();
-    if !ids.is_empty() {
-        LAST_VALUES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(id, _), _| ids.contains(id));
-    }
-    *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = targets;
-    *WATCHED_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = names;
+    let mut matches = targets.iter().filter(|target| target.runtime_id == runtime_id);
+    matches.next().filter(|_| matches.next().is_none())
 }
 
 /// 清空值缓存（Explorer 重建后旧元素身份全部失效）。
@@ -202,22 +194,8 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for TrayPropertyWatcher_Impl 
                 return Ok(());
             }
             let runtime_id = crate::attention::element_runtime_id(sender);
-            let name = sender.CurrentName().map(|value| value.to_string()).unwrap_or_default();
-            // 未固定的图标事件量很大：先按元素身份判断，身份未登记才退回名称集合过滤。
-            let known_by_id = !runtime_id.is_empty()
-                && TARGETS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|target| target.runtime_id == runtime_id);
-            if !known_by_id {
-                let watched = WATCHED_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-                if !watched.contains(&name)
-                    && !watched.contains(crate::topbar::tray_mirror::stable_tray_base_name(&name))
-                {
-                    return Ok(());
-                }
-            }
+            let target = find_target(&TARGETS.lock().unwrap_or_else(|e| e.into_inner()), &runtime_id).cloned();
+            let Some(target) = target else { return Ok(()) };
             // Explorer 重绘通知区时会对多个按钮抛出值未变化的事件。这类事件不能用于起闪，
             // 但图标位图可能已经变了，所以仍要投递以刷新像素。
             let value = property_value(sender, propertyid);
@@ -225,7 +203,7 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for TrayPropertyWatcher_Impl 
             if !value_changed {
                 note_repaint_only();
             }
-            post(RawEvent::TrayIconUpdated { value_changed });
+            post(RawEvent::TrayIconUpdated { target, value_changed });
         }
         Ok(())
     }
@@ -516,4 +494,19 @@ pub fn stop() {
     MAIN_HWND.store(0, Ordering::SeqCst);
     STOP.store(true, Ordering::SeqCst);
     post_control(CONTROL_STOP);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unambiguous_uia_control_can_route_an_icon_event() {
+        let target = |key: &str, control| Target { key: key.into(), runtime_id: vec![6, control] };
+        let items = [target("tray:1", 2), target("tray:2", 3), target("tray:3", 3)];
+        assert_eq!(find_target(&items, &[6, 2]).unwrap().key, "tray:1");
+        assert!(find_target(&items, &[6, 3]).is_none());
+        assert!(find_target(&items, &[6, 4]).is_none());
+        assert!(find_target(&items, &[]).is_none());
+    }
 }

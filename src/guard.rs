@@ -98,8 +98,9 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
         let Ok(proc) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) else {
             // 主进程已不存在：仅在恢复记录确属该父进程时修复后退出，避免误清重启后的新实例记录。
             if let Some(rec) = RecoveryRecord::load(&store).filter(|rec| rec.main_pid == parent_pid) {
-                rec.restore();
-                RecoveryRecord::clear(&store);
+                if rec.restore() {
+                    RecoveryRecord::clear(&store);
+                }
             }
             crate::topbar::tray_registry::recover_promotions_for_pid(&store, parent_pid);
             return 0;
@@ -197,7 +198,10 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
                     Some(mut rec) => {
                         rec.abnormal_pause = true;
                         rec.save(&store);
-                        rec.restore();
+                        if !rec.restore() {
+                            crate::log::log("guard: Windows 任务栏尚未完成恢复，保留记录");
+                            return 1;
+                        }
                         crate::log::log(&format!("guard: 触发任务栏恢复 ({reason:?})"));
                         if reason == Reason::Hang {
                             notify("WinDock 无响应，已自动恢复 Windows 任务栏。");

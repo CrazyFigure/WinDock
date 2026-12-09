@@ -46,6 +46,7 @@ use crate::topbar::tray_mirror::{self, TrayIconCache, TrayInvocation, TrayItem, 
 use crate::topbar::tray_popover::Popover;
 use crate::topbar::tray_popup::{CancelSignal, CoverContext, WM_APP_TRAY_COVER_ZORDER};
 use crate::topbar::tray_tooltip::{TipTarget, TrayTooltip, TIMER_TRAY_TIP};
+use crate::topbar::work_area::WorkAreaWindows;
 use crate::topbar::{Hit, TopBar};
 use crate::tray::Tray;
 use crate::ui::DibTarget;
@@ -81,6 +82,8 @@ const TRAY_CAPTURE_IDLE_MS: u32 = 320;
 const TRAY_FORCED_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(800);
 /// 应用进入前台后，图标需稳定这么久才允许学习为常态基线（避免学到尚未改回去的提醒图标）。
 const BASELINE_LEARN_SETTLE: Duration = Duration::from_millis(1500);
+/// 容许短时重绘或遮挡，超时后丢弃旧事件及其确认计数。
+const ATTENTION_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 采样被取消后的初次退避重试间隔。
 const TRAY_CANCELED_RETRY_DELAY: Duration = Duration::from_millis(350);
 /// 连续多次取消后放宽至空闲周期，避免高频与用户输入抢占遮罩。
@@ -991,6 +994,7 @@ pub struct App {
     pub guard_handle: Option<HANDLE>,
     pub docks: Vec<Dock>,
     pub topbars: Vec<TopBar>,
+    topbar_work_area: WorkAreaWindows,
     pub settings: Option<crate::settings::Settings>,
     pub context_menu: ContextMenu,
     pub status_panel: StatusPanel,
@@ -1037,8 +1041,8 @@ pub struct App {
     tray_force_capture: bool,
     /// 最近一次事件驱动强制图标刷新的时间（借用任务栏需要限频）。
     last_forced_tray_refresh: Option<Instant>,
-    /// 图标属性值确实变化过，等待抓图回来后逐个与各自常态基线比对。
-    pending_evaluate: bool,
+    /// 等待验证的图标更新，按注册项保留原生控件身份和事件时间。
+    pending_evaluate: HashMap<String, (Vec<i32>, Instant)>,
     /// 应用进入前台后等待图标稳定再学习常态基线的键（值为标记时刻）。
     pending_learn: HashMap<String, Instant>,
     /// 最近一次提醒状态变化的日志时间（同一原因限流）。
@@ -1173,6 +1177,7 @@ pub fn run(open_settings: bool) -> i32 {
         guard_handle: None,
         docks: Vec::new(),
         topbars: Vec::new(),
+        topbar_work_area: WorkAreaWindows::default(),
         settings: None,
         context_menu: ContextMenu::default(),
         status_panel: StatusPanel::default(),
@@ -1211,7 +1216,7 @@ pub fn run(open_settings: bool) -> i32 {
         tray_urgent_pending: false,
         tray_force_capture: false,
         last_forced_tray_refresh: None,
-        pending_evaluate: false,
+        pending_evaluate: HashMap::new(),
         pending_learn: HashMap::new(),
         last_attention_log: None,
         click_trace: None,
@@ -1331,15 +1336,21 @@ impl App {
             .creation_flags(CREATE_NO_WINDOW);
         match cmd.spawn() {
             Ok(child) => {
-                self.guard_handle = Some(HANDLE(child.into_raw_handle()));
+                let pid = child.id();
+                let handle = HANDLE(child.into_raw_handle());
                 // 等待守护进程握手（窗口出现），最多 3 秒
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(3) {
-                    if unsafe { FindWindowW(w!("WinDockGuard"), None) }.is_ok() {
+                    if unsafe { FindWindowW(w!("WinDockGuard"), None) }
+                        .is_ok_and(|hwnd| taskbar::window_pid(hwnd) == pid)
+                    {
+                        self.guard_handle = Some(handle);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(30));
                 }
+                // 旧守护窗口或启动超时都不能作为本次任务栏接管的恢复保障。
+                unsafe { let _ = CloseHandle(handle); }
                 crate::log::log("守护进程握手超时");
             }
             Err(e) => crate::log::log(&format!("守护进程启动失败: {e}")),
@@ -1369,22 +1380,24 @@ impl App {
         }
     }
 
-    /// 隐藏任务栏：仅在存在可见桌面入口且守护进程可用时执行。
+    /// 只接管当前有 WinDock 入口的显示器。智能避让和全屏让位仍保留原有唤出方式。
     fn apply_taskbar_hide(&mut self) {
-        if self.exiting || self.taskbar.paused || !self.config.general.hide_taskbar_on_start {
+        if self.exiting || self.taskbar.paused || !self.config.general.hide_taskbar_on_start
+            || self.guard_handle.is_none()
+        {
             return;
         }
-        let has_entry = (self.topbar_visible && self.config.topbar.enabled && !self.topbars.is_empty())
-            || (self.dock_visible && self.config.dock.enabled && !self.docks.is_empty());
-        if !has_entry {
-            crate::log::log("无可见桌面入口，跳过隐藏任务栏");
-            return;
+        let mut covered = Vec::new();
+        if self.topbar_visible && self.config.topbar.enabled {
+            covered.extend(self.topbars.iter().map(|bar| bar.monitor.hmonitor.0 as isize));
         }
-        if self.guard_handle.is_none() {
-            crate::log::log("守护进程不可用，跳过隐藏任务栏");
-            return;
+        if self.dock_visible && self.config.dock.enabled {
+            covered.extend(self.docks.iter().map(|dock| dock.monitor.hmonitor.0 as isize));
         }
-        self.taskbar.hide_all(std::process::id(), self.config.general.taskbar_autohide);
+        let monitors = all_monitors();
+        let all_covered = !monitors.is_empty()
+            && monitors.iter().all(|monitor| covered.contains(&(monitor.hmonitor.0 as isize)));
+        self.taskbar.sync(&covered, all_covered, self.config.general.taskbar_autohide);
     }
 
     fn shutdown(&mut self) {
@@ -1443,6 +1456,7 @@ impl App {
         // 撤销 AppBar → 还原临时提升托盘 → 恢复任务栏 → 清除恢复记录
         self.tray_promotions.restore_all(&self.store);
         self.taskbar.restore_all();
+        self.topbar_work_area.restore();
         if self.shell_hook_registered {
             unsafe {
                 let _ = DeregisterShellHookWindow(self.hwnd);
@@ -1575,10 +1589,11 @@ impl App {
                     bar.active_app = label.clone();
                     bar.dark_text = bar.desktop_dark_text;
                     bar.wanted_visible = self.topbar_visible;
+                    // 热插拔和启动时也先确认这一屏是否有全屏应用，避免先显示一帧顶栏。
+                    bar.hidden_by_fullscreen = self.config.topbar.fullscreen_yield
+                        && self.snap.is_monitor_fullscreen(m.hmonitor.0 as isize);
                     bar.layout(&self.config.topbar);
-                    if self.topbar_visible {
-                        bar.show();
-                    }
+                    bar.apply_wanted();
                     self.topbars.push(bar);
                 }
             }
@@ -1597,6 +1612,7 @@ impl App {
         }
         self.sync_shelf_items();
         self.on_state_changed();
+        self.apply_taskbar_hide();
         self.sync_edge_timer();
         self.sync_ime_timer();
         self.ensure_frame();
@@ -1752,7 +1768,9 @@ impl App {
                 bar.status.ime_tip.clear();
             }
             bar.status.network = net_ok;
-            bar.set_fullscreen_hidden(fullscreen);
+            // 真正全屏时仅隐藏对应显示器的顶栏。最大化窗口继续使用 AppBar 预留的工作区。
+            bar.set_fullscreen_hidden(cfg.fullscreen_yield
+                && self.snap.is_monitor_fullscreen(bar.monitor.hmonitor.0 as isize));
             bar.layout(&self.config.topbar);
             invalidate(bar.hwnd);
         }
@@ -2076,6 +2094,7 @@ impl App {
         if self.taskbar.active() {
             let show = !self.taskbar.temporary_show();
             self.taskbar.set_temporary_show(show);
+            self.apply_taskbar_hide();
             self.temp_show_until = None;
             if show {
                 self.refresh_tray();
@@ -2332,11 +2351,11 @@ impl App {
     }
 
     /// 后台采样退还主任务栏后，立即处理这段时间收到的图标点击。
-    fn on_tray_refresh(&mut self, (source, snapshot): (Arc<CancelSignal>, TraySnapshot)) {
+    fn on_tray_refresh(&mut self, (source, mut snapshot): (Arc<CancelSignal>, TraySnapshot)) {
         if !self.tray_work.as_ref().is_some_and(|work| Arc::ptr_eq(work.signal(), &source)) {
             return;
         }
-        let Some(TrayWork::Refresh { queued_click, .. }) = self.tray_work.take() else { return };
+        let Some(TrayWork::Refresh { queued_click, started_at, .. }) = self.tray_work.take() else { return };
         self.taskbar.end_tray_peek();
         // 从采样完成时刻重新计算冷却周期，防止连续采样长时间占用底部遮罩。
         self.last_tray_refresh = Some(Instant::now());
@@ -2347,8 +2366,12 @@ impl App {
         } else {
             self.tray_cancel_streak = 0;
         }
+        let generation = snapshot.generation;
+        let samples = std::mem::take(&mut snapshot.attention_samples);
         self.apply_tray_snapshot(snapshot);
-        self.settle_icon_states(canceled);
+        if !canceled && generation == self.tray_snapshot_generation {
+            self.settle_icon_states(generation, started_at, &samples);
+        }
         self.schedule_tray_flash();
         if let Some(click) = queued_click {
             self.invoke_tray(click);
@@ -2357,38 +2380,17 @@ impl App {
         }
     }
 
-    /// 抓图回来后结算图标状态：先学习常态基线，再逐个与各自基线比对判定提醒/已读。
-    ///
-    /// 顺序不能颠倒——刚被看到时图标可能还没改回去，若先判定会被误判为提醒。
-    /// 判定按"每个已固定图标自己的像素 vs 自己的基线"逐个进行，
-    /// 因此即使事件完全无法定位到具体实例，同名多开实例也不会互相串台。
-    fn settle_icon_states(&mut self, canceled: bool) {
+    /// 用本轮独立验证的实时样本学习基线和结算提醒。起闪还要求样本与原始事件是同一个控件。
+    fn settle_icon_states(&mut self, generation: u64, started_at: Instant, samples: &HashMap<String, Vec<i32>>) {
         let now = Instant::now();
-        // 抓图被取消时本轮像素不可信：保留待判定标记等下一轮成功刷新，
-        // 否则一次取消就会静默丢掉这次提醒判定（事件是边沿触发，不会重投）。
-        if canceled {
-            return;
-        }
-        // 1. 学习基线：要求自被看到以来已超过稳定窗口，且这段时间内没有新的图标更新事件。
-        //    这样 QQ 读完消息、图标改回默认并稳定后才学到默认图标。
-        let learnable: Vec<String> = self
-            .pending_learn
-            .iter()
-            .filter(|(_, marked_at)| now.saturating_duration_since(**marked_at) >= BASELINE_LEARN_SETTLE)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in learnable {
-            self.pending_learn.remove(&key);
-            if self.tray_icons.learn_baseline(&key) {
-                self.note_attention_change("已学习常态图标基线", Some(&key));
+        self.pending_learn.retain(|_, at| now.saturating_duration_since(*at) < ATTENTION_SAMPLE_TIMEOUT);
+        self.pending_evaluate.retain(|key, (_, at)| {
+            let fresh = now.saturating_duration_since(*at) < ATTENTION_SAMPLE_TIMEOUT;
+            if !fresh {
+                self.tray_icons.reset_alert_confirm(key);
             }
-        }
-        // 2. 逐个判定：当前像素与常态基线比对，一致即已读并停闪。
-        if !self.pending_evaluate {
-            return;
-        }
-        self.pending_evaluate = false;
-        let attention_on = self.config.topbar.tray_attention && self.topbar_visible;
+            fresh
+        });
         let Some(bar) = self.topbars.first() else { return };
         // 只评估"已固定 + 已绑定注册项"的图标：未绑定项的键含扫描序号，会随枚举顺序漂移，
         // 用它承载基线与提醒状态必然串台。
@@ -2397,27 +2399,48 @@ impl App {
             .iter()
             .filter(|item| bar.pinned.contains(&item.key) && item.registration.is_some())
             .map(|item| (item.uia_key.clone().unwrap_or_else(|| item.key.clone()), item.owner_pid))
+            .filter(|(key, _)| samples.contains_key(key) && self.tray_icons.has_live_sample(key, generation))
             .collect();
         let mut changed = false;
         for (key, owner_pid) in candidates {
+            // 事件到达时可能已有旧刷新在途；它的帧既不能确认提醒，也不能消费这次事件。
+            if let Some((runtime_id, event_at)) = self.pending_evaluate.get(&key) {
+                if started_at < *event_at {
+                    continue;
+                }
+                if samples.get(&key) != Some(runtime_id) {
+                    self.pending_evaluate.remove(&key);
+                    self.tray_icons.reset_alert_confirm(&key);
+                    continue;
+                }
+            }
+            // 只学习用户看到后稳定的图标。无可信样本时等下一轮补采。
+            if !self.pending_evaluate.contains_key(&key)
+                && self.pending_learn.get(&key).is_some_and(|at| now.saturating_duration_since(*at) >= BASELINE_LEARN_SETTLE)
+                && self.tray_icons.learn_baseline(&key)
+            {
+                self.pending_learn.remove(&key);
+                self.note_attention_change("已学习常态图标基线", Some(&key));
+            }
             match self.tray_icons.classify_icon(&key) {
                 crate::topbar::tray_mirror::IconState::Alert => {
-                    if !attention_on {
+                    if !self.config.topbar.tray_attention || !self.topbar_visible || !self.pending_evaluate.contains_key(&key) {
                         continue;
                     }
                     // 单帧偏差可能是抓图噪声或遮挡：连续确认后才起闪，避免没有真实提醒时闪红点。
                     if !self.tray_icons.confirm_alert(&key) {
                         continue;
                     }
+                    self.pending_evaluate.remove(&key);
                     if self.tray_icons.raise_attention(&key, owner_pid, AttentionReason::IconUpdate) == Outcome::Raised {
                         self.note_attention_change("图标偏离常态，起闪", Some(&key));
                         changed = true;
                     }
                 }
                 crate::topbar::tray_mirror::IconState::Normal => {
-                    self.pending_learn.remove(&key);
+                    self.pending_evaluate.remove(&key);
                     self.tray_icons.reset_alert_confirm(&key);
-                    if self.tray_icons.stop_flash(&key) {
+                    if self.tray_icons.attention_reason(&key) == Some(AttentionReason::IconUpdate) && self.tray_icons.stop_flash(&key) {
                         self.note_attention_change("图标恢复常态，停闪", Some(&key));
                         changed = true;
                     }
@@ -2496,11 +2519,11 @@ impl App {
         let mut raised = false;
         for key in self.seen_instance_keys(pid, Some(hwnd.0 as isize)) {
             if self.tray_icons.raise_attention(&key, Some(pid), AttentionReason::ShellHook) == Outcome::Raised {
+                self.note_attention_change("HSHELL_FLASH", Some(&key));
                 raised = true;
             }
         }
         if raised {
-            self.note_attention_change("HSHELL_FLASH", None);
             self.schedule_tray_flash();
             self.repaint_tray_frames();
         }
@@ -2516,11 +2539,17 @@ impl App {
         }
         let attention_on = self.config.topbar.tray_attention && self.topbar_visible;
         match raw {
-            crate::attention::RawEvent::TrayIconUpdated { value_changed, .. } => {
-                // 事件只当触发器：同名多开实例无法靠名称/矩形可靠区分，
-                // 定位到具体实例正是串台的源头。重抓后由 settle_icon_states 逐个与各自基线比对。
-                if value_changed {
-                    self.pending_evaluate = true;
+            crate::attention::RawEvent::TrayIconUpdated { target, value_changed } => {
+                if value_changed && attention_on {
+                    // 控件重建后，上一个控件累计的确认次数作废。
+                    if self.pending_evaluate.get(&target.key).is_some_and(|(id, _)| *id != target.runtime_id) {
+                        self.tray_icons.reset_alert_confirm(&target.key);
+                    }
+                    // 同一按钮的重复属性事件沿用当前等待时间，让本轮及后续实时样本有机会完成确认。
+                    let pending = self.pending_evaluate.entry(target.key).or_insert_with(|| (target.runtime_id.clone(), Instant::now()));
+                    if pending.0 != target.runtime_id {
+                        *pending = (target.runtime_id, Instant::now());
+                    }
                 }
                 // 图标画面可能已被应用更新（纯位图变更不会改提示文字），立即补抓一次像素。
                 self.force_tray_icon_refresh();
@@ -2564,6 +2593,8 @@ impl App {
     fn mark_pending_learn(&mut self, pid: u32, hwnd: Option<isize>) {
         let now = Instant::now();
         for key in self.seen_instance_keys(pid, hwnd) {
+            self.pending_evaluate.remove(&key);
+            self.tray_icons.reset_alert_confirm(&key);
             // 不覆盖已有标记：频繁切换不应把稳定窗口反复清零，否则基线永远学不到。
             self.pending_learn.entry(key).or_insert(now);
         }
@@ -2571,58 +2602,18 @@ impl App {
 
     /// 找出"已被用户看到"的已固定托盘实例键。
     ///
-    /// 判别优先级：① 归属进程精确命中 → ② 回调/已确认窗口句柄精确命中 →
-    /// ③ 该 exe 只有一个已固定实例时按 exe 兜底。
-    /// 仍无法唯一确定时返回空集：**宁可继续闪，也不要停错或学错基线**。
+    /// 先在全部托盘项中核对窗口和进程归属，再判断该实例是否已固定。
     fn seen_instance_keys(&self, pid: u32, hwnd: Option<isize>) -> Vec<String> {
         let Some(bar) = self.topbars.first() else { return Vec::new() };
-        let pinned: Vec<&TrayItem> = bar
-            .tray_items
-            .iter()
-            .filter(|item| bar.pinned.contains(&item.key) && item.registration.is_some())
-            .collect();
-        let key_of = |item: &TrayItem| item.uia_key.clone().unwrap_or_else(|| item.key.clone());
-
-        // ① 归属进程精确命中。先取实例级精确的 owner_pid；
-        //    退到 owner_pids（GUID 图标是该 exe 的全部进程）时必须唯一，否则宁可不停。
-        let exact: Vec<&TrayItem> = pinned.iter().copied().filter(|item| item.owner_pid == Some(pid)).collect();
-        if !exact.is_empty() {
-            return exact.into_iter().map(key_of).collect();
-        }
-        let by_pids: Vec<&TrayItem> = pinned.iter().copied().filter(|item| item.owner_pids.contains(&pid)).collect();
-        if by_pids.len() == 1 {
-            return by_pids.into_iter().map(key_of).collect();
-        }
-        // ② 窗口句柄精确命中：回调窗口或此前确认过的应用窗口。
-        if let Some(hwnd) = hwnd {
-            let by_hwnd: Vec<&TrayItem> = pinned.iter().copied().filter(|item| item.belongs_to_hwnd(hwnd)).collect();
-            if by_hwnd.len() == 1 {
-                return by_hwnd.into_iter().map(key_of).collect();
-            }
-        }
-        // ③ exe 兜底仅在"该 exe 只有一个已固定实例"时生效。
-        let exe = taskbar::process_image(pid);
-        if exe.is_empty() {
-            return Vec::new();
-        }
-        let same_exe: Vec<&TrayItem> = pinned
-            .iter()
-            .copied()
-            .filter(|item| {
-                item.app_exe
-                    .as_deref()
-                    .is_some_and(|path| taskbar::canonical_exe_lower(path) == exe)
-            })
-            .collect();
-        if same_exe.len() == 1 {
-            return same_exe.into_iter().map(key_of).collect();
-        }
-        Vec::new()
+        tray_mirror::resolve_attention_owner(&bar.tray_items, pid, hwnd, || taskbar::process_image(pid))
+            .filter(|item| bar.pinned.contains(&item.key))
+            .and_then(|item| item.uia_key.clone())
+            .into_iter().collect()
     }
 
     /// 立即停止"已被用户看到"的实例的提醒（不会跨实例广播）。
     fn acknowledge_foreground_process(&mut self, pid: u32, hwnd: Option<isize>) -> bool {
-        let mut stopped = self.tray_icons.stop_flash_for_pid(pid);
+        let mut stopped = false;
         for key in self.seen_instance_keys(pid, hwnd) {
             stopped |= self.tray_icons.stop_flash(&key);
         }
@@ -2636,6 +2627,7 @@ impl App {
         ));
         if !self.config.topbar.tray_attention {
             self.tray_icons.clear_flashes();
+            self.pending_evaluate.clear();
         }
     }
 
@@ -2659,13 +2651,16 @@ impl App {
             .and_then(|key| self.tray_icons.baseline_debug(key))
             .map(|(source, deviation)| format!(" 基线={source} 偏差={:.1}%", deviation * 100.0))
             .unwrap_or_default();
-        crate::log::log(&format!("托盘提醒状态变化: {cause}{reason}{baseline}"));
+        let target = key.map(|key| format!(" 实例={key}")).unwrap_or_default();
+        crate::log::log(&format!("托盘提醒状态变化: {cause}{reason}{target}{baseline}"));
     }
 
     /// 立即停止指定托盘项的提醒（用户已点击该图标）。
     fn acknowledge_tray_item(&mut self, key: &str, uia_key: Option<&str>) {
         let mut stopped = self.tray_icons.stop_flash(key);
+        self.pending_evaluate.remove(key);
         if let Some(uia_key) = uia_key {
+            self.pending_evaluate.remove(uia_key);
             stopped |= self.tray_icons.stop_flash(uia_key);
         }
         if stopped {
@@ -2885,6 +2880,7 @@ impl App {
         self.edge_since = None;
         self.mouse_in_dock = false;
         self.close_window_preview();
+        self.apply_taskbar_hide();
         self.sync_edge_timer();
         self.ensure_frame();
     }
@@ -2897,6 +2893,7 @@ impl App {
             self.close_panel_immediate();
         }
         self.sync_topbar_visibility();
+        self.apply_taskbar_hide();
         self.sync_ime_timer();
     }
 
@@ -3434,6 +3431,7 @@ impl App {
             if t <= Instant::now() {
                 self.temp_show_until = None;
                 self.taskbar.set_temporary_show(false);
+                self.apply_taskbar_hide();
             }
         }
         // 时钟按分钟刷新；每 1 秒轻量校对输入法，每 3 秒轻量校对音量/电量
@@ -3512,6 +3510,10 @@ impl App {
                 self.rebuild_bars();
             }
         }
+        // Explorer 可能在显示器广播之后才创建任务栏。用已有的低频校对接住迟到的窗口。
+        self.apply_taskbar_hide();
+        // AppBar 工作区生效后，补齐仍沿用旧最大化边界的窗口。
+        self.topbar_work_area.sync(&self.topbars, &self.snap.windows);
         // 托盘镜像与运行应用动态图标低频校对（仅顶部栏可见时触发，保持零高开销轮询）
         if !self.topbars.is_empty() && self.topbar_visible {
             let popover_open = self.topbars.iter().any(|b| b.popover.as_ref().is_some_and(|p| p.is_open()));
@@ -3757,13 +3759,14 @@ impl App {
 
     fn on_taskbar_created(&mut self) {
         self.tray.add();
-        self.taskbar.on_taskbar_created();
+        self.taskbar.end_tray_peek();
         // Explorer 重建会注销旧托盘按钮：清空提醒状态、重新建立事件订阅，并在重建窗口内抑制误触发。
         self.tray_icons.clear_flashes();
         self.tray_icons.suppress_attention(ATTENTION_RESUBSCRIBE_SUPPRESS);
         // 旧缓存键全部失效，待判定/待学习状态必须一并丢弃。
-        self.pending_evaluate = false;
+        self.pending_evaluate.clear();
         self.pending_learn.clear();
+        crate::attention::update_targets(Vec::new());
         crate::attention::resubscribe();
         self.tray_icons.invalidate_registrations();
         self.tray_raw_items.clear();
@@ -3775,10 +3778,7 @@ impl App {
             bar.apply_wanted();
             invalidate(bar.hwnd);
         }
-        if self.taskbar.active() && !self.taskbar.temporary_show() {
-            // 新任务栏窗口仍需隐藏
-            self.taskbar.hide_all(std::process::id(), self.config.general.taskbar_autohide);
-        }
+        self.apply_taskbar_hide();
         self.refresh_tray();
     }
 
@@ -5634,10 +5634,9 @@ impl App {
         }
         // 任务栏本应隐藏却仍可见时，它会挡住应用窗口底部区域（微信输入框、IDE 底部栏）并吃掉点击。
         if self.taskbar.active() && !self.taskbar.temporary_show() && self.tray_work.is_none() {
-            if let Some(tray) = taskbar::primary_taskbar().filter(|&tray| taskbar::is_visible(tray)) {
+            if let Some(tray) = taskbar::primary_taskbar().filter(|&tray| taskbar::is_hidden(tray) && taskbar::is_visible(tray)) {
                 crate::log::log("空闲自检: 任务栏本应隐藏却仍可见，重新隐藏");
-                taskbar::hide_window(tray);
-                self.taskbar.run_rehide();
+                self.taskbar.run_rehide(tray);
             }
         }
     }
@@ -5868,7 +5867,7 @@ impl App {
         self.sync_promoted_tray_items();
     }
 
-    pub fn topbar_appbar_notify(&mut self, hwnd: HWND, code: u32, fullscreen: bool) {
+    pub fn topbar_appbar_notify(&mut self, hwnd: HWND, code: u32) {
         let Some(i) = self.topbar_index(hwnd) else { return };
         match code {
             // ABN_POSCHANGED (1)：仅当窗口实际偏离显示器顶部时才重新定位，绝不盲目触发 ABM_SETPOS 循环
@@ -5880,9 +5879,9 @@ impl App {
                     self.topbars[i].register_appbar(false);
                 }
             }
-            // ABN_FULLSCREENAPP (2)：系统通知某应用进入/退出独占全屏
+            // ABN_FULLSCREENAPP (2) 没有全屏窗口和显示器标识。待窗口完成切换后按屏幕复查。
             2 if self.config.topbar.fullscreen_yield => {
-                self.topbars[i].set_fullscreen_hidden(fullscreen);
+                unsafe { let _ = SetTimer(self.hwnd, TIMER_MONITOR_SETTLE, 200, None); }
             }
             _ => {}
         }
@@ -6897,7 +6896,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_APP_DOCK_COLOR => app.on_dock_color(lparam.0),
         crate::dock::icons::WM_APP_ICON => app.on_icon(lparam.0),
         crate::monitor::WM_APP_MONITOR => app.on_monitor_event(),
-        WM_APP_TASKBAR_RESHOW => app.taskbar.run_rehide(),
+        WM_APP_TASKBAR_RESHOW => app.taskbar.run_rehide(HWND(lparam.0 as *mut _)),
         WM_APP_IME_SYNC => app.sync_ime_status(true),
         crate::topbar::status::WM_APP_STATUS => {}
         crate::topbar::tray_mirror::WM_APP_TRAY_ITEMS => {
@@ -7671,6 +7670,7 @@ mod tests {
             guard_handle: None,
             docks: vec![dock],
             topbars: Vec::new(),
+            topbar_work_area: WorkAreaWindows::default(),
             settings: None,
             context_menu: ContextMenu::default(),
             status_panel: StatusPanel::default(),
@@ -7709,7 +7709,7 @@ mod tests {
             tray_urgent_pending: false,
             tray_force_capture: false,
             last_forced_tray_refresh: None,
-            pending_evaluate: false,
+            pending_evaluate: HashMap::new(),
             pending_learn: HashMap::new(),
             last_attention_log: None,
             click_trace: None,

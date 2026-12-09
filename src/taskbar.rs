@@ -5,11 +5,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, GetWindowRgnBox, MonitorFromWindow, SetWindowRgn, HRGN,
+    MONITOR_DEFAULTTONULL, NULLREGION, SIMPLEREGION,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Threading::{
@@ -22,7 +26,7 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, ABS_AUTOHIDE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
+    FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
     ShowWindowAsync, EVENT_OBJECT_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
 };
@@ -64,10 +68,28 @@ pub struct RecoveryRecord {
     pub main_pid: u32,
     pub explorer_pid: u32,
     pub original_autohide_state: u32,
+    // 旧版记录都按全局任务栏状态恢复，保留这条兼容规则。
+    #[serde(default = "legacy_restore_autohide")]
+    restore_autohide: bool,
     pub hidden_hwnds: Vec<isize>,
+    /// 由 WinDock 设置为空绘制区域的副屏任务栏，退出或崩溃时需要撤销。
+    #[serde(default)]
+    secondary_clips: Vec<SecondaryClip>,
     pub hidden_at_unix: u64,
     #[serde(default)]
     pub abnormal_pause: bool,
+}
+
+/// 只接管原先使用默认区域或完整矩形的副屏任务栏，记录原样供守护进程恢复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SecondaryClip {
+    hwnd: isize,
+    full_region: bool,
+}
+
+/// 兼容尚未区分局部接管和全局自动隐藏的恢复记录。
+fn legacy_restore_autohide() -> bool {
+    true
 }
 
 pub fn now_unix() -> u64 {
@@ -225,10 +247,12 @@ pub fn set_autohide(enable: bool) -> bool {
     if (cur & ABS_AUTOHIDE) == want {
         return false;
     }
+    let Some(hwnd) = primary_taskbar() else { return false };
     unsafe {
         let mut data = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            lParam: LPARAM(want as isize),
+            hWnd: hwnd,
+            lParam: LPARAM(((cur & !ABS_AUTOHIDE) | want) as isize),
             ..Default::default()
         };
         SHAppBarMessage(ABM_SETSTATE, &mut data);
@@ -237,12 +261,23 @@ pub fn set_autohide(enable: bool) -> bool {
 }
 
 pub fn hide_window(hwnd: HWND) {
-    // 所有权门禁：已恢复/退出后的迟到隐藏一律失效，保证原生任务栏必然还原。
+    // 与所有权变更共用锁，防止后台线程在某块屏交还 Explorer 后补发隐藏请求。
+    let owned = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
     if !HIDE_ALLOWED.load(Ordering::SeqCst) {
         if !HIDE_REFUSED_LOGGED.swap(true, Ordering::SeqCst) {
             log::log("任务栏隐藏门禁: 已恢复或正在退出，拒绝迟到的隐藏请求");
         }
         return;
+    }
+    if !owned.contains(&(hwnd.0 as isize)) {
+        // 借用主任务栏时打开的托盘折叠窗也需要收尾，它有自己的窗口句柄。
+        let popup = matches!(class_name(hwnd).as_str(),
+            "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" | "Xaml_WindowedPopupClass");
+        if !popup || !primary_taskbar().is_some_and(|tray| {
+            owned.contains(&(tray.0 as isize)) && window_pid(hwnd) == window_pid(tray)
+        }) {
+            return;
+        }
     }
     unsafe {
         let _ = ShowWindowAsync(hwnd, SW_HIDE);
@@ -259,6 +294,71 @@ pub fn is_visible(hwnd: HWND) -> bool {
     unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() }
 }
 
+/// 窗口区域坐标以窗口左上角为原点，任务栏尺寸可能随显示设置变更。
+fn full_window_region(hwnd: HWND) -> Option<RECT> {
+    let mut bounds = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut bounds) }.ok()?;
+    Some(RECT { left: 0, top: 0, right: bounds.right - bounds.left, bottom: bounds.bottom - bounds.top })
+}
+
+impl SecondaryClip {
+    /// Explorer 可能给副屏任务栏设置一个覆盖整个窗口的矩形，这与无裁剪等价，但需按原类型还原。
+    fn from_window(hwnd: HWND) -> Option<Self> {
+        let mut bounds = RECT::default();
+        let kind = unsafe { GetWindowRgnBox(hwnd, &mut bounds) };
+        let full_region = kind == SIMPLEREGION && full_window_region(hwnd) == Some(bounds);
+        (kind.0 == 0 || full_region).then_some(Self { hwnd: hwnd.0 as isize, full_region })
+    }
+
+    /// 即使 Explorer 临时把任务栏设成可见，空绘制区域也会挡住回弹帧和原生任务栏的鼠标命中。
+    fn apply(self, clip: bool) -> bool {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let kind = unsafe { GetWindowRgnBox(hwnd, &mut RECT::default()) };
+        if (clip && (kind == NULLREGION || Self::from_window(hwnd).is_none()))
+            || (!clip && kind != NULLREGION)
+        {
+            return true;
+        }
+        if !crate::win32::window_responsive(hwnd, 80) {
+            return false;
+        }
+        unsafe {
+            if !clip && !self.full_region {
+                return SetWindowRgn(hwnd, HRGN::default(), true) != 0;
+            }
+            let bounds = if clip { RECT::default() } else {
+                let Some(bounds) = full_window_region(hwnd) else { return false };
+                bounds
+            };
+            let region = CreateRectRgn(bounds.left, bounds.top, bounds.right, bounds.bottom);
+            if region.is_invalid() {
+                return false;
+            }
+            if SetWindowRgn(hwnd, region, true) == 0 {
+                // 成功后 GDI 对象由 Windows 接管，只有失败才由调用方释放。
+                let _ = DeleteObject(region);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 主进程异常退出时 Explorer 会同时清理 AppBar。给短暂忙碌的任务栏几次恢复机会。
+    fn restore(self, explorer_pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let hwnd = HWND(self.hwnd as *mut _);
+        loop {
+            if window_pid(hwnd) != explorer_pid || self.apply(false) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 impl RecoveryRecord {
     pub fn load(store: &Store) -> Option<Self> {
         let text = std::fs::read_to_string(store.recovery_path()).ok()?;
@@ -271,10 +371,9 @@ impl RecoveryRecord {
         }
     }
 
-    pub fn save(&self, store: &Store) {
-        if let Ok(t) = serde_json::to_string_pretty(self) {
-            crate::config::write_atomic(&store.recovery_path(), t.as_bytes(), false);
-        }
+    pub fn save(&self, store: &Store) -> bool {
+        serde_json::to_vec_pretty(self)
+            .is_ok_and(|bytes| crate::config::write_atomic(&store.recovery_path(), &bytes, false))
     }
 
     pub fn clear(store: &Store) {
@@ -282,21 +381,47 @@ impl RecoveryRecord {
     }
 
     /// 独立恢复入口：按记录还原任务栏可见性与原始自动隐藏状态（不依赖主进程状态）。
-    pub fn restore(&self) {
-        unsafe {
-            for &h in &self.hidden_hwnds {
-                let hwnd = HWND(h as *mut _);
-                if IsWindow(hwnd).as_bool() {
-                    let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
-                }
-            }
-            // 记录中的任务栏可能已随 Explorer 重启失效：兜底显示当前所有任务栏。
-            for hwnd in find_taskbars() {
-                let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
+    pub fn restore(&self) -> bool {
+        HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.restore_autohide {
+            set_autohide(self.original_autohide_state & ABS_AUTOHIDE != 0);
+        }
+        // Explorer 已重建时新窗口由系统管理，旧句柄可能已被其他窗口复用。
+        let bars: Vec<_> = find_taskbars().into_iter().filter(|&hwnd| {
+            self.hidden_hwnds.contains(&(hwnd.0 as isize)) && window_pid(hwnd) == self.explorer_pid
+        }).collect();
+        let mut restored = true;
+        for &hwnd in &bars {
+            if let Some(clip) = self.secondary_clips.iter().find(|clip| clip.hwnd == hwnd.0 as isize) {
+                restored &= clip.restore(self.explorer_pid);
             }
         }
-        set_autohide(self.original_autohide_state & ABS_AUTOHIDE != 0);
-        HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for &hwnd in &bars {
+            show_window(hwnd);
+        }
+        if abm_state() & ABS_AUTOHIDE != 0 || bars.is_empty() {
+            return restored;
+        }
+        // Explorer 切回常驻时仍可能处理上一轮显隐消息。确认窗口连续两次可见后才交还恢复记录。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut visible_last_check = false;
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut all_visible = true;
+            for &hwnd in &bars {
+                if window_pid(hwnd) == self.explorer_pid && !is_visible(hwnd) {
+                    all_visible = false;
+                    show_window(hwnd);
+                }
+            }
+            if all_visible && visible_last_check {
+                return restored;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            visible_last_check = all_visible;
+        }
     }
 }
 
@@ -367,8 +492,6 @@ pub struct TaskbarController {
     tray_peek: Option<TrayPeek>,
     rehide_count: u32,
     rehide_window_start: u64,
-    pub original_state: u32,
-    pub autohide_changed: bool,
 }
 
 impl TaskbarController {
@@ -381,8 +504,6 @@ impl TaskbarController {
             tray_peek: None,
             rehide_count: 0,
             rehide_window_start: 0,
-            original_state: 0,
-            autohide_changed: false,
         }
     }
 
@@ -397,9 +518,13 @@ impl TaskbarController {
             return;
         }
         log::log(&format!("发现残留恢复记录（pid {}），执行任务栏修复", rec.main_pid));
-        rec.restore();
-        self.paused = rec.abnormal_pause;
-        RecoveryRecord::clear(&self.store);
+        let restored = rec.restore();
+        self.paused = rec.abnormal_pause || !restored;
+        if restored {
+            RecoveryRecord::clear(&self.store);
+        } else {
+            self.record = Some(rec);
+        }
     }
 
     /// 标记异常暂停（供设置页提示）。
@@ -410,43 +535,115 @@ impl TaskbarController {
         }
     }
 
-    /// 隐藏全部任务栏并落盘恢复记录。调用前必须已存在可见桌面入口。
-    pub fn hide_all(&mut self, main_pid: u32, autohide: bool) -> bool {
-        // 先接管隐藏所有权，再撤销借用，避免借用收尾的补隐藏被门禁拒绝。
-        HIDE_ALLOWED.store(true, Ordering::SeqCst);
-        HIDE_REFUSED_LOGGED.store(false, Ordering::SeqCst);
-        self.end_tray_peek();
+    /// 根据实际已创建的桌面入口交接任务栏。设置、切屏和 Explorer 重建共用这条路径。
+    pub fn sync(&mut self, covered_monitors: &[isize], all_covered: bool, autohide: bool) {
         let bars = find_taskbars();
-        if bars.is_empty() {
-            log::log("未发现任何任务栏窗口，跳过隐藏");
-            return false;
+        let mut wanted: Vec<_> = bars.iter().copied().filter(|&hwnd| {
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+            covered_monitors.contains(&(monitor.0 as isize))
+        }).map(|hwnd| hwnd.0 as isize).collect();
+        wanted.sort_unstable();
+        if wanted.is_empty() {
+            if self.active() {
+                self.restore_all();
+            }
+            return;
         }
-        if self.record.is_none() {
-            self.original_state = abm_state();
+        let explorer_pid = window_pid(bars[0]);
+        // Windows 的自动隐藏同时影响所有屏，即使 Explorer 尚未创建新副屏的任务栏也要先交还该设置。
+        let use_autohide = autohide && all_covered && wanted.len() == bars.len() && !self.temp_show;
+        let old = self.record.as_ref();
+        let had_autohide = old.is_some_and(|record| record.restore_autohide);
+        let already_hidden = HIDE_ALLOWED.load(Ordering::SeqCst);
+        let main_pid = std::process::id();
+        let old_bars = old.filter(|record| record.explorer_pid == explorer_pid)
+            .map_or_else(Vec::new, |record| record.hidden_hwnds.clone());
+        let old_clipped = old.filter(|record| record.explorer_pid == explorer_pid)
+            .map_or(&[][..], |record| record.secondary_clips.as_slice());
+        let mut clipped = Vec::new();
+        if !self.temp_show {
+            clipped.extend(bars.iter().copied().filter_map(|hwnd| {
+                let handle = hwnd.0 as isize;
+                if !wanted.contains(&handle) || class_name(hwnd) != "Shell_SecondaryTrayWnd" {
+                    return None;
+                }
+                old_clipped.iter().find(|clip| clip.hwnd == handle).copied()
+                    .or_else(|| SecondaryClip::from_window(hwnd))
+            }));
         }
-        let explorer_pid = bars.first().map(|h| window_pid(*h)).unwrap_or(0);
-        if autohide {
-            self.autohide_changed = set_autohide(true) || self.autohide_changed;
+        clipped.sort_unstable_by_key(|clip| clip.hwnd);
+        if old_bars == wanted && old_clipped == clipped && had_autohide == use_autohide
+            && already_hidden != self.temp_show
+        {
+            // Explorer 更新窗口区域时可能没有发显示事件，依托低频校对补回遮蔽区域。
+            for clip in clipped {
+                clip.apply(true);
+            }
+            return;
         }
-        let hidden: Vec<isize> = bars.iter().map(|h| h.0 as isize).collect();
-        for &h in &bars {
-            hide_window(h);
-        }
-        *HIDDEN.lock().unwrap_or_else(|e| e.into_inner()) = hidden.clone();
-        self.record = Some(RecoveryRecord {
-            session_id: format!("{}-{}", main_pid, now_unix()),
+        let original_state = old.filter(|record| record.restore_autohide)
+            .map_or_else(abm_state, |record| record.original_autohide_state);
+        let mut record = RecoveryRecord {
+            session_id: format!("{main_pid}-{}", now_unix()),
             main_pid,
             explorer_pid,
-            original_autohide_state: self.original_state,
-            hidden_hwnds: hidden,
+            original_autohide_state: original_state,
+            restore_autohide: had_autohide || use_autohide,
+            hidden_hwnds: wanted.clone(),
+            secondary_clips: clipped.clone(),
             hidden_at_unix: now_unix(),
             abnormal_pause: false,
-        });
-        if let Some(r) = &self.record {
-            r.save(&self.store);
+        };
+        // 先落盘新旧所有权并集。交接中途退出时，守护进程仍能恢复两批窗口和全局设置。
+        record.hidden_hwnds.extend_from_slice(&old_bars);
+        record.hidden_hwnds.sort_unstable();
+        record.hidden_hwnds.dedup();
+        record.secondary_clips.extend_from_slice(old_clipped);
+        record.secondary_clips.sort_unstable_by_key(|clip| clip.hwnd);
+        record.secondary_clips.dedup_by_key(|clip| clip.hwnd);
+        if !record.save(&self.store) {
+            self.restore_all();
+            return;
         }
-        self.paused = false;
-        true
+        HIDE_ALLOWED.store(!self.temp_show, Ordering::SeqCst);
+        HIDE_REFUSED_LOGGED.store(false, Ordering::SeqCst);
+        HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&wanted);
+        self.end_tray_peek();
+        if use_autohide {
+            set_autohide(true);
+        } else if had_autohide {
+            set_autohide(original_state & ABS_AUTOHIDE != 0);
+        }
+        let mut clips_released = true;
+        for clip in &record.secondary_clips {
+            if clipped.contains(clip) {
+                clip.apply(true);
+            } else if bars.contains(&HWND(clip.hwnd as *mut _)) {
+                clips_released &= clip.apply(false);
+            }
+        }
+        for hwnd in bars {
+            let handle = hwnd.0 as isize;
+            if wanted.contains(&handle) {
+                if self.temp_show {
+                    show_window(hwnd);
+                } else if !already_hidden || !old_bars.contains(&handle) || is_visible(hwnd) {
+                    hide_window(hwnd);
+                }
+            } else if old_bars.contains(&handle) {
+                show_window(hwnd);
+            }
+        }
+        // 正常交接完成后，恢复记录只保留仍归 WinDock 接管的任务栏。
+        if clips_released && (record.hidden_hwnds != wanted || record.secondary_clips != clipped || record.restore_autohide != use_autohide) {
+            let current = RecoveryRecord {
+                hidden_hwnds: wanted, secondary_clips: clipped, restore_autohide: use_autohide, ..record.clone()
+            };
+            if current.save(&self.store) {
+                record = current;
+            }
+        }
+        self.record = Some(record);
     }
 
     /// 恢复任务栏：撤销隐藏、还原原始自动隐藏状态、清除记录。
@@ -454,42 +651,22 @@ impl TaskbarController {
         // 必须先交出隐藏所有权：`end_tray_peek` 与后台线程的迟到隐藏都不得再把任务栏藏起来。
         HIDE_ALLOWED.store(false, Ordering::SeqCst);
         self.end_tray_peek();
-        if let Some(rec) = self.record.take() {
-            unsafe {
-                for &h in &rec.hidden_hwnds {
-                    let hwnd = HWND(h as *mut _);
-                    if IsWindow(hwnd).as_bool() {
-                        let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
-                    }
-                }
-            }
-            if self.autohide_changed {
-                set_autohide(rec.original_autohide_state & ABS_AUTOHIDE != 0);
-                self.autohide_changed = false;
+        if let Some(rec) = self.record.take().or_else(|| RecoveryRecord::load(&self.store)) {
+            if rec.restore() {
+                RecoveryRecord::clear(&self.store);
+            } else {
+                self.record = Some(rec);
+                log::log("Windows 任务栏尚未完成恢复，保留恢复记录以便重试");
             }
         }
         HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        RecoveryRecord::clear(&self.store);
         self.temp_show = false;
     }
 
-    /// 临时显示/隐藏（不改变记录，临时显示期间防回弹放行）。
+    /// 切换临时显示意图，由下一次同步按当前显示器范围应用。
     pub fn set_temporary_show(&mut self, show: bool) {
-        // 临时显示期间交出隐藏所有权，期间的迟到隐藏一律失效。
-        HIDE_ALLOWED.store(!show, Ordering::SeqCst);
-        self.end_tray_peek();
-        if self.record.is_none() {
-            return;
-        }
-        self.temp_show = show;
-        if show {
-            for hwnd in find_taskbars() {
-                show_window(hwnd);
-            }
-        } else {
-            for hwnd in find_taskbars() {
-                hide_window(hwnd);
-            }
+        if self.active() {
+            self.temp_show = show;
         }
     }
 
@@ -503,6 +680,9 @@ impl TaskbarController {
             return None;
         }
         let hwnd = primary_taskbar()?;
+        if !is_hidden(hwnd) {
+            return None;
+        }
         let peek = TrayPeek { hwnd: hwnd.0 as isize, active: Arc::new(Mutex::new(true)) };
         self.tray_peek = Some(peek.clone());
         Some(peek)
@@ -522,10 +702,16 @@ impl TaskbarController {
         }
     }
 
-    /// 防回弹：Explorer 把隐藏态任务栏设回可见时，带防抖地重新隐藏。
-    pub fn run_rehide(&mut self) {
-        if self.record.is_none() || self.temp_show {
+    /// 防回弹只处理发出事件且仍由 WinDock 接管的那个窗口，避开正在借用的主任务栏。
+    pub fn run_rehide(&mut self, hwnd: HWND) {
+        let Some(record) = &self.record else { return };
+        if self.temp_show || !is_hidden(hwnd) || !is_visible(hwnd) || window_pid(hwnd) != record.explorer_pid
+            || self.tray_peek.as_ref().is_some_and(|peek| peek.hwnd() == hwnd)
+        {
             return;
+        }
+        if let Some(clip) = record.secondary_clips.iter().find(|clip| clip.hwnd == hwnd.0 as isize) {
+            clip.apply(true);
         }
         let now = now_unix();
         if self.rehide_window_start == 0 || now.saturating_sub(self.rehide_window_start) > 10 {
@@ -538,35 +724,9 @@ impl TaskbarController {
             log::log("任务栏防回弹触发熔断，暂时停止重隐藏");
             return;
         }
-        for hwnd in find_taskbars() {
-            if self.tray_peek.as_ref().is_some_and(|peek| peek.hwnd() == hwnd) {
-                continue;
-            }
-            if is_visible(hwnd) {
-                hide_window(hwnd);
-            }
-        }
+        hide_window(hwnd);
     }
 
-    /// Explorer 重启（TaskbarCreated）：重新发现任务栏，仍处于隐藏态则重应用。
-    pub fn on_taskbar_created(&mut self) {
-        // 记录仍在说明仍处于隐藏模式：先恢复隐藏所有权，再撤销借用。
-        if self.record.is_some() && !self.temp_show {
-            HIDE_ALLOWED.store(true, Ordering::SeqCst);
-        }
-        self.end_tray_peek();
-        let Some(rec) = self.record.as_mut() else { return };
-        let bars = find_taskbars();
-        rec.hidden_hwnds = bars.iter().map(|h| h.0 as isize).collect();
-        rec.explorer_pid = bars.first().map(|h| window_pid(*h)).unwrap_or(0);
-        rec.save(&self.store);
-        *HIDDEN.lock().unwrap_or_else(|e| e.into_inner()) = rec.hidden_hwnds.clone();
-        if !self.temp_show {
-            for hwnd in bars {
-                hide_window(hwnd);
-            }
-        }
-    }
 }
 
 /// 一次后台托盘交互的任务栏借用。锁内只排队异步窗口操作，保证手动显隐后不会补发旧操作。
@@ -604,7 +764,9 @@ impl TrayPeek {
 pub fn standalone_restore(store: &Store) -> Result<(), String> {
     match RecoveryRecord::load(store) {
         Some(rec) => {
-            rec.restore();
+            if !rec.restore() {
+                return Err("Windows 任务栏尚未完成恢复".into());
+            }
             RecoveryRecord::clear(store);
             log::log("--restore-taskbar: 已按记录恢复任务栏");
             Ok(())
@@ -635,6 +797,16 @@ pub fn wait_taskbar_visible(timeout_ms: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_recovery_records_keep_their_original_autohide_behavior() {
+        let record: RecoveryRecord = serde_json::from_str(r#"{
+            "session_id":"old", "main_pid":12, "explorer_pid":34,
+            "original_autohide_state":0, "hidden_hwnds":[56], "hidden_at_unix":78
+        }"#).unwrap();
+        assert!(record.restore_autohide);
+        assert!(record.secondary_clips.is_empty());
+    }
 
     #[test]
     fn exe_normalization_and_elevation_checks_work_safely() {

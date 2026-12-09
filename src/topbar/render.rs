@@ -134,11 +134,10 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
                 let cx = bar.tray_draw_center(key).unwrap_or((r.left + r.right) as f32 * 0.5);
                 let cy = h as f32 * 0.5;
                 if let Some(item) = bar.tray_items.iter().find(|t| &t.key == key) {
-                    let attention = item
-                        .uia_key
-                        .as_deref()
-                        .and_then(|k| tray_icons.attention_visual(k))
-                        .or_else(|| tray_icons.attention_visual(key));
+                    // 绘制与事件使用同一个已注册实例键。未绑定的旧 UIA 键可能随枚举顺序变化。
+                    let attention = item.registration
+                        .and(item.uia_key.as_deref())
+                        .and_then(|key| tray_icons.attention_visual(key));
                     crate::topbar::tray_popover::draw_shelf_item_icon_with_attention(
                         &mut sf, &mut bar.scratch, bar.font, item, &app_icons, tray_icons, cx, cy, 16.0 * s, !bar.dark_text, s, attention,
                     );

@@ -68,7 +68,7 @@ WinDock 是一款面向 Windows 11 的轻量原生桌面工具，使用 **Rust +
 2. **随最大化窗口自动取色融合（沉浸式适配）**：
    - **桌面 / 非最大化态**：顶部菜单栏呈现通透 DWM 毛玻璃质感，文字与单色图标根据壁纸顶部采样亮度自动适配浅色或深色。
    - **软件最大化态（核心特性，默认开启）**：
-     - 当当前显示器存在前台最大化窗口时，顶部栏自动检测并采样该窗口标题栏顶边色彩，在 **150ms 内平滑插值过渡**为与该最大化窗口标题栏一致的背景色，消除顶部栏与最大化窗口之间的色差割裂感；
+     - 当当前显示器存在前台最大化窗口时，顶部栏自动检测并采样该窗口标题栏顶边色彩，默认在 **100ms 内平滑插值过渡**为与该最大化窗口标题栏一致的背景色；
      - 同时根据目标背景色的相对亮度（WCAG luminance）自动切换顶部栏文字、状态图标为高对比度白色或深灰色；
      - 当最大化窗口切走、还原、最小化或关闭时，立即平滑恢复为毛玻璃态；
      - 遇到全屏视频/游戏时隐藏顶部栏让位，不引起后台窗口反复重排。
@@ -132,10 +132,10 @@ WinDock 是一款面向 Windows 11 的轻量原生桌面工具，使用 **Rust +
 #### 难点 1：Windows 11 任务栏可靠隐藏、防回弹与零死区恢复
 
 1. **安全前置门禁**：主进程必须先完成顶部栏/Dock 窗口创建、守护进程握手与恢复记录落盘（`taskbar_recovery.json`，记录 Explorer PID、各屏任务栏原始可见性、系统原始 `ABS_AUTOHIDE` 状态），确认至少存在一个可见桌面入口和有效紧急快捷键后，才执行任务栏隐藏。
-2. **多屏任务栏枚举与身份校验**：枚举当前桌面所有 `Shell_TrayWnd`（主屏）和 `Shell_SecondaryTrayWnd`（副屏），校验其归属进程确为本会话 `explorer.exe`。绝不向 Explorer 注入 DLL，也不篡改未公开注册表项。
-3. **防 Explorer 自动回弹**：注册进程外 `SetWinEventHook(EVENT_OBJECT_SHOW)` 监听上述任务栏句柄。处于「任务栏隐藏态」且非用户主动暂时显示时，若 Explorer 因通知/切屏偷偷将任务栏设回可见，立即异步重新 `ShowWindowAsync(hwnd, SW_HIDE)`（加 50ms 防抖与计数熔断，防止异常循环）。
+2. **多屏任务栏枚举与身份校验**：枚举当前桌面所有 `Shell_TrayWnd`（主屏）和 `Shell_SecondaryTrayWnd`（副屏），校验其归属进程确为本会话 `explorer.exe`。只接管存在 WinDock 入口的屏幕，显示器及 Explorer 变化后重新核对。
+3. **防 Explorer 自动回弹**：注册进程外 `SetWinEventHook(EVENT_OBJECT_SHOW)` 监听已接管的任务栏，通过 `ShowWindowAsync(hwnd, SW_HIDE)` 收回回弹窗口。接管副屏时设置空绘制区域，临时显示或交还时恢复原区域。
 4. **底部 48px 工作区死区消除**：
-   - 在 **Dock 智能避让 / 自动隐藏**模式下，记录系统原有 `SHAppBarMessage(ABM_GETSTATE)` 值；若原为常驻，可按设置同步切换任务栏状态或协同隐藏，使最大化窗口无缝延伸至屏幕最底端；退出或恢复任务栏时按 `taskbar_recovery.json` 100% 还原原值。
+   - 只有所有屏幕都由 WinDock 接管时，才按设置切换 Windows 全局任务栏自动隐藏，使最大化窗口延伸至屏幕底部。交还任一屏或退出时恢复原自动隐藏状态。
    - **P0 原型必测项**：在 Windows 11 23H2 与 24H2 实机分别验证 `ABM_SETSTATE(ABS_AUTOHIDE)` + `SW_HIDE` 组合对工作区、`Win` 键开始菜单、`Alt+Tab` 与恢复一致性的表现。
 5. **全故障恢复矩阵**：
    - 正常退出 / 卸载 / 更新：撤销所有顶部栏 AppBar（`ABM_REMOVE`）→ 还原任务栏 `SW_SHOW` 与原始 `ABS_AUTOHIDE` → 通知守护进程正常退出 → 清除恢复标记。
@@ -173,7 +173,7 @@ WinDock 是一款面向 Windows 11 的轻量原生桌面工具，使用 **Rust +
    - **主路径**：针对最大化窗口的客户区/非客户区顶部边缘（避开顶部栏高度下方紧邻的 `y = 2..8px`、避开右侧最小化/最大化/关闭按钮区与左侧菜单图标区，取中间安全区 16–32 个水平采样点），使用轻量 `PrintWindow(..., PW_RENDERFULLCONTENT)` 或桌面窗口 DC 极小条带采样，计算中位色/众数主色（过滤掉高亮分割线或文字噪点）。
    - **快速兜底路径**：当窗口拒绝 `PrintWindow`（如受 DRM 保护或跨权限窗口）时，回退读取窗口 `DWMWA_CAPTION_COLOR` / `DWMWA_USE_IMMERSIVE_DARK_MODE` 及系统主题色，保证始终有自然协调的标题栏颜色。
 3. **视觉融合与文字对比度自适应**：
-   - 顶部栏窗口在最大化融合态下切换为平滑插值纯色（150ms RGB/OKLab 渐变过渡），与下方窗口标题栏无缝衔接；
+   - 顶部栏窗口在最大化融合态下切换为平滑插值纯色（默认 100ms 渐变过渡），与下方窗口标题栏衔接；
    - 按 WCAG 相对亮度公式计算前景文字/图标颜色（`L > 0.45` 用深色字 `#1D1D1F`，否则用浅色字 `#F5F5F7`），确保任何深色 IDE（VSCode、Terminal）或浅色浏览器/Office 窗口下文字都清晰锐利；
    - 最大化窗口恢复/最小化/关闭时，150ms 平滑退回 DWM 毛玻璃态。
 
@@ -269,7 +269,7 @@ WinDock/
      },
      "dock": {
        "enabled": true,
-       "display_mode": "primary",
+       "display_mode": "all",
        "hide_mode": "smart_maximized",
        "trigger_edge_px": 3,
        "show_delay_ms": 120,
@@ -285,7 +285,7 @@ WinDock/
      },
      "topbar": {
        "enabled": true,
-       "display_mode": "primary",
+       "display_mode": "all",
        "height_dp": 30,
        "adaptive_maximized_color": true,
        "adaptive_color_exclude": [],

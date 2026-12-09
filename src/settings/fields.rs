@@ -98,7 +98,8 @@ const ICON_GAP_OPTS: Options = &[("4", "紧凑"), ("8", "默认"), ("12", "适�
 const MAGNIFY_SCALE_OPTS: Options = &[("1.2", "轻微"), ("1.45", "适中"), ("1.7", "明显"), ("2.0", "强烈")];
 const MAGNIFY_RANGE_OPTS: Options = &[("1.5", "窄"), ("2.5", "默认"), ("3.5", "宽"), ("4.5", "极宽")];
 const TOPBAR_HEIGHT_OPTS: Options = &[("26", "紧凑"), ("30", "标准"), ("34", "宽松"), ("38", "大号")];
-const COLOR_SPEED_OPTS: Options = &[("0", "立即"), ("100", "快"), ("150", "默认"), ("300", "柔和")];
+// 档位名称描述过渡时长，毫秒值继续兼容用户之前保存的取色设置。
+const COLOR_SPEED_OPTS: Options = &[("0", "瞬时切换"), ("100", "短过渡"), ("150", "中等过渡"), ("300", "长过渡")];
 const OPACITY_OPTS: Options = &[("0.55", "通透"), ("0.78", "标准"), ("0.90", "浓郁"), ("1.0", "不透明")];
 const DOCK_RADIUS_OPTS: Options = &[("10", "小"), ("15", "标准"), ("22", "大"), ("30", "胶囊")];
 
@@ -428,6 +429,22 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_transition_presets_keep_the_same_timings_and_default_to_100_ms() {
+        let mut config = Config::default();
+        assert_eq!(Field::ColorSpeed.get_choice(&config).map(|(index, _)| index), Some(1));
+        for (index, (milliseconds, name)) in [
+            (0, "瞬时切换"), (100, "短过渡"), (150, "中等过渡"), (300, "长过渡"),
+        ].into_iter().enumerate() {
+            Field::ColorSpeed.set_choice(&mut config, index);
+            assert_eq!(config.topbar.color_transition_ms, milliseconds);
+            let (selected, options) = Field::ColorSpeed.get_choice(&config).unwrap();
+            assert_eq!((selected, options[selected].1), (index, name));
+        }
+        Field::ColorSpeed.set_from(&mut config, &Config::default());
+        assert_eq!(config.topbar.color_transition_ms, 100);
+    }
 
     #[test]
     fn choice_presets_map_numeric_fields() {

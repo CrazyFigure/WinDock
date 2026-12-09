@@ -29,7 +29,7 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct General {
     pub hide_taskbar_on_start: bool,
-    /// 隐藏任务栏时同步设置系统 ABS_AUTOHIDE，消除最大化窗口底部死区。
+    /// 所有屏都由 WinDock 接管时同步设置系统 ABS_AUTOHIDE，释放底部工作区。
     pub taskbar_autohide: bool,
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
@@ -97,7 +97,7 @@ impl Default for DockCfg {
     fn default() -> Self {
         Self {
             enabled: true,
-            display_mode: "primary".into(),
+            display_mode: "all".into(),
             hide_mode: "smart_maximized".into(),
             trigger_edge_px: 3,
             show_delay_ms: DEFAULT_SHOW_DELAY_MS,
@@ -120,7 +120,7 @@ impl Default for DockCfg {
 impl DockCfg {
     pub fn normalized(mut self) -> Self {
         if !matches!(self.display_mode.as_str(), "primary" | "cursor" | "all") {
-            self.display_mode = "primary".into();
+            self.display_mode = "all".into();
         }
         if !matches!(self.hide_mode.as_str(), "smart_maximized" | "always" | "auto") {
             self.hide_mode = "smart_maximized".into();
@@ -180,11 +180,12 @@ impl Default for TopbarCfg {
     fn default() -> Self {
         Self {
             enabled: true,
-            display_mode: "primary".into(),
+            display_mode: "all".into(),
             height_dp: 30,
             adaptive_maximized_color: true,
             adaptive_color_exclude: Vec::new(),
-            color_transition_ms: 150,
+            // 与原「快」档一致，缩短取色融合和去色时的默认过渡时间。
+            color_transition_ms: 100,
             show_active_app: true,
             clock_format: "M月d日 E HH:mm".into(),
             status_items: vec!["ime".into(), "network".into(), "volume".into(), "brightness".into(), "battery".into()],
@@ -200,7 +201,7 @@ impl Default for TopbarCfg {
 impl TopbarCfg {
     pub fn normalized(mut self) -> Self {
         if !matches!(self.display_mode.as_str(), "primary" | "all") {
-            self.display_mode = "primary".into();
+            self.display_mode = "all".into();
         }
         self.height_dp = self.height_dp.clamp(24, 38);
         self.color_transition_ms = self.color_transition_ms.clamp(0, 1000);
@@ -607,8 +608,10 @@ mod tests {
         .unwrap()
         .normalized();
         assert_eq!(c.dock.icon_size_dp, 96);
-        assert_eq!(c.dock.display_mode, "primary");
+        assert_eq!(c.dock.display_mode, "all");
+        assert_eq!(c.topbar.display_mode, "all");
         assert_eq!(c.topbar.height_dp, 38);
+        assert_eq!(c.topbar.color_transition_ms, 100);
         assert!(c.general.hide_taskbar_on_start);
         assert!(c.dock.show_window_preview);
         assert!(c.topbar.has_status("brightness"));
@@ -630,6 +633,15 @@ mod tests {
         .unwrap()
         .normalized();
         assert_eq!(classic.appearance.dock_material, "classic");
+    }
+
+    #[test]
+    fn existing_primary_display_selection_survives_the_new_default() {
+        let c = serde_json::from_str::<Config>(
+            r#"{"dock":{"display_mode":"primary"},"topbar":{"display_mode":"primary"}}"#,
+        ).unwrap().normalized();
+        assert_eq!(c.dock.display_mode, "primary");
+        assert_eq!(c.topbar.display_mode, "primary");
     }
 
     #[test]
