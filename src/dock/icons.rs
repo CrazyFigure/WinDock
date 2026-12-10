@@ -30,7 +30,9 @@ use crate::ui::IconPixels;
 use crate::win32::{exe_path, fnv1a64, wide};
 
 pub const WM_APP_ICON: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
-const ICON_CACHE_MAGIC: &[u8; 4] = b"WDF4";
+// 图标合成比例变更后，使用新版本重建磁盘上的旧位图。
+const ICON_CACHE_VERSION: &str = "wdf5";
+const ICON_CACHE_MAGIC: &[u8; 4] = b"WDF5";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 图标像素缓存字节预算（8 MB）。
 pub const ICON_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -88,9 +90,9 @@ impl IconWorker {
 
     pub fn cache_path(cache_dir: &Path, key: &str, size: u32) -> PathBuf {
         let bucket = Self::bucket_size(size);
-        let sig = format!("wdf4|{}|{}", key.to_lowercase(), bucket);
+        let sig = format!("{ICON_CACHE_VERSION}|{}|{bucket}", key.to_lowercase());
         let h = fnv1a64(sig.as_bytes());
-        cache_dir.join(format!("wdf4_{h:016x}_{bucket}.icache"))
+        cache_dir.join(format!("{ICON_CACHE_VERSION}_{h:016x}_{bucket}.icache"))
     }
 
     /// 清空磁盘图标缓存。
@@ -171,13 +173,16 @@ fn post_icon(hwnd: HWND, key: String, size: u32, extracted: Option<(Vec<u8>, u32
     }
 }
 
-/// 清理旧版本（wdf3 及更早）遗留的 `.icache` 文件，触发升级后自动按新算法重建并避免占用额外磁盘。
+/// 清理旧版本遗留的 `.icache` 文件，触发升级后自动按新算法重建并避免占用额外磁盘。
 fn cleanup_legacy_cache(cache_dir: &Path) {
     let Ok(rd) = std::fs::read_dir(cache_dir) else { return };
+    let current_prefix = format!("{ICON_CACHE_VERSION}_");
     for ent in rd.flatten() {
         let p = ent.path();
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
-        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("icache")) && !name.starts_with("wdf4_") {
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("icache"))
+            && !name.starts_with(&current_prefix)
+        {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -1940,8 +1945,8 @@ pub fn normalize_and_premultiply(px: Vec<u8>, w: u32, h: u32, target: u32) -> (V
         let card_rad = (card_sz * 0.22).max(4.0);
         let card_hw = card_sz * 0.5 - card_rad;
         let card_hh = card_sz * 0.5 - card_rad;
-        // 与 WinLaunchpad 一致将暗色图标缩放到卡片边长的 62% 并居中留白
-        let inner_fit = card_sz * 0.62;
+        // 暗色主体最长边占卡片的 68%，减少四周留白并保留圆角处的间距。
+        let inner_fit = card_sz * 0.68;
         let iscale = (inner_fit / cw).min(inner_fit / ch);
         let dw_i = (cw * iscale).round().clamp(1.0, target as f32) as i32;
         let dh_i = (ch * iscale).round().clamp(1.0, target as f32) as i32;
@@ -2203,7 +2208,7 @@ mod tests {
             IconWorker::cache_path(dir.path(), path, DOCK_ICON_SRC_SIZE)
         );
         // 模拟缓存写坏后再次请求，工作进程应覆盖旧文件并恢复真实图标。
-        std::fs::write(&cache_path, b"WDF4").unwrap();
+        std::fs::write(&cache_path, ICON_CACHE_MAGIC).unwrap();
         let request = dir.path().join("request");
         std::fs::write(&request, format!("{key}\t{DOCK_ICON_SRC_SIZE}\t{}\n", cache_path.display())).unwrap();
         worker_extract_from_file(&request);
@@ -2247,14 +2252,15 @@ mod tests {
     #[test]
     fn dark_monochrome_transparent_icon_gets_light_card_backdrop() {
         // 模拟 ChatGPT / Seer 类纯黑线稿透明图标（中心画黑色环形，其余全透明）
-        let sz = 64u32;
+        let sz = DOCK_ICON_SRC_SIZE;
+        let src_center = (sz as f32 - 1.0) * 0.5;
         let mut px = vec![0u8; (sz * sz * 4) as usize];
         for y in 0..sz {
             for x in 0..sz {
-                let dx = x as f32 - 31.5;
-                let dy = y as f32 - 31.5;
+                let dx = x as f32 - src_center;
+                let dy = y as f32 - src_center;
                 let dist = (dx * dx + dy * dy).sqrt();
-                if (12.0..=20.0).contains(&dist) {
+                if (24.0..=40.0).contains(&dist) {
                     let i = ((y * sz + x) * 4) as usize;
                     px[i] = 20;
                     px[i + 1] = 20;
@@ -2263,12 +2269,23 @@ mod tests {
                 }
             }
         }
-        let (out, w, h) = normalize_and_premultiply(px, sz, sz, 64);
-        assert_eq!((w, h), (64, 64));
+        let (out, w, h) = normalize_and_premultiply(px, sz, sz, sz);
+        assert_eq!((w, h), (sz, sz));
         // 卡片中心透明镂空处应已被衬上柔和浅乳白底色，在深色 Dock 上清晰可见
-        let center = ((32 * 64 + 32) * 4) as usize;
+        let middle_row = (h / 2 * w * 4) as usize;
+        let center = middle_row + (w / 2 * 4) as usize;
         assert!(out[center + 3] > 240);
         assert!(out[center + 2] > 220 && out[center + 1] > 220 && out[center] > 220);
+        // 从中心行实测主体和卡片的像素宽度，容许重采样保留的抗锯齿边缘。
+        let row = &out[middle_row..middle_row + (w * 4) as usize];
+        let card_width = row.chunks_exact(4).filter(|p| p[3] >= 128).count();
+        let mut dark_x = row.chunks_exact(4)
+            .enumerate()
+            .filter_map(|(x, p)| (p[3] >= 240 && p[0] < 128).then_some(x));
+        let first = dark_x.next().expect("卡片上应有暗色主体");
+        let last = dark_x.next_back().expect("暗色主体应跨越多个像素");
+        let ratio = (last - first + 1) as f32 / card_width as f32;
+        assert!((0.65..=0.70).contains(&ratio), "实测主体比例为 {ratio:.2}");
     }
 
     #[test]
@@ -2510,16 +2527,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let legacy2 = dir.path().join("wdf2_1111_128.icache");
         let legacy3 = dir.path().join("wdf3_2222_128.icache");
-        let current = dir.path().join("wdf4_3333_128.icache");
+        let legacy4 = dir.path().join("wdf4_3333_128.icache");
+        let current = IconWorker::cache_path(dir.path(), "current", DOCK_ICON_SRC_SIZE);
         let other = dir.path().join("keep.txt");
         std::fs::write(&legacy2, b"old2").unwrap();
         std::fs::write(&legacy3, b"old3").unwrap();
-        std::fs::write(&current, b"new4").unwrap();
+        std::fs::write(&legacy4, b"old4").unwrap();
+        std::fs::write(&current, b"current").unwrap();
         std::fs::write(&other, b"keep").unwrap();
 
         cleanup_legacy_cache(dir.path());
         assert!(!legacy2.exists());
         assert!(!legacy3.exists());
+        assert!(!legacy4.exists());
         assert!(current.exists());
         assert!(other.exists());
     }
