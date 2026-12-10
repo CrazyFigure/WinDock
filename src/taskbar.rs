@@ -9,10 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, BOOL, COLORREF, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, GetWindowRgnBox, MonitorFromWindow, SetWindowRgn, HRGN,
-    MONITOR_DEFAULTTONULL, NULLREGION, SIMPLEREGION,
+    CreateRectRgn, DeleteObject, GetWindowRgnBox, MonitorFromWindow, RedrawWindow, SetWindowRgn,
+    HRGN, MONITOR_DEFAULTTONULL, NULLREGION, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, SIMPLEREGION,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
@@ -27,9 +29,11 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, ABS_AUTOHIDE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
-    ShowWindowAsync, EVENT_OBJECT_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
+    FindWindowW, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindow, IsWindowVisible, PostMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindowAsync, EVENT_OBJECT_SHOW, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNA, WINDOW_EX_STYLE, WS_EX_LAYERED,
 };
 
 use crate::config::Store;
@@ -73,7 +77,7 @@ pub struct RecoveryRecord {
     #[serde(default = "legacy_restore_autohide")]
     restore_autohide: bool,
     pub hidden_hwnds: Vec<isize>,
-    /// 由 WinDock 设置为空绘制区域的副屏任务栏，退出或崩溃时需要撤销。
+    /// 记录 WinDock 接管的副屏绘制区域和分层样式，供退出或崩溃时恢复。
     #[serde(default)]
     secondary_clips: Vec<SecondaryClip>,
     pub hidden_at_unix: u64,
@@ -81,11 +85,15 @@ pub struct RecoveryRecord {
     pub abnormal_pause: bool,
 }
 
-/// 只接管原先使用默认区域或完整矩形的副屏任务栏，记录原样供守护进程恢复。
+/// 保存副屏任务栏可恢复的原始区域，以及 WinDock 是否拥有新增的分层样式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SecondaryClip {
     hwnd: isize,
     full_region: bool,
+    #[serde(default)]
+    preserve_region: bool,
+    #[serde(default)]
+    added_layer: bool,
 }
 
 /// 兼容尚未区分局部接管和全局自动隐藏的恢复记录。
@@ -320,20 +328,100 @@ fn full_window_region(hwnd: HWND) -> Option<RECT> {
     Some(RECT { left: 0, top: 0, right: bounds.right - bounds.left, bottom: bounds.bottom - bounds.top })
 }
 
+/// Explorer 有时用完整矩形表示无裁剪。更复杂的原生区域留给 Explorer 管理。
+fn unclipped_region(hwnd: HWND) -> Option<bool> {
+    let mut bounds = RECT::default();
+    let kind = unsafe { GetWindowRgnBox(hwnd, &mut bounds) };
+    let full_region = kind == SIMPLEREGION && full_window_region(hwnd) == Some(bounds);
+    (kind.0 == 0 || full_region).then_some(full_region)
+}
+
+/// 扩展样式可以合法地为零，用 LastError 区分零值和调用失败。
+fn window_ex_style(hwnd: HWND) -> Option<WINDOW_EX_STYLE> {
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        (style != 0 || GetLastError() == ERROR_SUCCESS).then_some(WINDOW_EX_STYLE(style as u32))
+    }
+}
+
+fn set_window_ex_style(hwnd: HWND, style: WINDOW_EX_STYLE) -> bool {
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style.0 as isize) != 0 || GetLastError() == ERROR_SUCCESS
+    }
+}
+
+fn window_layer_alpha(hwnd: HWND) -> Option<u8> {
+    let mut alpha = 0;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+        .ok()
+        .filter(|_| flags.contains(LWA_ALPHA))
+        .map(|_| alpha)
+}
+
+/// 任务栏区域会被 Explorer 重设。窗口的全局透明度独立于区域和显示状态。
+fn set_secondary_transparent(hwnd: HWND, hidden: bool) -> bool {
+    let Some(style) = window_ex_style(hwnd) else { return false };
+    let layered = style.contains(WS_EX_LAYERED);
+    if (hidden && layered && window_layer_alpha(hwnd) == Some(0)) || (!hidden && !layered) {
+        return true;
+    }
+    // 修改跨进程窗口样式前先确认 Explorer 仍可处理消息。
+    if !crate::win32::window_responsive(hwnd, 80) {
+        return false;
+    }
+    if !hidden {
+        if !set_window_ex_style(hwnd, WINDOW_EX_STYLE(style.0 & !WS_EX_LAYERED.0)) {
+            return false;
+        }
+        // 退出分层后请 Explorer 重新绘制原生窗口及其子窗口，保留当前其他扩展样式。
+        unsafe { let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN); }
+        return true;
+    }
+    if !layered && !set_window_ex_style(hwnd, style | WS_EX_LAYERED) {
+        return false;
+    }
+    if unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) }.is_ok() {
+        return true;
+    }
+    // 设置透明度失败时撤销新增样式，后续保持原来的区域遮蔽。
+    let _ = set_secondary_transparent(hwnd, false);
+    false
+}
+
 impl SecondaryClip {
-    /// Explorer 可能给副屏任务栏设置一个覆盖整个窗口的矩形，这与无裁剪等价，但需按原类型还原。
+    /// 原本采用分层样式的窗口保留 Explorer 自己的透明度设置。
     fn from_window(hwnd: HWND) -> Option<Self> {
-        let mut bounds = RECT::default();
-        let kind = unsafe { GetWindowRgnBox(hwnd, &mut bounds) };
-        let full_region = kind == SIMPLEREGION && full_window_region(hwnd) == Some(bounds);
-        (kind.0 == 0 || full_region).then_some(Self { hwnd: hwnd.0 as isize, full_region })
+        let region = unclipped_region(hwnd);
+        let added_layer = window_ex_style(hwnd).is_some_and(|style| !style.contains(WS_EX_LAYERED));
+        (region.is_some() || added_layer).then_some(Self {
+            hwnd: hwnd.0 as isize,
+            full_region: region.unwrap_or(false),
+            preserve_region: region.is_none(),
+            added_layer,
+        })
     }
 
-    /// 即使 Explorer 临时把任务栏设成可见，空绘制区域也会挡住回弹帧和原生任务栏的鼠标命中。
+    /// 先设透明度再维护窗口区域。恢复时先还原区域，最后恢复正常绘制。
     fn apply(self, clip: bool) -> bool {
         let hwnd = HWND(self.hwnd as *mut _);
+        if clip {
+            let transparent = self.added_layer && set_secondary_transparent(hwnd, true);
+            let clipped = !self.preserve_region && self.apply_region(true);
+            transparent || clipped
+        } else {
+            let region_restored = self.preserve_region || self.apply_region(false);
+            let layer_restored = !self.added_layer || set_secondary_transparent(hwnd, false);
+            region_restored && layer_restored
+        }
+    }
+
+    fn apply_region(self, clip: bool) -> bool {
+        let hwnd = HWND(self.hwnd as *mut _);
         let kind = unsafe { GetWindowRgnBox(hwnd, &mut RECT::default()) };
-        if (clip && (kind == NULLREGION || Self::from_window(hwnd).is_none()))
+        if (clip && (kind == NULLREGION || unclipped_region(hwnd).is_none()))
             || (!clip && kind != NULLREGION)
         {
             return true;
@@ -613,7 +701,7 @@ impl TaskbarController {
             hidden_at_unix: now_unix(),
             abnormal_pause: false,
         };
-        // 先落盘新旧所有权并集。交接中途退出时，守护进程仍能恢复两批窗口和全局设置。
+        // 先落盘新旧所有权并集，守护进程可以恢复区域、分层样式和全局设置。
         record.hidden_hwnds.extend_from_slice(&old_bars);
         record.hidden_hwnds.sort_unstable();
         record.hidden_hwnds.dedup();
@@ -628,6 +716,10 @@ impl TaskbarController {
         HIDE_REFUSED_LOGGED.store(false, Ordering::SeqCst);
         HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&wanted);
         self.end_tray_peek();
+        for clip in &clipped {
+            // Explorer 切换自动隐藏时会重绘任务栏，先设透明度挡住接管时的窗口重绘。
+            clip.apply(true);
+        }
         if use_autohide {
             set_autohide(true);
         } else if had_autohide {
@@ -635,9 +727,7 @@ impl TaskbarController {
         }
         let mut clips_released = true;
         for clip in &record.secondary_clips {
-            if clipped.contains(clip) {
-                clip.apply(true);
-            } else if bars.contains(&HWND(clip.hwnd as *mut _)) {
+            if !clipped.contains(clip) && bars.contains(&HWND(clip.hwnd as *mut _)) {
                 clips_released &= clip.apply(false);
             }
         }
@@ -825,6 +915,37 @@ mod tests {
         }"#).unwrap();
         assert!(record.restore_autohide);
         assert!(record.secondary_clips.is_empty());
+        let clip: SecondaryClip = serde_json::from_str(r#"{"hwnd":56,"full_region":true}"#).unwrap();
+        assert!(!clip.added_layer);
+        assert!(!clip.preserve_region);
+    }
+
+    #[test]
+    fn secondary_transparency_survives_an_explorer_region_reset_and_is_reversible() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+        // 用自己的窗口模拟 Explorer 改回区域，单元测试不接管真实任务栏。
+        let window = TestWindow(unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP,
+                -32000, -32000, 64, 24, None, None, crate::win32::hinstance(), None).unwrap()
+        });
+        let before = window_ex_style(window.0).unwrap();
+        let clip = SecondaryClip::from_window(window.0).unwrap();
+        assert!(clip.added_layer);
+        assert!(clip.apply(true));
+        assert_eq!(unsafe { GetWindowRgnBox(window.0, &mut RECT::default()) }, NULLREGION);
+        assert_ne!(unsafe { SetWindowRgn(window.0, HRGN::default(), true) }, 0);
+        assert_eq!(window_layer_alpha(window.0), Some(0));
+        assert!(clip.apply(false));
+        assert_eq!(window_ex_style(window.0), Some(before));
+        assert_eq!(unclipped_region(window.0), Some(false));
     }
 
     #[test]

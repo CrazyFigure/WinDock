@@ -133,7 +133,7 @@ WinDock 是一款面向 Windows 11 的轻量原生桌面工具，使用 **Rust +
 
 1. **安全前置门禁**：主进程必须先完成顶部栏/Dock 窗口创建、守护进程握手与恢复记录落盘（`taskbar_recovery.json`，记录 Explorer PID、各屏任务栏原始可见性、系统原始 `ABS_AUTOHIDE` 状态），确认至少存在一个可见桌面入口和有效紧急快捷键后，才执行任务栏隐藏。
 2. **多屏任务栏枚举与身份校验**：枚举当前桌面所有 `Shell_TrayWnd`（主屏）和 `Shell_SecondaryTrayWnd`（副屏），校验其归属进程确为本会话 `explorer.exe`。只接管存在 WinDock 入口的屏幕，显示器及 Explorer 变化后重新核对。
-3. **防 Explorer 自动回弹**：注册进程外 `SetWinEventHook(EVENT_OBJECT_SHOW)` 监听已接管的任务栏，通过 `ShowWindowAsync(hwnd, SW_HIDE)` 收回回弹窗口。接管副屏时设置空绘制区域，临时显示或交还时恢复原区域。
+3. **防 Explorer 自动回弹**：注册进程外 `SetWinEventHook(EVENT_OBJECT_SHOW)` 监听已接管的任务栏，通过 `ShowWindowAsync(hwnd, SW_HIDE)` 收回回弹窗口。副屏使用独立于绘制区域的全透明分层样式挡住 Explorer 重设窗口区域时的回弹帧，保留空绘制区域兜底。临时显示、退出或异常恢复时撤销 WinDock 新增的分层样式和区域。
 4. **底部 48px 工作区死区消除**：
    - 只有所有屏幕都由 WinDock 接管时，才按设置切换 Windows 全局任务栏自动隐藏，使最大化窗口延伸至屏幕底部。交还任一屏或退出时恢复原自动隐藏状态。
    - **P0 原型必测项**：在 Windows 11 23H2 与 24H2 实机分别验证 `ABM_SETSTATE(ABS_AUTOHIDE)` + `SW_HIDE` 组合对工作区、`Win` 键开始菜单、`Alt+Tab` 与恢复一致性的表现。
