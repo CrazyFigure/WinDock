@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 
 use super::App;
 use crate::config::Config;
-use crate::settings::Page;
 use crate::update::{self, prompt::Prompt, CheckResult, UpdateBundle, WorkerEvent};
 
-// 首次检测保留启动缓冲，常驻运行时参照 WinLaunchpad 每 4 小时复查。
-const STARTUP_DELAY: Duration = Duration::from_secs(30);
+// 与 WinLaunchpad 一样，启动后等 10 秒首次检测，常驻运行时每 4 小时复查。
+const STARTUP_DELAY: Duration = Duration::from_secs(10);
 const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// 只有自动检查的可用结果会触发提醒。
@@ -100,6 +99,9 @@ impl App {
             self.on_update_result(result);
         } else if let Some(progress) = progress {
             self.update.progress = Some(progress);
+            if let Some(prompt) = &mut self.update.prompt {
+                prompt.show_status(format!("正在下载 {}%", progress / 100), true, false);
+            }
             self.invalidate_update_settings();
         }
         if !self.exiting
@@ -128,11 +130,7 @@ impl App {
         }
         self.update.close_prompt();
         if self.update.bundle.is_some() {
-            // 有可用版本时优先执行用户操作，丢弃可能还在途的自动检查结果。
-            self.update.worker = None;
-            self.update.activity = Activity::Idle;
-            self.update.next_check = Instant::now() + CHECK_INTERVAL;
-            self.install_available_update();
+            self.start_available_update();
         } else if self.update.activity == Activity::AutomaticCheck {
             self.update.activity = Activity::ManualCheck;
             self.show_update_status("正在检测新版本", false);
@@ -140,6 +138,14 @@ impl App {
             self.show_update_status("正在检测新版本", false);
             self.start_update_check(Activity::ManualCheck);
         }
+    }
+
+    /// 设置页与后台更新页共用下载和安装入口，用户确认后让在途的自动检查结果失效。
+    fn start_available_update(&mut self) {
+        self.update.worker = None;
+        self.update.activity = Activity::Idle;
+        self.update.next_check = Instant::now() + CHECK_INTERVAL;
+        self.install_available_update();
     }
 
     /// 用户确认后开始下载验签，已有验签文件时直接启动安装协调器。
@@ -152,14 +158,14 @@ impl App {
                 Ok(()) => self.quit(),
                 Err(err) => {
                     crate::log::log(&format!("启动更新失败：{err}"));
-                    self.show_update_status("更新启动失败，可稍后重试", true);
+                    self.show_install_status("更新启动失败，可稍后重试", false, true);
                 }
             }
             return;
         }
         let bundle = bundle.clone();
         self.update.activity = Activity::Downloading;
-        self.show_update_status("正在下载并验证签名", false);
+        self.show_install_status("正在下载并验证签名", true, false);
         match update::spawn_download(bundle) {
             Ok(worker) => self.update.worker = Some(worker),
             Err(err) => {
@@ -173,10 +179,10 @@ impl App {
         let Some(install) = self.update.prompt.as_mut().and_then(Prompt::take_response) else {
             return;
         };
-        self.update.close_prompt();
-        if install && self.config.general.auto_check_update {
-            self.open_settings(Some(Page::About));
-            self.request_update();
+        if !install {
+            self.update.close_prompt();
+        } else if self.config.general.auto_check_update && !self.update.busy() {
+            self.start_available_update();
         }
     }
 
@@ -189,12 +195,12 @@ impl App {
             Activity::Downloading => match result {
                 CheckResult::Available(bundle) => {
                     self.update.bundle = Some(bundle);
-                    self.show_update_status("正在安装更新并重启", false);
+                    self.show_install_status("正在安装更新并重启", true, false);
                     self.install_available_update();
                 }
                 CheckResult::Failed(err) => {
                     crate::log::log(&format!("下载更新失败：{err}"));
-                    self.show_update_status("下载失败，可稍后重试", true);
+                    self.show_install_status("下载失败，可稍后重试", false, true);
                 }
                 CheckResult::Latest => {}
             },
@@ -223,6 +229,9 @@ impl App {
                     &format!("发现新版本 v{version} · {}", bundle.channel.name()),
                     false,
                 );
+                if automatic {
+                    crate::log::log(&format!("自动检测更新：发现 v{version}"));
+                }
                 if automatic && !self.update.prompted_versions.contains(&version) {
                     self.update.close_prompt();
                     match Prompt::open(self.hwnd, &self.config.appearance, &bundle) {
@@ -239,6 +248,9 @@ impl App {
                 self.update.bundle = None;
                 self.update.close_prompt();
                 self.show_update_status("当前已是最新版本", false);
+                if automatic {
+                    crate::log::log("自动检测更新：当前已是最新版本");
+                }
             }
             CheckResult::Failed(err) => {
                 crate::log::log(&format!("检查更新失败：{err}"));
@@ -246,6 +258,14 @@ impl App {
                     self.show_update_status("检测失败，请检查网络后重试", true);
                 }
             }
+        }
+    }
+
+    /// 更新页和设置页都显示安装状态，下载出错后可从任一入口重试。
+    fn show_install_status(&mut self, status: &str, working: bool, failed: bool) {
+        self.show_update_status(status, failed);
+        if let Some(prompt) = &mut self.update.prompt {
+            prompt.show_status(status.into(), working, failed);
         }
     }
 
