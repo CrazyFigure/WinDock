@@ -976,7 +976,7 @@ impl Dlg {
                     ScrollBarKind::DockList => (app.dock_items.items.len(), DOCK_VISIBLE, self.dock_scroll),
                     ScrollBarKind::TrayList => (tray_items(app).len(), TRAY_VISIBLE, self.tray_scroll),
                     ScrollBarKind::ExcludeList => (
-                        app.config.topbar.adaptive_color_exclude.len(),
+                        self.program_list(&app.config).len(),
                         EXCLUDE_VISIBLE,
                         self.exclude_scroll,
                     ),
@@ -1376,7 +1376,7 @@ impl Dlg {
                 g.button = rc(right - self.px(12.0) - self.px(64.0), top, right - self.px(12.0), top + hh);
                 g.label.right = g.button.left - self.px(12.0);
                 let list = rc(row.left + self.px(8.0), hdr_b, right - self.px(8.0), row.bottom - self.px(8.0));
-                let n = cfg.topbar.adaptive_color_exclude.len();
+                let n = self.program_list(cfg).len();
                 let rows = self.list_rows(list, n, self.exclude_scroll, EXCLUDE_VISIBLE);
                 let btns = rows
                     .iter()
@@ -1483,7 +1483,7 @@ impl Dlg {
                     }
                     match &g.list {
                         Some((list, rows, btns)) => {
-                            if app.config.topbar.adaptive_color_exclude.len() > EXCLUDE_VISIBLE
+                            if self.program_list(&app.config).len() > EXCLUDE_VISIBLE
                                 && inside(&list_scrollbar_hit_rect(list, self.scale), x, y)
                             {
                                 return Hit::ScrollBar(ScrollBarKind::ExcludeList);
@@ -1677,6 +1677,7 @@ impl Dlg {
                 let pinned = tray_items(app).get(i).map(|t| cfg.topbar.pinned_tray_keys.iter().any(|k| *k == t.key)).unwrap_or(false);
                 (rect, if pinned { "已固定到顶部栏 · 点击收进折叠区".to_string() } else { "点击固定到顶部栏".to_string() })
             }
+            Hit::ExcludeAdd if self.page == Page::Dock => (g.button, "选择远控窗口使用的程序（按文件名匹配）".to_string()),
             Hit::ExcludeAdd => (g.button, "选择不参与最大化取色的程序（按文件名匹配）".to_string()),
             Hit::ExcludeRemove(i) => {
                 let rect = g.list.as_ref().map(|(_, _, b)| in_list(b, i, self.exclude_scroll)).unwrap_or(g.row);
@@ -1867,11 +1868,12 @@ impl Dlg {
                 }
             }
             Hit::ExcludeAdd => {
-                let files = pick_files(self.hwnd, "程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*", "选择不参与取色的程序");
+                let title = if self.page == Page::Dock { "选择远控程序" } else { "选择不参与取色的程序" };
+                let files = pick_files(self.hwnd, "程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*", title);
                 let mut changed = false;
                 for f in files {
                     if let Some(n) = std::path::Path::new(&f).file_name().map(|n| n.to_string_lossy().to_lowercase()) {
-                        let ex = &mut app.config.topbar.adaptive_color_exclude;
+                        let ex = self.program_list_mut(&mut app.config);
                         if !ex.contains(&n) {
                             ex.push(n);
                             changed = true;
@@ -1879,14 +1881,16 @@ impl Dlg {
                     }
                 }
                 if changed {
+                    // 默认名单超过一屏，添加后直接显示新条目。
+                    self.exclude_scroll = self.program_list(&app.config).len().saturating_sub(EXCLUDE_VISIBLE);
                     self.commit(app, false, true);
                 }
             }
             Hit::ExcludeRemove(i) => {
-                if i < app.config.topbar.adaptive_color_exclude.len() {
-                    app.config.topbar.adaptive_color_exclude.remove(i);
+                if i < self.program_list(&app.config).len() {
+                    self.program_list_mut(&mut app.config).remove(i);
                     self.exclude_scroll = self.exclude_scroll.min(
-                        app.config.topbar.adaptive_color_exclude.len().saturating_sub(EXCLUDE_VISIBLE),
+                        self.program_list(&app.config).len().saturating_sub(EXCLUDE_VISIBLE),
                     );
                     self.commit(app, false, true);
                 }
@@ -1943,6 +1947,21 @@ impl Dlg {
         app.set_dock_items(di);
     }
 
+    /// 两个页面共用程序名单控件，读写始终指向当前页的配置。
+    fn program_list<'a>(&self, cfg: &'a Config) -> &'a [String] {
+        match self.page {
+            Page::Dock => &cfg.dock.remote_apps,
+            _ => &cfg.topbar.adaptive_color_exclude,
+        }
+    }
+
+    fn program_list_mut<'a>(&self, cfg: &'a mut Config) -> &'a mut Vec<String> {
+        match self.page {
+            Page::Dock => &mut cfg.dock.remote_apps,
+            _ => &mut cfg.topbar.adaptive_color_exclude,
+        }
+    }
+
     fn reset_page(&mut self, app: &mut App) {
         let def = Config::default();
         let snapshot = |c: &Config| (c.dock.display_mode.clone(), c.topbar.display_mode.clone(), c.dock.enabled, c.topbar.enabled);
@@ -1958,8 +1977,9 @@ impl Dlg {
                 _ => {}
             }
         }
-        if self.page == Page::Topbar {
-            app.config.topbar.adaptive_color_exclude = def.topbar.adaptive_color_exclude;
+        if matches!(self.page, Page::Dock | Page::Topbar) {
+            *self.program_list_mut(&mut app.config) = self.program_list(&def).to_vec();
+            self.exclude_scroll = 0;
         }
         if self.page == Page::General {
             app.sync_taskbar_setting();
@@ -2099,7 +2119,7 @@ fn render_surface(dlg: &mut Dlg, app: &App) -> Option<(HDC, i32, i32)> {
     dlg.dock_scroll = dlg.dock_scroll.min(app.dock_items.items.len().saturating_sub(DOCK_VISIBLE));
     dlg.tray_scroll = dlg.tray_scroll.min(tray_items(app).len().saturating_sub(TRAY_VISIBLE));
     dlg.exclude_scroll = dlg.exclude_scroll.min(
-        app.config.topbar.adaptive_color_exclude.len().saturating_sub(EXCLUDE_VISIBLE),
+        dlg.program_list(&app.config).len().saturating_sub(EXCLUDE_VISIBLE),
     );
     let mut l = dlg.layout(dc, app);
     if dlg.scroll > l.max_scroll {
@@ -2624,14 +2644,17 @@ fn paint_tray_list(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
 fn paint_exclude(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
     let s = dlg.scale;
     let p = &dlg.pal;
-    draw_text(dc, "不参与取色的应用", dlg.font_body, &g.label, p.text, TextAlign::Left, true, false);
+    let remote = dlg.page == Page::Dock;
+    let label = if remote { "远控应用" } else { "不参与取色的应用" };
+    draw_text(dc, label, dlg.font_body, &g.label, p.text, TextAlign::Left, true, false);
     draw_button(sf, dc, &g.button, "添加", dlg.font_sub, BtnStyle::Secondary, dlg.hover == Hit::ExcludeAdd, dlg.pressed == Hit::ExcludeAdd, s);
     focus_ring(dlg, sf, Hit::ExcludeAdd, g.button, s);
     let Some((list, rows, btns)) = &g.list else { return };
     sf.fill_rrect(list, 8.0 * s, p.input_bg);
-    let ex = &app.config.topbar.adaptive_color_exclude;
+    let ex = dlg.program_list(&app.config);
     if ex.is_empty() {
-        draw_text(dc, "未设置排除项：所有最大化窗口都会参与取色", dlg.font_sub, list, p.text_secondary, TextAlign::Center, false, false);
+        let empty = if remote { "未添加远控应用" } else { "未设置排除项：所有最大化窗口都会参与取色" };
+        draw_text(dc, empty, dlg.font_sub, list, p.text_secondary, TextAlign::Center, false, false);
         return;
     }
     with_gdi_clip(sf, dc, *list, |sf| {
@@ -2643,7 +2666,9 @@ fn paint_exclude(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
             let hit = Hit::ExcludeRemove(idx);
             let hov = dlg.hover == hit;
             let (cx, cy) = ((b.left + b.right) as f32 * 0.5, (b.top + b.bottom) as f32 * 0.5);
-            if hov {
+            if dlg.pressed == hit {
+                sf.fill_circle(cx, cy, 10.0 * s, rgb(0xFCA5A5, 0.7));
+            } else if hov {
                 sf.fill_circle(cx, cy, 10.0 * s, rgb(0xFEE2E2, if dlg.dark { 0.25 } else { 1.0 }));
             }
             let a = 3.4 * s;
@@ -3048,7 +3073,7 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 let total = match &dlg.rows[ri] {
                                     Row::DockList => app.dock_items.items.len(),
                                     Row::TrayList => tray_items(app).len(),
-                                    Row::Exclude => app.config.topbar.adaptive_color_exclude.len(),
+                                    Row::Exclude => dlg.program_list(&app.config).len(),
                                     _ => 0,
                                 };
                                 let cur = match &dlg.rows[ri] {
@@ -3328,6 +3353,20 @@ mod tests {
         it.target = r"C:\Users\me\Documents".into();
         assert_eq!(dock_kind_label(&it), "文件夹");
         assert_eq!(dock_label(&it), "Documents");
+    }
+
+    #[test]
+    fn remote_list_is_independent_of_color_exclusions() {
+        let mut cfg = Config::default();
+        let mut dlg = Dlg::new(std::ptr::null_mut(), 1.0, &cfg);
+        dlg.show_page(Page::Dock);
+        assert!(dlg.rows.contains(&Row::Exclude));
+        assert!(dlg.program_list(&cfg).iter().any(|n| n == "wujie.exe"));
+        dlg.program_list_mut(&mut cfg).clear();
+        dlg.show_page(Page::Topbar);
+        dlg.program_list_mut(&mut cfg).push("editor.exe".into());
+        assert!(cfg.dock.remote_apps.is_empty());
+        assert_eq!(cfg.topbar.adaptive_color_exclude, ["editor.exe"]);
     }
 
     #[test]

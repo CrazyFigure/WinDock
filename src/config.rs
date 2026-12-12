@@ -75,6 +75,8 @@ pub struct DockCfg {
     pub display_mode: String,
     /// smart_maximized | always | auto
     pub hide_mode: String,
+    /// 最大化或全屏时禁止本机栏和底边触发窗覆盖的应用，按程序文件名匹配。
+    pub remote_apps: Vec<String>,
     pub trigger_edge_px: i32,
     pub show_delay_ms: u32,
     pub hide_delay_ms: u32,
@@ -99,6 +101,12 @@ impl Default for DockCfg {
             enabled: true,
             display_mode: "all".into(),
             hide_mode: "smart_maximized".into(),
+            // 旧配置缺少此字段时使用默认名单，显式清空则保持为空。
+            remote_apps: [
+                "wujie.exe", "gameviewer.exe", "awesun.exe", "sunloginclient.exe",
+                "todesk.exe", "mstsc.exe", "msrdc.exe", "anydesk.exe",
+                "rustdesk.exe", "teamviewer.exe", "vncviewer.exe", "tvnviewer.exe",
+            ].into_iter().map(String::from).collect(),
             trigger_edge_px: 3,
             show_delay_ms: DEFAULT_SHOW_DELAY_MS,
             hide_delay_ms: 250,

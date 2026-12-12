@@ -60,6 +60,14 @@ pub struct MaximizedWindow {
     pub rect: RECT,
 }
 
+/// 只保留判断远控让位所需的窗口身份，不改变任务列表与取色规则。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoveringApp {
+    pub monitor: isize,
+    pub hwnd: isize,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MonitorState {
     pub foreground: isize,
@@ -78,11 +86,32 @@ pub struct MonitorState {
     pub maximized_windows: Vec<MaximizedWindow>,
     /// 覆盖其所在显示器的全屏窗口，供各个顶部栏独立让位。
     pub fullscreen_monitors: Vec<isize>,
+    /// 各屏最上层铺满工作区的程序，包含未列入任务切换器的远控会话窗。
+    pub covering_apps: Vec<CoveringApp>,
     pub fullscreen: bool,
     pub windows: Vec<WinInfo>,
 }
 
 impl MonitorState {
+    /// 使用程序文件名精确匹配，避免同名目录、网页标题或相似程序误触发。
+    pub fn remote_on(&self, hmon: isize, apps: &[String]) -> bool {
+        self.covering_apps.iter().any(|cover| {
+            cover.monitor == hmon && apps.iter().any(|app| cover.name.eq_ignore_ascii_case(app))
+        })
+    }
+
+    /// 顶栏沿用全屏让位开关，同时支持名单中的最大化窗口。
+    pub fn should_yield_bar(&self, mon: isize, apps: &[String]) -> bool {
+        self.is_monitor_fullscreen(mon) || self.remote_on(mon, apps)
+    }
+
+    /// 远控只接管所在屏幕。普通全屏及无边界信息的独占模式保留原有全局策略。
+    pub fn block_dock(&self, mon: isize, apps: &[String]) -> bool {
+        self.remote_on(mon, apps) || (self.fullscreen
+            && (self.fullscreen_monitors.is_empty()
+                || self.fullscreen_monitors.iter().any(|id| !self.remote_on(*id, apps))))
+    }
+
     /// 获取指定显示器最上层可见最大化窗口。
     pub fn maximized_on(&self, hmon: isize) -> Option<&MaximizedWindow> {
         self.maximized_windows.iter().find(|w| w.monitor == hmon)
@@ -131,6 +160,7 @@ static STATE: Mutex<MonitorState> = Mutex::new(MonitorState {
     maximized_rect: None,
     maximized_windows: Vec::new(),
     fullscreen_monitors: Vec::new(),
+    covering_apps: Vec::new(),
     fullscreen: false,
     windows: Vec::new(),
 });
@@ -1151,12 +1181,14 @@ fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
     }
 }
 
+#[derive(Default)]
 struct EnumScan {
     windows: Vec<WinInfo>,
     /// 同一轮多个窗口共用进程身份查询，下一轮可跟进新启动或重新挂载的进程。
     app_ids_by_pid: HashMap<u32, Option<String>>,
     maximized: Vec<MaximizedWindow>,
     fullscreen_monitors: Vec<isize>,
+    covering_apps: Vec<CoveringApp>,
     decided_monitors: Vec<isize>,
 }
 
@@ -1173,13 +1205,7 @@ unsafe fn is_live_foreground_candidate(hwnd: HWND) -> bool {
 pub fn refresh() -> bool {
     let prev = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut new_state = MonitorState::default();
-    let mut scan = EnumScan {
-        windows: Vec::new(),
-        app_ids_by_pid: HashMap::new(),
-        maximized: Vec::new(),
-        fullscreen_monitors: Vec::new(),
-        decided_monitors: Vec::new(),
-    };
+    let mut scan = EnumScan::default();
     unsafe {
         let fg = GetForegroundWindow();
         let mut fg_ext: Option<(HWND, String, MonitorInfo, RECT, WindowCoverage)> = None;
@@ -1245,6 +1271,18 @@ pub fn refresh() -> bool {
         let scan_ptr = &mut scan as *mut EnumScan as isize;
         let _ = EnumWindows(Some(enum_windows), LPARAM(scan_ptr));
 
+        // 某些会话窗采用特殊扩展样式，枚举时可能被当成辅助窗跳过。
+        // 前台确实铺满工作区时优先使用它的身份，避免透明覆盖层抢占匹配。
+        if let Some((hwnd, exe, mon, _, coverage)) = &fg_ext {
+            let id = mon.hmonitor.0 as isize;
+            if *coverage != WindowCoverage::None && is_live_foreground_candidate(*hwnd)
+                && !scan.covering_apps.iter().any(|cover| cover.hwnd == hwnd.0 as isize)
+            {
+                scan.covering_apps.retain(|cover| cover.monitor != id);
+                scan.record_cover(id, *hwnd, window_pid(*hwnd), exe);
+            }
+        }
+
         // 兜底：若前台最大化应用因特殊样式未被 enum_windows 计入，补充记录到对应显示器
         if let Some((fg_hwnd, exe_lower, mon, r, WindowCoverage::Maximized)) = fg_ext {
             let hmon = mon.hmonitor.0 as isize;
@@ -1280,6 +1318,7 @@ pub fn refresh() -> bool {
     }
     scan.windows.sort_by(|a, b| (a.hwnd.0 as isize).cmp(&(b.hwnd.0 as isize)));
     new_state.windows = scan.windows;
+    new_state.covering_apps = scan.covering_apps;
     new_state.maximized_windows = scan.maximized;
     scan.fullscreen_monitors.sort_unstable();
     new_state.fullscreen_monitors = scan.fullscreen_monitors;
@@ -1292,6 +1331,7 @@ pub fn refresh() -> bool {
             || cur.maximized_hwnd != new_state.maximized_hwnd
             || cur.maximized_exe != new_state.maximized_exe
             || cur.maximized_rect != new_state.maximized_rect
+            || cur.covering_apps != new_state.covering_apps
             || cur.maximized_windows != new_state.maximized_windows
             || cur.fullscreen_monitors != new_state.fullscreen_monitors
             || cur.fullscreen != new_state.fullscreen
@@ -1306,6 +1346,47 @@ pub fn refresh() -> bool {
         changed
     };
     changed
+}
+
+/// 某些高权限远控程序无法查询完整路径，仅在覆盖窗口缺少路径时从进程快照取文件名。
+fn covering_program(pid: u32, exe: &str) -> String {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    if !exe.is_empty() {
+        return exe.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+    }
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return String::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut name = String::new();
+        let mut next = Process32FirstW(snapshot, &mut entry);
+        while next.is_ok() {
+            if entry.th32ProcessID == pid {
+                name = from_wide(&entry.szExeFile).to_lowercase();
+                break;
+            }
+            next = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+        name
+    }
+}
+
+/// 按 Z 序保留每屏首个覆盖窗口。独立于任务列表，兼容有所有者、无标题的会话窗。
+impl EnumScan {
+    fn record_cover(&mut self, mon: isize, hwnd: HWND, pid: u32, exe: &str) {
+        if !self.covering_apps.iter().any(|cover| cover.monitor == mon) {
+            self.covering_apps.push(CoveringApp {
+                monitor: mon,
+                hwnd: hwnd.0 as isize,
+                name: covering_program(pid, exe),
+            });
+        }
+    }
 }
 
 unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1351,6 +1432,7 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
                         (style & WS_CAPTION.0) == WS_CAPTION.0,
                     ) {
                         WindowCoverage::Maximized => {
+                            scan.record_cover(hmon, hwnd, pid, &exe);
                             scan.maximized.push(MaximizedWindow {
                                 monitor: hmon,
                                 hwnd: hwnd.0 as isize,
@@ -1360,6 +1442,7 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
                             scan.decided_monitors.push(hmon);
                         }
                         WindowCoverage::Fullscreen => {
+                            scan.record_cover(hmon, hwnd, pid, &exe);
                             scan.fullscreen_monitors.push(hmon);
                             scan.decided_monitors.push(hmon);
                         }
@@ -1378,6 +1461,23 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
             display_name,
             minimized,
         });
+    } else if !is_our_window(&class) && !is_desktop_class(&class)
+        && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+        && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0
+        && !window_cloaked(hwnd)
+    {
+        // 只有真正铺满的特殊窗口才查询进程，不让远控工具条、悬浮球影响普通应用。
+        if let Some(mon) = monitor_of_window(hwnd) {
+            let id = mon.hmonitor.0 as isize;
+            if !scan.decided_monitors.contains(&id)
+                && !scan.covering_apps.iter().any(|cover| cover.monitor == id)
+                && classify_window_coverage(visible_window_rect(hwnd), mon.rect, mon.work,
+                    IsZoomed(hwnd).as_bool(), false) != WindowCoverage::None
+            {
+                let (pid, exe, _) = resolve_window_process(hwnd);
+                scan.record_cover(id, hwnd, pid, &exe);
+            }
+        }
     }
     BOOL::from(true)
 }
@@ -1555,6 +1655,69 @@ mod tests {
         assert!(is_transient_tray_or_popup_class("Xaml_WindowedPopupClass"));
         assert!(is_transient_tray_or_popup_class("#32768"));
         assert!(!is_transient_tray_or_popup_class("Chrome_WidgetWin_1"));
+    }
+
+    /// 用真实无标题工具窗验证会话识别，窗口全透明且不激活，不需要远控账号。
+    #[test]
+    fn borderless_session_yields_only_while_covering_work_area() {
+        let mon = crate::win32::primary_monitor().unwrap();
+        let work = mon.work;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("Static"), w!(""), WS_POPUP, work.left, work.top,
+                work.right - work.left, work.bottom - work.top,
+                None, None, crate::win32::hinstance(), None,
+            ).unwrap();
+            struct WindowGuard(HWND);
+            impl Drop for WindowGuard {
+                fn drop(&mut self) {
+                    unsafe { let _ = DestroyWindow(self.0); }
+                }
+            }
+            let _guard = WindowGuard(hwnd);
+            SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let scan_window = || {
+                let mut scan = EnumScan::default();
+                let _ = enum_windows(hwnd, LPARAM(&mut scan as *mut EnumScan as isize));
+                assert!(scan.windows.is_empty());
+                scan.covering_apps
+            };
+            let covers = scan_window();
+            assert_eq!(covers.len(), 1);
+            assert_eq!(covers[0].monitor, mon.hmonitor.0 as isize);
+            assert_eq!(covers[0].name, covering_program(std::process::id(), ""));
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(scan_window().is_empty());
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwnd, None, 0, 0, 200, 150, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+            assert!(scan_window().is_empty());
+        }
+    }
+
+    #[test]
+    fn remote_cover_is_local_and_reversible() {
+        let cfg: crate::config::DockCfg = serde_json::from_str("{}").unwrap();
+        let apps = &cfg.remote_apps;
+        let mut snap = MonitorState::default();
+        snap.covering_apps.push(CoveringApp {
+            monitor: 1, hwnd: 2, name: covering_program(0, r"C:\Software\wujie\bin\WuJie.exe"),
+        });
+        assert!(snap.block_dock(1, apps) && snap.should_yield_bar(1, apps));
+        assert!(!snap.block_dock(2, apps) && !snap.should_yield_bar(2, apps));
+        let empty: crate::config::DockCfg = serde_json::from_str(r#"{"remote_apps":[]}"#).unwrap();
+        assert!(!snap.block_dock(1, &empty.remote_apps));
+        snap.fullscreen = true;
+        snap.fullscreen_monitors.push(1);
+        assert!(!snap.block_dock(2, apps));
+        snap.fullscreen = false;
+        snap.fullscreen_monitors.clear();
+        snap.covering_apps[0].name = "other-wujie.exe".into();
+        assert!(!snap.block_dock(1, apps));
+        assert!(snap.block_dock(1, &["Other-Wujie.exe".into()]));
+        snap.covering_apps.clear();
+        assert!(!snap.block_dock(1, apps) && !snap.should_yield_bar(1, apps));
     }
 
     #[test]

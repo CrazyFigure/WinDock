@@ -25,7 +25,7 @@ pub enum Row {
     DockList,
     /// 托盘应用固定管理（Sub(row, 行号 + 10)）
     TrayList,
-    /// 最大化取色排除名单
+    /// 当前页的程序名单（远控避让或最大化取色排除）
     Exclude,
     /// 关于与更新
     About,
@@ -56,6 +56,9 @@ pub fn rows(page: Page) -> Vec<Row> {
             Row::Choice(Field::ShowDelay),
             Row::Choice(Field::HideDelay),
             Row::Choice(Field::BottomOffset),
+            Row::Section("远程控制"),
+            Row::Exclude,
+            Row::Info("应用最大化或全屏时隐藏所在屏幕的 Dock，触底也不会唤出。顶部菜单栏开启自动让位时一同隐藏。还原、最小化或关闭后恢复原设置。".into()),
             Row::Section("图标"),
             Row::Choice(Field::IconSize),
             Row::Choice(Field::IconGap),

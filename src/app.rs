@@ -1591,7 +1591,7 @@ impl App {
                     bar.wanted_visible = self.topbar_visible;
                     // 热插拔和启动时也先确认这一屏是否有全屏应用，避免先显示一帧顶栏。
                     bar.hidden_by_fullscreen = self.config.topbar.fullscreen_yield
-                        && self.snap.is_monitor_fullscreen(m.hmonitor.0 as isize);
+                        && self.snap.should_yield_bar(m.hmonitor.0 as isize, &self.config.dock.remote_apps);
                     bar.layout(&self.config.topbar);
                     bar.apply_wanted();
                     self.topbars.push(bar);
@@ -1742,7 +1742,12 @@ impl App {
     fn on_state_changed(&mut self) {
         let label = self.active_app_label();
         let fullscreen = self.snap.fullscreen;
-        if fullscreen {
+        // 仅远控会话前台时收起残留浮层，其他屏幕的菜单仍可正常操作。
+        let remote_active = self.snap.covering_apps.iter().any(|cover| {
+            cover.hwnd == self.snap.foreground
+                && self.snap.remote_on(cover.monitor, &self.config.dock.remote_apps)
+        });
+        if fullscreen || remote_active {
             self.close_popover_immediate();
             self.close_context_menu_immediate();
             self.close_panel_immediate();
@@ -1768,9 +1773,9 @@ impl App {
                 bar.status.ime_tip.clear();
             }
             bar.status.network = net_ok;
-            // 真正全屏时仅隐藏对应显示器的顶栏。最大化窗口继续使用 AppBar 预留的工作区。
+            // 远控和全屏只隐藏对应屏幕的顶栏，保留 AppBar 工作区以免触发远控窗口反复调整尺寸。
             bar.set_fullscreen_hidden(cfg.fullscreen_yield
-                && self.snap.is_monitor_fullscreen(bar.monitor.hmonitor.0 as isize));
+                && self.snap.should_yield_bar(bar.monitor.hmonitor.0 as isize, &self.config.dock.remote_apps));
             bar.layout(&self.config.topbar);
             invalidate(bar.hwnd);
         }
@@ -1832,13 +1837,16 @@ impl App {
             self.ensure_frame();
         }
         if !self.docks.is_empty() {
-            // 仅当存在自动隐藏/智能避让 Dock 状态需要推进时启动帧调度
+            // 同步所有屏幕的触发窗，再统一调度需要推进的显隐动画。
+            let mut visibility_changed = false;
             for i in 0..self.docks.len() {
-                let (want, _) = self.dock_state(i);
-                if self.docks[i].want_visible != want {
-                    self.ensure_frame();
-                    break;
-                }
+                // 已下沉的 Dock 进入远控时显示目标不变，仍须立即撤掉拦截鼠标的触发窗。
+                let (want, revealable) = self.dock_state(i);
+                self.docks[i].update_trigger(revealable && !want);
+                visibility_changed |= self.docks[i].want_visible != want;
+            }
+            if visibility_changed {
+                self.ensure_frame();
             }
             self.sync_dock_backdrops();
         }
@@ -2839,14 +2847,16 @@ impl App {
     fn dock_state(&self, i: usize) -> (bool, bool) {
         let Some(dock) = self.docks.get(i) else { return (false, false) };
         let cfg = &self.config.dock;
-        let base = self.dock_visible && cfg.enabled && !self.snap.fullscreen;
+        let mon = dock.monitor.hmonitor.0 as isize;
+        let base = self.dock_visible && cfg.enabled
+            && !self.snap.block_dock(mon, &cfg.remote_apps);
         if !base {
             return (false, false);
         }
         let hidden_by_mode = match cfg.hide_mode.as_str() {
             "always" => false,
             "auto" => true,
-            _ => self.snap.is_monitor_maximized(dock.monitor.hmonitor.0 as isize),
+            _ => self.snap.is_monitor_maximized(mon),
         };
         if !hidden_by_mode {
             return (true, false);
@@ -4639,7 +4649,11 @@ impl App {
         self.ensure_frame();
     }
 
-    pub fn dock_edge_hovered(&mut self, _hwnd: HWND) {
+    pub fn dock_edge_hovered(&mut self, hwnd: HWND) {
+        // 忽略关闭触发窗前已经排队的鼠标消息。
+        if !self.dock_index(hwnd).is_some_and(|i| self.dock_state(i).1) {
+            return;
+        }
         self.cancel_background_tray_refresh();
         if self.edge_since.is_none() {
             self.edge_since = Some(Instant::now());
