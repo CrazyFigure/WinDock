@@ -379,6 +379,8 @@ fn dominant_bgra_color(pixels: &[u32], min_count: usize) -> Option<Rgb> {
 /// Dock 液态玻璃背景条带（低分辨率双层预烘焙：柔焦主体层 + 边缘折射微锐层，严格控制常驻内存）。
 #[derive(Clone, Debug)]
 pub struct DockGlassStrip {
+    /// 可见态胶囊位置与外围采样点的原始 RGB。壁纸和隐藏首帧没有外围样本。
+    pub visible_samples: Option<(RECT, Vec<Rgb>)>,
     pub screen_rect: RECT,
     pub w: i32,
     pub h: i32,
@@ -389,6 +391,19 @@ pub struct DockGlassStrip {
 }
 
 impl DockGlassStrip {
+    /// 仅复用同一位置、同一组外围像素的结果，避免窗口命中测试波动改变整条玻璃。
+    pub fn same_visible_source(&self, other: &Self) -> bool {
+        let (Some((cap, old)), Some((next_cap, new))) = (&self.visible_samples, &other.visible_samples) else {
+            return false;
+        };
+        // 逐点与上次实际显示的背景比较，忽略 8 位通道的微小抖动，缓慢变化仍能累积触发更新。
+        const TOLERANCE: u8 = 4;
+        self.screen_rect == other.screen_rect && cap == next_cap && !old.is_empty() && old.len() == new.len()
+            && old.iter().zip(new).all(|(a, b)| {
+                a.r.abs_diff(b.r) <= TOLERANCE && a.g.abs_diff(b.g) <= TOLERANCE && a.b.abs_diff(b.b) <= TOLERANCE
+            })
+    }
+
     /// 目标网格尺寸（2× 降采样并封顶，单条带约 50~150 KB）。
     pub fn target_grid_size(rect: RECT) -> (usize, usize) {
         let rw = (rect.right - rect.left).max(16);
@@ -471,6 +486,7 @@ fn build_dock_glass_from_linear(
     }
 
     DockGlassStrip {
+        visible_samples: None,
         screen_rect,
         w: gw as i32,
         h: gh as i32,
@@ -519,7 +535,7 @@ enum BackdropCol {
     Occluded,
 }
 
-/// 纯网格背景重建：优先横向插值填补偶发遮挡缺口，仅在顶部完全被挡时用侧翼水平渐入，确保永不误混入桌面壁纸。
+/// 纯网格背景重建：优先横向插值填补偶发遮挡缺口，顶部缺乏连续样本时用侧翼水平渐入，确保永不误混入桌面壁纸。
 fn compose_window_backdrop_linear(
     gw: usize,
     gh: usize,
@@ -528,7 +544,7 @@ fn compose_window_backdrop_linear(
     right_flank: &[Option<[f32; 3]>],
     window_base_lin: [f32; 3],
 ) -> Vec<[f32; 3]> {
-    let mut resolved: Vec<Option<[f32; 3]>> = cols
+    let resolved: Vec<Option<[f32; 3]>> = cols
         .iter()
         .map(|&c| match c {
             BackdropCol::Window(lin) | BackdropCol::Desktop(lin) => Some(lin),
@@ -536,7 +552,8 @@ fn compose_window_backdrop_linear(
         })
         .collect();
 
-    let any_col = resolved.iter().any(Option::is_some);
+    // 单列命中不足以推断整条背景。至少需要相邻两列相互印证，才启用横向重建。
+    let has_span = resolved.windows(2).any(|pair| pair.iter().all(Option::is_some));
     let flank_edge_avg = |flank: &[Option<[f32; 3]>]| -> Option<[f32; 3]> {
         let mut acc = [0.0f32; 3];
         let mut cnt = 0.0f32;
@@ -552,7 +569,7 @@ fn compose_window_backdrop_linear(
     let right_avg = flank_edge_avg(right_flank);
 
     let mut grid = vec![window_base_lin; gw * gh];
-    if any_col {
+    if has_span {
         let filled: Vec<[f32; 3]> = (0..gw)
             .map(|gx| {
                 if let Some(c) = resolved[gx] {
@@ -633,7 +650,7 @@ fn compose_window_backdrop_linear(
             }
         }
     } else {
-        // 顶部全被上层浮窗/Tooltip 遮挡时：以 `window_base_lin` 铺底，再从左右侧翼宽幅平滑渐入
+        // 顶部没有连续可见区域时：以 `window_base_lin` 铺底，再从左右侧翼宽幅平滑渐入
         let reach = (gw / 2).max(10).min(gw);
         for gy in 0..gh {
             if let Some(edge_c) = left_flank.get(gy).copied().flatten() {
@@ -657,7 +674,6 @@ fn compose_window_backdrop_linear(
             }
         }
     }
-    let _ = &mut resolved;
     grid
 }
 
@@ -702,6 +718,10 @@ fn sample_visible_dock_strips(
             bottom: cap_screen.bottom.min(mon_rect.bottom),
         },
     ];
+    // 在 WindowFromPoint 过滤之前记录采样输入。GDI 的保留字节不表示颜色，不能参与比较。
+    // 两侧各约 11 列，上方 3 行，仅保存参与计算的点，不保存整张截图。
+    let mut samples = Vec::with_capacity(if need_glass { 22 * gh + 3 * gw } else { 0 });
+    let mut record = |p: u32| samples.push(Rgb::new((p >> 16) as u8, (p >> 8) as u8, p as u8));
     let mut flank_pixels = Vec::with_capacity(128);
     let mut left_rows = vec![None; gh];
     let mut right_rows = vec![None; gh];
@@ -717,8 +737,9 @@ fn sample_visible_dock_strips(
                 let step = (fw / 10).max(1);
                 let mut fx = step / 2;
                 while fx < fw {
+                    let p = f_buf[(fy * fw + fx) as usize];
+                    record(p);
                     if unsafe { point_belongs_to_any(roots, frect.left + fx, frect.top + fy) } {
-                        let p = f_buf[(fy * fw + fx) as usize];
                         if gy % 4 == 0 {
                             flank_pixels.push(p);
                         }
@@ -784,8 +805,11 @@ fn sample_visible_dock_strips(
                 let mut desk_hits = 0u8;
                 for &ay in &sample_rows {
                     let screen_y = above_rect.top + ay;
+                    let p = a_buf[(ay * aw + ax) as usize];
+                    if need_glass {
+                        record(p);
+                    }
                     if unsafe { point_belongs_to_any(roots, screen_x, screen_y) } {
-                        let p = a_buf[(ay * aw + ax) as usize];
                         if gx % 8 == 0 && ay == sample_rows[1] {
                             above_pixels.push(p);
                         }
@@ -862,7 +886,9 @@ fn sample_visible_dock_strips(
             &right_rows,
             window_base_lin,
         );
-        Some(build_dock_glass_from_linear(zone_rect, gw, gh, lin))
+        let mut strip = build_dock_glass_from_linear(zone_rect, gw, gh, lin);
+        strip.visible_samples = Some((cap_screen, samples));
+        Some(strip)
     } else {
         None
     };
@@ -2406,6 +2432,27 @@ mod tests {
         assert_eq!(live.w, 480);
         assert_eq!(live.h, 43);
         assert_eq!(live.blur_bgra.len(), (live.w * live.h) as usize);
+    }
+
+    #[test]
+    fn isolated_hit_cannot_replace_occluded_glass_gradient() {
+        // 前景窗下沿挡住上方采样区，左右仍能看到后方应用及阴影。
+        let (gw, gh) = (120, 32);
+        let mut cols = vec![BackdropCol::Occluded; gw];
+        let flank: Vec<_> = (0..gh).map(|y| Some([if y < 16 { 0.12 } else { 0.55 }; 3])).collect();
+        let render = |cols: &[BackdropCol]| {
+            let grid = compose_window_backdrop_linear(gw, gh, cols, &flank, &flank, [0.45; 3]);
+            build_dock_glass_from_linear(RECT::default(), gw, gh, grid)
+        };
+        let stable = render(&cols);
+        // 只有孤立列瞬时命中时，主体和折射层均不能切换到全宽横向插值。
+        cols[gw / 2] = BackdropCol::Window([0.38; 3]);
+        let transient = render(&cols);
+        assert!(stable.blur_bgra == transient.blur_bgra);
+        assert!(stable.refract_bgra == transient.refract_bgra);
+        // 连续区域真正露出后应重新采纳窗口色。
+        cols.fill(BackdropCol::Window([0.38; 3]));
+        assert!(stable.blur_bgra != render(&cols).blur_bgra);
     }
 
     #[test]

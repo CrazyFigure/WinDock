@@ -3719,6 +3719,7 @@ mod tests {
             }
         }
         let strip = crate::topbar::color_sync::DockGlassStrip {
+            visible_samples: None,
             screen_rect: RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 },
             w: sw,
             h: sh,

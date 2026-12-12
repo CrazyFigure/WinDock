@@ -1884,7 +1884,11 @@ impl App {
         let target = self
             .docks
             .iter()
-            .find(|d| (d.backdrop_dirty || (is_liquid && d.glass_dirty)) && d.window_visible && d.want_visible)
+            // 弹跳、悬停和显隐动画会改变采样范围，保留已有玻璃，待稳定后再更新。
+            .find(|d| {
+                (d.backdrop_dirty || (is_liquid && d.glass_dirty)) && d.window_visible && d.want_visible
+                    && (!is_liquid || d.glass_above_y_hint().is_some())
+            })
             .map(|d| {
                 (
                     d.monitor.hmonitor.0 as isize,
@@ -1936,21 +1940,22 @@ impl App {
         let (token, hmon, rgb, glass) =
             *unsafe { Box::from_raw(lparam as *mut (u64, isize, Option<Rgb>, Option<color_sync::DockGlassStrip>)) };
         let is_liquid = self.config.appearance.dock_material == "liquid_glass";
-        if token != self.dock_color_token || (self.config.appearance.theme != "system" && !is_liquid) {
+        if token != self.dock_color_token {
+            // 主题刷新时正在采样的旧任务已结束，继续处理仍待更新的显示器。
+            self.spawn_dock_backdrop_sample();
+            return;
+        }
+        if self.config.appearance.theme != "system" && !is_liquid {
             return;
         }
         let appearance = self.config.appearance.clone();
         let instant = self.config.topbar.color_transition_ms == 0 || appearance.reduce_motion;
-        let mut need_frame = false;
-        for d in &mut self.docks {
-            if d.monitor.hmonitor.0 as isize == hmon {
-                d.apply_backdrop_color(rgb, &appearance, instant);
-                d.apply_glass_strip(glass.clone(), &appearance);
-                need_frame |= d.dirty;
+        // 每个采样任务只属于一块显示器，直接移交条带，避免复制两层像素和外围样本。
+        if let Some(d) = self.docks.iter_mut().find(|d| d.monitor.hmonitor.0 as isize == hmon) {
+            d.apply_visible_backdrop(rgb, glass, &appearance, instant);
+            if d.dirty {
+                self.ensure_frame();
             }
-        }
-        if need_frame {
-            self.ensure_frame();
         }
         self.spawn_dock_backdrop_sample();
     }
@@ -5899,10 +5904,8 @@ impl App {
 
     /// 系统浅/深主题或壁纸变化时仅更新外观与重绘，不销毁重建 AppBar，彻底杜绝闪烁与画面抖动。
     pub fn on_theme_changed(&mut self) {
-        for d in &mut self.docks {
-            d.glass_strip = None;
-            d.glass_dirty = self.config.appearance.dock_material == "liquid_glass";
-        }
+        // 让旧采样失效，保留现有条带直至新背景到达，避免中途画出一帧纯色。
+        self.dock_color_token += 1;
         self.apply_config(false);
     }
 

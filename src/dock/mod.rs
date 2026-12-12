@@ -307,6 +307,10 @@ impl Dock {
         self.apply_backdrop_color(self.backdrop_rgb, appearance, true);
         self.backdrop_dirty = true;
         if appearance.dock_material == "liquid_glass" {
+            // 主题或壁纸切换后即使外围像素相同，也要按新设置重新取色。
+            if let Some(strip) = &mut self.glass_strip {
+                strip.visible_samples = None;
+            }
             self.glass_dirty = true;
         } else {
             // 切回经典磨砂后立即释放液态玻璃缓存，零多余常驻内存
@@ -314,6 +318,30 @@ impl Dock {
             self.glass_dirty = false;
         }
         self.dirty = true;
+    }
+
+    /// 异步结果必须匹配当前可见区域，主色与玻璃条带一起更新或一起复用。
+    pub fn apply_visible_backdrop(
+        &mut self, rgb: Option<Rgb>, glass: Option<DockGlassStrip>, appearance: &Appearance, instant: bool,
+    ) {
+        if appearance.dock_material == "liquid_glass" {
+            // 采样期间可能发生移屏、显隐或放大，旧位置的结果不能覆盖当前背景。
+            let Some(new) = glass.as_ref() else { return };
+            if !self.want_visible || self.glass_above_y_hint().is_none()
+                || new.screen_rect != self.glass_zone_rect()
+                || new.visible_samples.as_ref().is_some_and(|(cap, _)| *cap != self.capsule_screen_rect())
+            {
+                return;
+            }
+            // 外围像素不变时保留当前纹理与明暗极性，不重启动画。
+            if self.glass_strip.as_ref().is_some_and(|old| old.same_visible_source(new)) {
+                self.backdrop_dirty = false;
+                self.glass_dirty = false;
+                return;
+            }
+        }
+        self.apply_backdrop_color(rgb, appearance, instant);
+        self.apply_glass_strip(glass, appearance);
     }
 
     /// 刷新液态玻璃背景条带缓存（由后台/隐藏首帧采样回调写入）。
@@ -1528,6 +1556,60 @@ mod tests {
         assert!(!dock.drag.as_ref().unwrap().remove);
         assert!(dock.drag.as_ref().unwrap().target.is_some());
 
+        dock.destroy();
+    }
+
+    #[test]
+    fn visible_glass_reuses_static_source_and_rejects_stale_samples() {
+        let mon = crate::win32::primary_monitor().expect("需要主显示器");
+        let appearance = Appearance::default();
+        let mut dock = Dock::new(std::ptr::null_mut(), mon, &DockCfg::default(), &appearance).unwrap();
+        dock.want_visible = true;
+        dock.window_visible = true;
+        dock.show_t = 1.0;
+        let original = Rgb::new(199, 199, 199);
+        let mut strip = DockGlassStrip {
+            visible_samples: Some((dock.capsule_screen_rect(), vec![original])),
+            screen_rect: dock.glass_zone_rect(),
+            w: 1, h: 1,
+            blur_bgra: vec![0xFFC7C7C7],
+            refract_bgra: vec![0xFFC7C7C7],
+        };
+        let original = Some(original);
+        let changed = Some(Rgb::new(193, 193, 193));
+        dock.apply_visible_backdrop(original, Some(strip.clone()), &appearance, true);
+        dock.dirty = false;
+        dock.glass_dirty = true;
+        dock.backdrop_dirty = true;
+        // 命中结果改变但实际输入不变时，不能改写已经显示的颜色或触发重绘。
+        strip.blur_bgra[0] = 0xFFC1C1C1;
+        dock.apply_visible_backdrop(changed, Some(strip.clone()), &appearance, false);
+        assert_eq!(dock.backdrop_rgb, original);
+        assert_eq!(dock.glass_strip.as_ref().unwrap().blur_bgra[0], 0xFFC7C7C7);
+        assert!(!dock.dirty && !dock.glass_dirty && !dock.backdrop_dirty);
+
+        // 新像素只在区域一致且动画结束后生效。
+        strip.visible_samples.as_mut().unwrap().1[0].g -= 4;
+        dock.apply_visible_backdrop(changed, Some(strip.clone()), &appearance, true);
+        assert_eq!(dock.backdrop_rgb, original);
+        strip.visible_samples.as_mut().unwrap().1[0].g -= 1;
+        strip.screen_rect.left += 1;
+        dock.apply_visible_backdrop(changed, Some(strip.clone()), &appearance, true);
+        assert_eq!(dock.backdrop_rgb, original);
+        strip.screen_rect = dock.glass_zone_rect();
+        dock.bounce = Some((0, 0.2));
+        dock.apply_visible_backdrop(changed, Some(strip.clone()), &appearance, true);
+        assert_eq!(dock.backdrop_rgb, original);
+        dock.bounce = None;
+        dock.apply_visible_backdrop(changed, Some(strip.clone()), &appearance, true);
+        assert_eq!(dock.backdrop_rgb, changed);
+        assert_eq!(dock.glass_strip.as_ref().unwrap().blur_bgra[0], 0xFFC1C1C1);
+
+        // 外观刷新时保留条带，允许相同采样输入按新设置重算。
+        dock.apply_appearance(&appearance);
+        assert!(dock.glass_strip.as_ref().unwrap().visible_samples.is_none());
+        dock.apply_visible_backdrop(original, Some(strip), &appearance, true);
+        assert_eq!(dock.backdrop_rgb, original);
         dock.destroy();
     }
 
