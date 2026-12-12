@@ -339,7 +339,11 @@ fn dominant_bgra_color(pixels: &[u32], min_count: usize) -> Option<Rgb> {
         e.2 += g as u64;
         e.3 += b as u64;
     }
-    if let Some((_, &(cnt, sr, sg, sb))) = bins.iter().max_by_key(|(_, v)| v.0) {
+    // 阴影渐变常有多个并列最高频灰阶。仅采信唯一主色，并列时走下方截尾均值，
+    // 避免每次重建 HashMap 后由随机遍历顺序决定玻璃底色与明暗极性。
+    let peak = bins.values().map(|v| v.0).max()?;
+    let mut winners = bins.values().filter(|v| v.0 == peak);
+    if let (Some(&(cnt, sr, sg, sb)), None) = (winners.next(), winners.next()) {
         if cnt as usize >= (min_count / 2).max(1) && (cnt as usize * 3 >= pixels.len() || cnt >= 12) {
             return Some(Rgb::new(
                 (sr / cnt as u64) as u8,
@@ -359,7 +363,7 @@ fn dominant_bgra_color(pixels: &[u32], min_count: usize) -> Option<Rgb> {
             (luma_fast, r, g, b)
         })
         .collect();
-    sorted.sort_unstable_by_key(|v| v.0);
+    sorted.sort_unstable();
     let trim = sorted.len() / 5;
     let mid = &sorted[trim..sorted.len().saturating_sub(trim).max(trim + 1)];
     let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
@@ -1064,13 +1068,16 @@ impl DesktopTopbarBackdrop {
                 let p10 = self.strip_bgra[row0 + x1];
                 let p01 = self.strip_bgra[row1 + x0];
                 let p11 = self.strip_bgra[row1 + x1];
-                let w00 = (wx0 * wy0) >> 8;
-                let w10 = (wx1 * wy0) >> 8;
-                let w01 = (wx0 * wy1) >> 8;
-                let w11 = (wx1 * wy1) >> 8;
-                let b = (((p00 & 0xFF) * w00 + (p10 & 0xFF) * w10 + (p01 & 0xFF) * w01 + (p11 & 0xFF) * w11 + 128) >> 8).min(255);
-                let g = ((((p00 >> 8) & 0xFF) * w00 + ((p10 >> 8) & 0xFF) * w10 + ((p01 >> 8) & 0xFF) * w01 + ((p11 >> 8) & 0xFF) * w11 + 128) >> 8).min(255);
-                let r = ((((p00 >> 16) & 0xFF) * w00 + ((p10 >> 16) & 0xFF) * w10 + ((p01 >> 16) & 0xFF) * w01 + ((p11 >> 16) & 0xFF) * w11 + 128) >> 8).min(255);
+                // 保留完整的双线性权重，最后统一舍入，避免纯色壁纸缩放后出现暗纹。
+                let w00 = wx0 * wy0;
+                let w10 = wx1 * wy0;
+                let w01 = wx0 * wy1;
+                let w11 = wx1 * wy1;
+                let channel = |shift: u32| {
+                    let sample = |p: u32| (p >> shift) & 0xFF;
+                    (sample(p00) * w00 + sample(p10) * w10 + sample(p01) * w01 + sample(p11) * w11 + 32768) >> 16
+                };
+                let (r, g, b) = (channel(16), channel(8), channel(0));
                 out[dst_row + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
             }
         }
@@ -1174,6 +1181,24 @@ fn fit_linear_gamut_preserving_luma(mut lin: [f32; 3], y_out: f32) -> [f32; 3] {
         }
     }
     [lin[0].clamp(0.0, 1.0), lin[1].clamp(0.0, 1.0), lin[2].clamp(0.0, 1.0)]
+}
+
+/// 系统主题直接延续壁纸原色，仅在文字对比度不足时按线性亮度压暗或向白色提亮。
+fn wallpaper_topbar_pixel(srgb: [f32; 3], dark_mode: bool) -> Rgb {
+    let mut lin = rgb_to_linear(srgb);
+    let y = linear_luminance(lin);
+    // 给浅色字和深色字均预留至少 5.5:1 的对比度，包含 8 位通道舍入余量。
+    if dark_mode && y > 0.12 {
+        for c in &mut lin {
+            *c *= 0.12 / y;
+        }
+    } else if !dark_mode && y < 0.30 {
+        for c in &mut lin {
+            *c += (1.0 - *c) * (0.30 - y) / (1.0 - y);
+        }
+    }
+    let [r, g, b] = lin.map(|c| (linear_to_srgb(c) * 255.0).round() as u8);
+    Rgb::new(r, g, b)
 }
 
 /// macOS Vibrancy 像素着色：
@@ -1753,8 +1778,8 @@ fn build_blurred_strip(
         }
     }
 
-    // 宽半径三遍可分离盒式模糊：水平平滑区域色带过渡，垂直平滑顶栏内纵向细节
-    separable_box_blur_3x(&mut lin_grid, STRIP_W, BLUR_H, 10, 3);
+    // 小范围柔化纹理，避免亮区横向扩散到远处的暗色壁纸。
+    separable_box_blur_3x(&mut lin_grid, STRIP_W, BLUR_H, 2, 1);
 
     let crop_len = STRIP_W * STRIP_H;
     let mut blurred_srgb = Vec::with_capacity(crop_len);
@@ -1842,19 +1867,36 @@ pub fn desktop_topbar_backdrop(
         }
     };
 
-    // 根据外观设置决定顶栏极性（system 模式下依据顶栏背后条带真实亮度自动切换）
+    shade_desktop_strip(&cached, theme, opacity)
+}
+
+/// 依据壁纸条带亮度选取文字颜色，再按不透明度生成桌面态背景。
+fn shade_desktop_strip(cached: &CachedLinearStrip, theme: &str, opacity: f32) -> DesktopTopbarBackdrop {
+    // 两种文字对比度相近的亮度约为 0.19，避免中亮度壁纸被大幅压暗。
     let dark_mode = match theme {
         "dark" => true,
         "light" => false,
-        _ => cached.strip_luma < 0.36,
+        _ => cached.strip_luma < 0.19,
     };
 
-    let base_rgb = vibrant_topbar_pixel(cached.avg_srgb, cached.avg_srgb, dark_mode);
+    // 自动主题按两种文字的可读性选择极性，显式主题仍沿用原有着色。
+    let system = theme == "system";
+    let colorize = |pixel| {
+        if system {
+            wallpaper_topbar_pixel(pixel, dark_mode)
+        } else {
+            vibrant_topbar_pixel(pixel, cached.avg_srgb, dark_mode)
+        }
+    };
+    let base_rgb = colorize(cached.avg_srgb);
 
     // 依据用户不透明度平滑调节壁纸空间色彩透出度：0.55 通透最贴合壁纸，1.0 过渡到均匀单色
     let op = opacity.clamp(0.2, 1.0);
     let mut spatial_mix = if op >= 0.999 {
         0.0
+    } else if system {
+        // 默认不透明度 0.78 的 12 次方约为 0.05，仅混入 5% 均色，满值时保持纯色。
+        1.0 - op.powi(12)
     } else {
         (1.0 - ((op - 0.55).max(0.0) / 0.45).powf(1.45)).clamp(0.0, 0.92)
     };
@@ -1866,8 +1908,15 @@ pub fn desktop_topbar_backdrop(
 
     let mut strip_bgra = Vec::with_capacity(cached.blurred_srgb.len());
     for &px_srgb in &cached.blurred_srgb {
-        let sp = vibrant_topbar_pixel(px_srgb, cached.avg_srgb, dark_mode);
-        let final_rgb = Rgb::lerp(base_rgb, sp, spatial_mix);
+        let final_rgb = if system {
+            // 先混合再约束亮度，避免不同色相混合后文字对比度下降。
+            let mixed = std::array::from_fn(|i| {
+                cached.avg_srgb[i] + (px_srgb[i] - cached.avg_srgb[i]) * spatial_mix
+            });
+            colorize(mixed)
+        } else {
+            Rgb::lerp(base_rgb, colorize(px_srgb), spatial_mix)
+        };
         strip_bgra.push(pack_opaque_rgb(final_rgb));
     }
 
@@ -2116,6 +2165,47 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_topbar_keeps_readable_colors_and_limits_glare() {
+        // 暗色壁纸不再统一抬灰，浅色壁纸不再被压暗或增强饱和度。
+        for (rgb, dark) in [([0, 0, 0], true), ([12, 16, 25], true), ([244, 223, 198], false)] {
+            let pixel = wallpaper_topbar_pixel(rgb.map(|v| v as f32 / 255.0), dark);
+            assert_eq!(pixel, Rgb::new(rgb[0], rgb[1], rgb[2]));
+        }
+        // 同一条带内的局部反差仍需保证文字可辨。
+        let glare = wallpaper_topbar_pixel([1.0; 3], true);
+        let shadow = wallpaper_topbar_pixel([0.0; 3], false);
+        assert!((Rgb::new(245, 245, 247).luminance() + 0.05) / (glare.luminance() + 0.05) >= 5.5);
+        assert!((shadow.luminance() + 0.05) / (Rgb::new(29, 29, 31).luminance() + 0.05) >= 5.5);
+    }
+
+    #[test]
+    fn desktop_strip_preserves_local_color_and_solid_opacity() {
+        // 用左右不同的暗色壁纸检查实际条带缩放及下沿颜色。
+        let rect = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+        let key = MonitorStripKey {
+            mon_rect: (0, 0, 1920, 1200), virt_rect: (0, 0, 1920, 1200),
+            bar_h: 32, path: String::new(), mtime: None, file_len: 0,
+            pos: WallpaperPosition::Fill, bg_rgb: Rgb::new(0, 0, 0),
+        };
+        let pixels = (0..320 * 200).flat_map(|i| {
+            if i % 320 < 160 { [24, 16, 12, 255] } else { [28, 36, 64, 255] }
+        }).collect();
+        let img = (320, 200, 1920, 1200, pixels);
+        let strip = build_blurred_strip(Some(img), rect, rect, 32, key.pos, key.bg_rgb, key);
+        let bar = shade_desktop_strip(&strip, "system", 0.78);
+        let frame = bar.render_to_size(1920, 32);
+        assert!(!bar.dark_text);
+        for (x, expected) in [(480, [12, 16, 24]), (1440, [64, 36, 28])] {
+            let pixel = frame[31 * 1920 + x];
+            for (shift, value) in [16, 8, 0].into_iter().zip(expected) {
+                assert!((((pixel >> shift) & 255u32) as i32 - value).abs() <= 2);
+            }
+        }
+        let solid = shade_desktop_strip(&strip, "system", 1.0);
+        assert!(solid.render_to_size(1920, 32).iter().all(|&p| p == pack_opaque_rgb(solid.base_rgb)));
+    }
+
+    #[test]
     fn vibrant_topbar_preserves_contrast_and_wallpaper_hues() {
         let white_text_luma = Rgb::new(0xF5, 0xF5, 0xF7).luminance();
         let dark_text_luma = Rgb::new(0x1D, 0x1D, 0x1F).luminance();
@@ -2220,6 +2310,22 @@ mod tests {
         let all_hidden = vec![false; w as usize];
         assert_eq!(extract_dominant_strip_color(&slice, w, h, &all_hidden), None);
         assert!(unsafe { point_belongs_to_window(HWND::default(), 0, 0) });
+    }
+
+    #[test]
+    fn static_dock_shadow_has_stable_color() {
+        // 模拟资源管理器阴影覆盖两侧取样区，每行灰阶各占相同数量的像素。
+        let mut pixels: Vec<u32> = [80, 120, 160, 200, 240].into_iter()
+            .flat_map(|v| std::iter::repeat_n(v * 0x010101, 22))
+            .collect();
+        for _ in 0..64 {
+            let color = dominant_bgra_color(&pixels, 12);
+            assert_eq!(color, Some(Rgb::new(160, 160, 160)));
+            pixels.rotate_left(7);
+        }
+        // 背景真正改变后，仍然跟随新的主色。
+        pixels.fill(0x202020);
+        assert_eq!(dominant_bgra_color(&pixels, 12), Some(Rgb::new(32, 32, 32)));
     }
 
     #[test]

@@ -222,8 +222,8 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
         }
     }
 
-    // 桌面壁纸融合态底边仅保留极微弱层次线，避免硬边割裂壁纸连续感
-    if bar.mode == ColorMode::Glass {
+    // 自动主题让壁纸自然衔接，显式主题保留原有底边层次线
+    if bar.mode == ColorMode::Glass && appearance.theme != "system" {
         let line_col = if bar.dark_text { (0.0, 0.0, 0.0, 0.06) } else { (1.0, 1.0, 1.0, 0.04) };
         sf.fill_rect(&RECT { left: 0, top: h - 1, right: w, bottom: h }, line_col);
     }
