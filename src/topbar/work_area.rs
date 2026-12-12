@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::TopBar;
-use crate::monitor::{visible_window_rect, WinInfo};
+use crate::monitor::{visible_window_rect, ReleasedTop, WinInfo};
 use crate::taskbar::window_pid;
 use crate::win32::{monitor_of_window, window_responsive, MonitorInfo};
 
@@ -26,20 +26,26 @@ struct MaximizedFrame {
 impl MaximizedFrame {
     /// 只读取真实最大化窗口的可见边界，有形的非客户区和隐形边框分别用于判断和定位。
     fn read(hwnd: HWND) -> Option<Self> {
+        Self::read_for(hwnd, None)
+    }
+
+    /// 自绘远控窗口可能没有 WS_MAXIMIZE，仅允许校正仍贴合原工作区的同一会话。
+    fn read_for(hwnd: HWND, released: Option<ReleasedTop>) -> Option<Self> {
         let mut outer = RECT::default();
         if unsafe {
-            !IsZoomed(hwnd).as_bool()
+            (released.is_none() && !IsZoomed(hwnd).as_bool())
                 || IsIconic(hwnd).as_bool()
                 || !IsWindowVisible(hwnd).as_bool()
                 || GetWindowRect(hwnd, &mut outer).is_err()
         } {
             return None;
         }
-        Some(Self {
-            monitor: monitor_of_window(hwnd)?,
-            outer,
-            visible: visible_window_rect(hwnd),
-        })
+        let monitor = monitor_of_window(hwnd)?;
+        let visible = visible_window_rect(hwnd);
+        if released.is_some_and(|old| !old.still_fills(hwnd, monitor, visible)) {
+            return None;
+        }
+        Some(Self { monitor, outer, visible })
     }
 
     /// 只移动顶部并收放窗口高度。窗口底部、宽度和最大化状态都沿用此刻的值。
@@ -48,6 +54,7 @@ impl MaximizedFrame {
         Some(WindowMove {
             hwnd: hwnd.0 as isize,
             pid,
+            released: None,
             expected: self.outer,
             screen: self.monitor.rect,
             work_top: self.monitor.work.top,
@@ -69,6 +76,7 @@ fn outer_with_visible_top(outer: RECT, visible_top: i32, top: i32) -> Option<REC
 struct WindowMove {
     hwnd: isize,
     pid: u32,
+    released: Option<ReleasedTop>,
     expected: RECT,
     screen: RECT,
     work_top: i32,
@@ -81,7 +89,7 @@ impl WindowMove {
         if window_pid(hwnd) != self.pid || !window_responsive(hwnd, 80) {
             return false;
         }
-        let Some(frame) = MaximizedFrame::read(hwnd) else {
+        let Some(frame) = MaximizedFrame::read_for(hwnd, self.released) else {
             return false;
         };
         if frame.outer != self.expected
@@ -195,6 +203,20 @@ impl WorkAreaWindows {
                         applied_top: target,
                     }),
                 ));
+            }
+        }
+
+        // 系统已自动扩展的窗口不会命中旧顶边。仅补齐仍空着的顶栏高度，保留其他 AppBar。
+        for old in bars.iter().filter_map(|bar| bar.released_top) {
+            if moves.iter().any(|(movement, _)| movement.hwnd == old.hwnd) {
+                continue;
+            }
+            let hwnd = HWND(old.hwnd as *mut _);
+            if let Some(frame) = MaximizedFrame::read_for(hwnd, Some(old)) {
+                if let Some(mut movement) = frame.moving_to(hwnd, old.pid, frame.monitor.work.top) {
+                    movement.released = Some(old);
+                    moves.push((movement, None));
+                }
             }
         }
 

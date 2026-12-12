@@ -1590,10 +1590,8 @@ impl App {
                     bar.dark_text = bar.desktop_dark_text;
                     bar.wanted_visible = self.topbar_visible;
                     // 热插拔和启动时也先确认这一屏是否有全屏应用，避免先显示一帧顶栏。
-                    bar.hidden_by_fullscreen = self.config.topbar.fullscreen_yield
-                        && self.snap.should_yield_bar(m.hmonitor.0 as isize, &self.config.dock.remote_apps);
                     bar.layout(&self.config.topbar);
-                    bar.apply_wanted();
+                    bar.sync_yield(&self.snap, &self.config);
                     self.topbars.push(bar);
                 }
             }
@@ -1764,6 +1762,7 @@ impl App {
             && (cur_ime != self.last_ime || self.topbars.iter().any(|b| b.status.ime_tip.is_empty()));
         let cur_ime_tip = if need_tip { Some(status::ime_tooltip(fg)) } else { None };
         let net_ok = status::network_connected();
+        let mut released = false;
         for bar in &mut self.topbars {
             bar.active_app = label.clone();
             bar.status.ime = cur_ime.clone();
@@ -1773,11 +1772,16 @@ impl App {
                 bar.status.ime_tip.clear();
             }
             bar.status.network = net_ok;
-            // 远控和全屏只隐藏对应屏幕的顶栏，保留 AppBar 工作区以免触发远控窗口反复调整尺寸。
-            bar.set_fullscreen_hidden(cfg.fullscreen_yield
-                && self.snap.should_yield_bar(bar.monitor.hmonitor.0 as isize, &self.config.dock.remote_apps));
+            // 远控时同步释放该屏工作区，退出后按用户原来的显隐设置恢复。
+            let reserved = bar.appbar;
+            bar.sync_yield(&self.snap, &self.config);
+            released |= reserved && bar.released_top.is_some();
             bar.layout(&self.config.topbar);
             invalidate(bar.hwnd);
+        }
+        // 立即校正未随工作区扩展的会话；Explorer 延后重排时仍由低频校对兜底。
+        if released {
+            self.topbar_work_area.sync(&self.topbars, &self.snap.windows);
         }
         self.last_ime = cur_ime;
         self.sync_edge_timer();
@@ -3424,7 +3428,7 @@ impl App {
             }
         }
         // 1Hz 轻量状态校对：兜底 Win+D 等系统级切换偶发漏掉 WinEvent 的场景
-        if monitor::refresh() {
+        if self.refresh_monitors() {
             self.update_monitor_snapshot();
             self.refresh_entries();
             self.sync_shelf_items();
@@ -3835,7 +3839,7 @@ impl App {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_MONITOR_SETTLE);
                 }
-                if monitor::refresh() {
+                if self.refresh_monitors() {
                     self.update_monitor_snapshot();
                     self.refresh_entries();
                     self.sync_shelf_items();
@@ -4084,7 +4088,7 @@ impl App {
 
     pub fn on_monitor_event(&mut self) {
         let prev_fg = self.snap.foreground;
-        monitor::refresh();
+        self.refresh_monitors();
         self.update_monitor_snapshot();
         if self.snap.foreground != prev_fg && self.snap.foreground != 0 {
             let fg_pid = taskbar::window_pid(HWND(self.snap.foreground as *mut _));
@@ -4117,6 +4121,22 @@ impl App {
         unsafe {
             let _ = SetTimer(self.hwnd, TIMER_MONITOR_SETTLE, 200, None);
         }
+    }
+
+    /// 仅传递正在让位的顶栏记录，避免把其他屏幕上的普通窗口当作远控。
+    fn refresh_monitors(&mut self) -> bool {
+        let mut released = Vec::new();
+        for bar in &mut self.topbars {
+            let Some(old) = bar.released_top else { continue };
+            // 窗口已向上扩展后不再沿用旧边界，用户随后还原到原尺寸也能退出让位。
+            let rect = monitor::visible_window_rect(HWND(old.hwnd as *mut _));
+            if rect.top < old.work.top {
+                bar.released_top = None;
+            } else {
+                released.push(old);
+            }
+        }
+        monitor::refresh_with_released(released)
     }
 
     /// 真正切换外部窗口时放弃旧画面。Explorer 为采样临时接管焦点的情况已在快照层过滤。
@@ -5760,7 +5780,7 @@ impl App {
 
     /// 等待后台扫描时若窗口已经打开，直接切换过去，避免二次启动。
     fn finish_dock_open(&mut self, owner: HWND, open: &DockOpen) {
-        if monitor::refresh() {
+        if self.refresh_monitors() {
             self.update_monitor_snapshot();
             self.refresh_entries();
             self.sync_shelf_items();

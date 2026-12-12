@@ -208,6 +208,9 @@ pub struct TopBar {
     pub pinned: Vec<String>,
     pub visible: bool,
     pub hidden_by_fullscreen: bool,
+    /// 远控需要归还工作区，普通全屏仅隐藏窗口，避免后台应用重排。
+    remote_hwnd: Option<isize>,
+    pub(crate) released_top: Option<crate::monitor::ReleasedTop>,
     pub wanted_visible: bool,
     pub exclude: Vec<String>,
     pub tray_icon_dark: bool,
@@ -292,6 +295,8 @@ impl TopBar {
                 pinned: Vec::new(),
                 visible: false,
                 hidden_by_fullscreen: false,
+                remote_hwnd: None,
+                released_top: None,
                 wanted_visible: true,
                 exclude: cfg.adaptive_color_exclude.clone(),
                 tray_icon_dark: true,
@@ -357,6 +362,10 @@ impl TopBar {
 
     /// 注册/更新 AppBar 工作区预留；`re` 为 true 表示重新计算位置。
     pub fn register_appbar(&mut self, re: bool) {
+        // 撤销后排队的 ABN_POSCHANGED、配置更新均不得重新占用远控工作区。
+        if !self.wanted_visible || self.remote_hwnd.is_some() {
+            return;
+        }
         unsafe {
             let mut data = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -430,39 +439,49 @@ impl TopBar {
         self.remove_appbar();
     }
 
-    /// 全屏让位：仅 SW_HIDE，不撤销 AppBar（避免后台窗口重排抖动）。
-    pub fn set_fullscreen_hidden(&mut self, hidden: bool) {
-        if self.hidden_by_fullscreen == hidden {
+    /// 初始化、前台切换和会话结束统一计算让位方式，区分远控与普通全屏。
+    pub(crate) fn sync_yield(&mut self, snap: &crate::monitor::MonitorState, cfg: &crate::config::Config) {
+        let id = self.monitor.hmonitor.0 as isize;
+        let apps = &cfg.dock.remote_apps;
+        let enabled = cfg.topbar.fullscreen_yield;
+        let remote = if enabled { snap.remote_window(id, apps) } else { None };
+        let hidden = enabled && snap.should_yield_bar(id, apps);
+        if self.hidden_by_fullscreen == hidden && self.remote_hwnd == remote {
+            // 新建或重建的顶栏尚未登记工作区。
+            if self.wanted_visible && !self.appbar && remote.is_none() {
+                self.apply_wanted();
+            }
             return;
         }
         self.hidden_by_fullscreen = hidden;
-        if hidden {
-            self.mouse_in = false;
-            self.hover = None;
-        }
-        if !self.wanted_visible {
-            return;
-        }
-        unsafe {
-            if hidden {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            } else {
-                // 全屏期间开启的顶栏已预留工作区，退出全屏后才真正显示。
-                self.visible = true;
-                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
-            }
-        }
+        self.remote_hwnd = remote;
+        // 必须在 ABM_REMOVE 前读取实时工作区，建栏时的快照尚未包含本栏高度。
+        self.released_top = remote.filter(|_| self.appbar).and_then(|hwnd| {
+            let mon = crate::win32::monitor_info(self.monitor.hmonitor)?;
+            Some(crate::monitor::ReleasedTop {
+                hwnd,
+                pid: crate::taskbar::window_pid(HWND(hwnd as *mut _)),
+                monitor: id,
+                work: mon.work,
+            })
+        });
+        self.apply_wanted();
     }
 
     pub fn apply_wanted(&mut self) {
-        if self.wanted_visible {
-            if !self.hidden_by_fullscreen {
-                self.show();
-            } else {
+        if !self.wanted_visible || self.remote_hwnd.is_some() {
+            self.hide();
+        } else if self.hidden_by_fullscreen {
+            // 普通全屏仍保留占位，从远控直接切入全屏时也要恢复注册。
+            self.mouse_in = false;
+            self.hover = None;
+            self.visible = false;
+            unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+            if !self.appbar {
                 self.register_appbar(false);
             }
         } else {
-            self.hide();
+            self.show();
         }
     }
 
@@ -1227,6 +1246,69 @@ mod tests {
         bar.destroy();
     }
 
+    /// 真实注册 AppBar 会暂时改变系统工作区，仅在交互式桌面单独执行。
+    #[test]
+    #[ignore = "需要 Explorer 桌面，临时改变工作区"]
+    fn remote_appbar_releases_and_restores_work_area() {
+        let mon = crate::win32::primary_monitor().unwrap();
+        let cfg = crate::config::Config::default();
+        let mut bar = TopBar::new(std::ptr::null_mut(), mon, &cfg.topbar, &cfg.appearance).unwrap();
+        let mut snap = crate::monitor::MonitorState::default();
+        let work_top = || crate::win32::monitor_info(mon.hmonitor).unwrap().work.top;
+        let before = work_top();
+        bar.sync_yield(&snap, &cfg);
+        let work = crate::win32::monitor_info(mon.hmonitor).unwrap().work;
+        let reserved = work.top;
+        // 模拟不响应工作区广播的自绘远控窗，透明且不抢占输入。
+        let session = unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("Static"), w!(""), WS_POPUP, work.left, work.top,
+                work.right - work.left, work.bottom - work.top,
+                None, None, crate::win32::hinstance(), None,
+            ).unwrap();
+            SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            hwnd
+        };
+        snap.covering_apps.push(crate::monitor::CoveringApp {
+            monitor: mon.hmonitor.0 as isize,
+            hwnd: session.0 as isize,
+            name: "wujie.exe".into(),
+        });
+        bar.sync_yield(&snap, &cfg);
+        bar.apply_wanted();
+        bar.register_appbar(false);
+        let released = work_top();
+        let hidden = !bar.visible && !bar.appbar;
+        let mut windows = work_area::WorkAreaWindows::default();
+        windows.sync(std::slice::from_ref(&bar), &[]);
+        // 工作线程通过同步消息校正窗口，所有者线程要继续分发消息。
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline && crate::monitor::visible_window_rect(session).top != released {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let expanded = crate::monitor::visible_window_rect(session);
+        unsafe { let _ = DestroyWindow(session); }
+        snap.covering_apps.clear();
+        bar.sync_yield(&snap, &cfg);
+        let restored = work_top();
+        bar.destroy();
+        eprintln!("工作区顶边 {before} -> {reserved} -> {released} -> {restored} -> {}", work_top());
+        assert!(reserved > before);
+        assert!(hidden);
+        assert_eq!(released, before);
+        assert_eq!(expanded, RECT { top: before, ..work });
+        assert_eq!(restored, reserved);
+        assert_eq!(work_top(), before);
+    }
+
     #[test]
     fn topbar_nchittest_returns_htclient_and_mouse_in_resets_on_hide() {
         let mon = crate::win32::primary_monitor().unwrap_or(MonitorInfo {
@@ -1247,7 +1329,10 @@ mod tests {
         }
         bar.mouse_in = true;
         bar.set_hover(Some(Hit::TrayToggle));
-        bar.set_fullscreen_hidden(true);
+        let mut snap = crate::monitor::MonitorState::default();
+        snap.fullscreen_monitors.push(mon.hmonitor.0 as isize);
+        bar.wanted_visible = false;
+        bar.sync_yield(&snap, &crate::config::Config::default());
         assert!(!bar.mouse_in);
         assert!(bar.hover.is_none());
 

@@ -92,12 +92,35 @@ pub struct MonitorState {
     pub windows: Vec<WinInfo>,
 }
 
+/// 远控顶栏撤销前的工作区。仅在原窗口仍精确贴合旧工作区时用于过渡识别。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReleasedTop {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub monitor: isize,
+    pub work: RECT,
+}
+
+impl ReleasedTop {
+    pub fn still_fills(self, hwnd: HWND, mon: MonitorInfo, rect: RECT) -> bool {
+        self.hwnd == hwnd.0 as isize && self.monitor == mon.hmonitor.0 as isize
+            && mon.work.top < self.work.top && rect.top == self.work.top
+            && rect.left <= mon.work.left + 1 && rect.right >= mon.work.right - 1
+            && rect.bottom >= mon.work.bottom - 1 && window_pid(hwnd) == self.pid
+    }
+}
+
 impl MonitorState {
     /// 使用程序文件名精确匹配，避免同名目录、网页标题或相似程序误触发。
     pub fn remote_on(&self, hmon: isize, apps: &[String]) -> bool {
-        self.covering_apps.iter().any(|cover| {
+        self.remote_window(hmon, apps).is_some()
+    }
+
+    /// 仅允许让位给当前屏幕上命中名单的覆盖窗口。
+    pub fn remote_window(&self, hmon: isize, apps: &[String]) -> Option<isize> {
+        self.covering_apps.iter().find(|cover| {
             cover.monitor == hmon && apps.iter().any(|app| cover.name.eq_ignore_ascii_case(app))
-        })
+        }).map(|cover| cover.hwnd)
     }
 
     /// 顶栏沿用全屏让位开关，同时支持名单中的最大化窗口。
@@ -1183,6 +1206,7 @@ fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
 
 #[derive(Default)]
 struct EnumScan {
+    released: Vec<ReleasedTop>,
     windows: Vec<WinInfo>,
     /// 同一轮多个窗口共用进程身份查询，下一轮可跟进新启动或重新挂载的进程。
     app_ids_by_pid: HashMap<u32, Option<String>>,
@@ -1203,9 +1227,14 @@ unsafe fn is_live_foreground_candidate(hwnd: HWND) -> bool {
 
 /// 重新计算快照；返回是否发生变化（需要通知 Dock/顶部栏重排或取色）。
 pub fn refresh() -> bool {
+    refresh_with_released(Vec::new())
+}
+
+/// 工作区扩大后，尚未响应系统重排的远控窗仍视作覆盖，避免顶栏来回注册。
+pub(crate) fn refresh_with_released(released: Vec<ReleasedTop>) -> bool {
     let prev = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut new_state = MonitorState::default();
-    let mut scan = EnumScan::default();
+    let mut scan = EnumScan { released, ..Default::default() };
     unsafe {
         let fg = GetForegroundWindow();
         let mut fg_ext: Option<(HWND, String, MonitorInfo, RECT, WindowCoverage)> = None;
@@ -1446,7 +1475,11 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
                             scan.fullscreen_monitors.push(hmon);
                             scan.decided_monitors.push(hmon);
                         }
-                        WindowCoverage::None => {}
+                        WindowCoverage::None => {
+                            if scan.released.iter().any(|old| old.still_fills(hwnd, mon, r)) {
+                                scan.record_cover(hmon, hwnd, pid, &exe);
+                            }
+                        }
                     }
                 }
             }
@@ -1471,11 +1504,15 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let id = mon.hmonitor.0 as isize;
             if !scan.decided_monitors.contains(&id)
                 && !scan.covering_apps.iter().any(|cover| cover.monitor == id)
-                && classify_window_coverage(visible_window_rect(hwnd), mon.rect, mon.work,
-                    IsZoomed(hwnd).as_bool(), false) != WindowCoverage::None
             {
-                let (pid, exe, _) = resolve_window_process(hwnd);
-                scan.record_cover(id, hwnd, pid, &exe);
+                let r = visible_window_rect(hwnd);
+                if classify_window_coverage(r, mon.rect, mon.work,
+                    IsZoomed(hwnd).as_bool(), false) != WindowCoverage::None
+                    || scan.released.iter().any(|old| old.still_fills(hwnd, mon, r))
+                {
+                    let (pid, exe, _) = resolve_window_process(hwnd);
+                    scan.record_cover(id, hwnd, pid, &exe);
+                }
             }
         }
     }
