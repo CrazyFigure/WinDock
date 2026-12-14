@@ -504,15 +504,21 @@ impl TopBar {
 
     // ---------- 取色融合 ----------
 
-    /// 设置最大化融合目标色（None = 回到桌面壁纸贴合态）。
-    pub fn set_fused_target(&mut self, target: Option<Rgb>, base: Rgb, instant: bool) {
+    /// 快速复查只跟随当前可见顶栏已绑定的前台窗口，避免连带刷新其他屏幕。
+    pub(crate) fn tracks_foreground(&self, foreground: isize) -> bool {
+        self.visible && foreground != 0 && self.fused_hwnd == foreground
+    }
+
+    /// 设置最大化融合目标色（None = 回到桌面壁纸贴合态），返回是否需要刷新。
+    pub fn set_fused_target(&mut self, target: Option<Rgb>, base: Rgb, instant: bool) -> bool {
         let same = match (target, self.fused_target) {
             (None, None) => self.mode == ColorMode::Glass && self.cur_fused == base,
             (Some(a), Some(b)) => self.mode == ColorMode::Fused && a == b,
             _ => false,
         };
-        if same && self.fused_t >= 1.0 {
-            return;
+        // 复查命中相同颜色时沿用原动画进度，切到瞬时档则直接完成尚未结束的过渡。
+        if same && (!instant || self.fused_t >= 1.0) {
+            return false;
         }
         // 从非融合态进入最大化时记录桌面条带作像素级平滑过渡起点，避免沿用陈旧窗口色闪烁
         let was_glass = self.mode == ColorMode::Glass;
@@ -541,9 +547,10 @@ impl TopBar {
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, false);
         }
+        true
     }
 
-    /// 推进颜色过渡（150ms 平滑插值）；返回是否仍在过渡。
+    /// 按设置的时长推进颜色过渡，返回是否仍在过渡。
     pub fn tick_color(&mut self, dt_ms: f32, transition_ms: u32) -> bool {
         if self.fused_t >= 1.0 || self.mode != ColorMode::Fused {
             self.fused_from_desktop = false;
@@ -1111,6 +1118,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn caption_probe_preserves_transition_and_respects_instant_mode() {
+        let rect = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+        let mon = MonitorInfo { hmonitor: Default::default(), rect, work: rect, dpi: 96, primary: true };
+        let cfg = TopbarCfg::default();
+        let appearance = Appearance::default();
+        let mut bar = TopBar::new(std::ptr::null_mut(), mon, &cfg, &appearance).expect("创建测试顶栏");
+        let base = bar.desktop_base;
+        let preview = Rgb::new(24, 24, 24);
+        let original = Rgb::new(240, 240, 240);
+        // 顶栏隐藏、未绑定窗口或焦点位于其他显示器时都不执行快速复查。
+        assert!(!bar.tracks_foreground(0));
+        bar.fused_hwnd = 10;
+        assert!(!bar.tracks_foreground(10));
+        bar.visible = true;
+        assert!(!bar.tracks_foreground(11));
+        assert!(bar.tracks_foreground(10));
+        bar.visible = false;
+
+        // 同一窗口关闭预览，复查得到相同目标时不得从头开始过渡。
+        assert!(bar.set_fused_target(Some(preview), base, true));
+        assert!(bar.set_fused_target(Some(original), base, false));
+        assert!(bar.tick_color(50.0, 100));
+        assert_eq!(bar.cur_fused, Rgb::lerp(preview, original, 0.5));
+        assert!(!bar.set_fused_target(Some(original), base, false));
+        assert!(!bar.tick_color(50.0, 100));
+        assert_eq!(bar.cur_fused, original);
+        assert!(bar.dark_text);
+        // 核对实际输出缓冲区，确认过渡完成后顶栏已经绘制为原背景色。
+        let icons = tray_mirror::TrayIconCache::default();
+        let (dc, w, _) = render::render_buffer(&mut bar, &cfg, &appearance, &icons).expect("绘制测试顶栏");
+        assert_eq!(unsafe { windows::Win32::Graphics::Gdi::GetPixel(dc, w / 2, 2).0 }, 0xf0f0f0);
+
+        // 长过渡中切到瞬时档应立即应用新颜色。
+        assert!(bar.set_fused_target(Some(preview), base, false));
+        assert!(bar.tick_color(50.0, 300));
+        assert!(bar.set_fused_target(Some(preview), base, true));
+        assert_eq!(bar.cur_fused, preview);
+        assert!(!bar.dark_text);
+        assert!(!bar.tick_color(1.0, 300));
+        bar.destroy();
     }
 
     #[test]

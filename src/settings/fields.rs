@@ -202,7 +202,7 @@ impl Field {
             Field::TriggerEdge => "屏幕底部可触发 Dock 浮出的边缘高度。",
             Field::MagnifyRange => "悬停时两侧受波浪影响的图标数量。",
             Field::AdaptiveColor => "前台窗口最大化时，顶部栏自动同步其标题栏颜色。",
-            Field::ColorSpeed => "进入 / 退出最大化时颜色过渡的时长。",
+            Field::ColorSpeed => "控制顶部栏取到新颜色后的渐变时长，不影响取色频率。",
             Field::FullscreenYield => "全屏或名单中的远控应用最大化时，隐藏所在屏幕的顶部菜单栏。",
             Field::ShowWindowPreview => "悬停在运行中的应用图标上时，显示其打开窗口的实时缩略图。",
             Field::DockMaterial => "液态玻璃：通透光学折射与菲涅尔亮边；经典磨砂：纯净柔和半透明托盘。",

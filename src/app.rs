@@ -101,8 +101,8 @@ const TIMER_MONITOR_SETTLE: usize = 7;
 const TIMER_COLOR_RECHECK: usize = 8;
 /// 光标进入顶部栏后二次确认外部窗口离焦的防竞态定时器（规避 Win32 投递消息优先于输入队列的竞争）。
 const TIMER_TOPBAR_LEAVE_SYNC: usize = 9;
-/// 输入法轻量状态同步定时器（捕获未发出 WinEvent 的 Shift 中英切换）。
-const TIMER_IME_SYNC: usize = 10;
+/// 顶栏共用轻量校对定时器，处理没有窗口事件的输入法切换和应用内预览。
+const TIMER_TOPBAR_SYNC: usize = 10;
 /// 面板操作或输入法切换后一次性复查定时器。
 const TIMER_IME_RECHECK: usize = 11;
 /// 在有效点击发出的异步恢复完成后，把窗口切到前台。
@@ -150,6 +150,33 @@ const M_OPEN_FILE_MANAGER: usize = 307;
 const M_OPEN_TERMINAL: usize = 308;
 const M_OPEN_BASE: usize = 310;
 const M_OPEN_LAST: usize = M_OPEN_BASE + 5;
+
+/// 首次取色等待窗口绘制，普通复查可用窗口自身颜色兜底，输入后的快速复查只看可见像素。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptionSample {
+    Initial,
+    Recheck,
+    AfterInput,
+}
+
+/// 后台取色结果通过窗口消息移交，收发两端共用同一类型。
+struct CaptionResult {
+    token: u64,
+    hmon: isize,
+    target: isize,
+    kind: CaptionSample,
+    rgb: Option<Rgb>,
+}
+
+/// 复用系统输入时间，在 200ms 校对周期内尽早采样，并留出一次关闭动画结束后的复查。
+/// 连续移动鼠标时限制采样频率，停止操作后不再额外采样。系统毫秒计数会回绕。
+fn caption_probe_due(now: u32, input: u32, previous: Option<u32>) -> bool {
+    // 刚移动鼠标就关闭预览时，首采可能受上次限频影响，给两个约 400ms 的周期留出余量。
+    const INPUT_WINDOW_MS: u32 = 850;
+    const MIN_INTERVAL_MS: u32 = 350;
+    now.wrapping_sub(input) <= INPUT_WINDOW_MS
+        && previous.is_none_or(|last| now.wrapping_sub(last) >= MIN_INTERVAL_MS)
+}
 
 static APP_PTR: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -1022,7 +1049,7 @@ pub struct App {
     pub last_frame: Instant,
     pub frame_on: bool,
     pub edge_timer_on: bool,
-    pub ime_timer_on: bool,
+    topbar_timer_on: bool,
     pub slow_ticks: u64,
     pub last_clock: String,
     pub last_ime: String,
@@ -1072,6 +1099,8 @@ pub struct App {
     pub color_sampling: Option<(isize, isize)>,
     pub color_token: u64,
     pub color_busy: bool,
+    /// 上次操作后快速复查的系统毫秒计数，与最后输入时间使用相同时钟。
+    last_caption_probe: Option<u32>,
     pub dock_color_token: u64,
     pub dock_color_busy: bool,
     pub last_beat: Instant,
@@ -1202,7 +1231,7 @@ pub fn run(open_settings: bool) -> i32 {
         last_frame: Instant::now(),
         frame_on: false,
         edge_timer_on: false,
-        ime_timer_on: false,
+        topbar_timer_on: false,
         slow_ticks: 0,
         last_clock: String::new(),
         last_ime: String::new(),
@@ -1236,6 +1265,7 @@ pub fn run(open_settings: bool) -> i32 {
         color_sampling: None,
         color_token: 0,
         color_busy: false,
+        last_caption_probe: None,
         dock_color_token: 0,
         dock_color_busy: false,
         last_beat: Instant::now(),
@@ -1309,7 +1339,7 @@ impl App {
         self.sync_shelf_items();
         self.refresh_tray();
         self.sync_edge_timer();
-        self.sync_ime_timer();
+        self.sync_topbar_timer();
         unsafe {
             SetTimer(self.hwnd, TIMER_SLOW, 1000, None);
             // 启动 300ms 后进行一次输入法状态复查，确保初始前后台与任务栏 UIA 稳定对齐
@@ -1420,14 +1450,14 @@ impl App {
             let _ = KillTimer(self.hwnd, TIMER_MONITOR_SETTLE);
             let _ = KillTimer(self.hwnd, TIMER_COLOR_RECHECK);
             let _ = KillTimer(self.hwnd, TIMER_TOPBAR_LEAVE_SYNC);
-            let _ = KillTimer(self.hwnd, TIMER_IME_SYNC);
+            let _ = KillTimer(self.hwnd, TIMER_TOPBAR_SYNC);
             let _ = KillTimer(self.hwnd, TIMER_IME_RECHECK);
             let _ = KillTimer(self.hwnd, TIMER_WINDOW_RESTORE);
         }
         self.topbar_leave_sync = None;
         self.frame_on = false;
         self.edge_timer_on = false;
-        self.ime_timer_on = false;
+        self.topbar_timer_on = false;
         crate::attention::stop();
         uninstall_overlay_hooks();
         self.context_menu.destroy();
@@ -1612,7 +1642,7 @@ impl App {
         self.on_state_changed();
         self.apply_taskbar_hide();
         self.sync_edge_timer();
-        self.sync_ime_timer();
+        self.sync_topbar_timer();
         self.ensure_frame();
     }
 
@@ -1785,7 +1815,6 @@ impl App {
         }
         self.last_ime = cur_ime;
         self.sync_edge_timer();
-        self.sync_ime_timer();
 
         // 最大化窗口自动取色融合（按显示器独立跟踪最上层可见最大化窗口，点击顶部栏或切出浮窗不失真）
         let cfg = &self.config.topbar;
@@ -1823,6 +1852,8 @@ impl App {
         if invalidate_sampling {
             self.color_token += 1;
         }
+        // 先更新各屏目标，再决定是否需要监听同一窗口内的颜色变化。
+        self.sync_topbar_timer();
         let any_fused = self.topbars.iter().any(|b| b.fused_hwnd != 0);
         if !any_fused {
             unsafe {
@@ -1830,7 +1861,7 @@ impl App {
             }
         } else if need_sample {
             if !self.has_topbar_overlay() {
-                self.sample_next_dirty_topbar(true);
+                self.sample_topbar(CaptionSample::Initial);
             }
             // 延迟 280ms 复查一次标题栏颜色，避免 Win+D 还原动画期间首次采样采到壁纸
             unsafe {
@@ -1977,7 +2008,7 @@ impl App {
         if !self.has_topbar_overlay()
             && self.topbars.iter().any(|b| b.fused_hwnd != 0 && b.color_dirty)
         {
-            self.sample_next_dirty_topbar(false);
+            self.sample_topbar(CaptionSample::Recheck);
         }
     }
 
@@ -1994,19 +2025,37 @@ impl App {
             }
         }
         if any && !self.has_topbar_overlay() {
-            self.sample_next_dirty_topbar(false);
+            self.sample_topbar(CaptionSample::Recheck);
         }
     }
 
-    /// 依次为下一个待取色/待复查的融合顶部栏启动后台采样；目标变更时递增值以废止旧结果。
-    fn sample_next_dirty_topbar(&mut self, initial_delay: bool) {
+    /// 同一窗口内开关图片可能没有任何窗口事件；仅复查可见的前台融合栏，不抢占正常取色。
+    fn recheck_caption_after_input(&mut self) {
+        if self.exiting || self.color_busy || self.has_topbar_overlay()
+            || !self.topbars.iter().any(|bar| bar.tracks_foreground(self.snap.foreground))
+        {
+            return;
+        }
+        let Some(input) = crate::topbar::tray_popup::last_input_tick() else { return };
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+        if caption_probe_due(now, input, self.last_caption_probe) {
+            self.last_caption_probe = Some(now);
+            self.sample_topbar(CaptionSample::AfterInput);
+        }
+    }
+
+    /// 依次为待取色的顶栏启动后台采样；目标变更时递增代次以废止旧结果。
+    fn sample_topbar(&mut self, kind: CaptionSample) {
         if !self.config.topbar.adaptive_maximized_color || self.snap.fullscreen {
             return;
         }
         let next = self
             .topbars
             .iter()
-            .find(|b| b.fused_hwnd != 0 && b.color_dirty)
+            .find(|b| match kind {
+                CaptionSample::AfterInput => b.tracks_foreground(self.snap.foreground),
+                _ => b.fused_hwnd != 0 && b.color_dirty,
+            })
             .map(|b| (b.monitor.hmonitor.0 as isize, b.fused_hwnd, b.monitor.rect, b.height));
         let Some((hmon, target, mon_rect, bar_h)) = next else {
             self.color_sampling = None;
@@ -2027,18 +2076,22 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("caption-color".into())
             .spawn(move || {
-                if initial_delay {
+                if kind == CaptionSample::Initial {
                     std::thread::sleep(Duration::from_millis(60));
                 }
-                let rgb = color_sync::caption_color(HWND(target as *mut _), Some(mon_rect), bar_h);
-                let payload = Box::new((token, hmon, target, rgb));
+                let hwnd = HWND(target as *mut _);
+                // 快速复查遇遮挡就保留原色，避免频繁跨进程 PrintWindow 或切到系统兜底色。
+                let rgb = if kind == CaptionSample::AfterInput {
+                    color_sync::sample_below_topbar_for_window(hwnd, mon_rect, bar_h)
+                } else {
+                    Some(color_sync::caption_color(hwnd, Some(mon_rect), bar_h))
+                };
+                let payload = Box::into_raw(Box::new(CaptionResult { token, hmon, target, kind, rgb }));
                 unsafe {
-                    let _ = PostMessageW(
-                        HWND(main as *mut _),
-                        WM_APP_COLOR,
-                        WPARAM(0),
-                        LPARAM(Box::into_raw(payload) as isize),
-                    );
+                    // 退出期间主窗口可能已经销毁，投递失败时仍由采样线程释放结果。
+                    if PostMessageW(HWND(main as *mut _), WM_APP_COLOR, WPARAM(0), LPARAM(payload as isize)).is_err() {
+                        drop(Box::from_raw(payload));
+                    }
                 }
             });
         if spawned.is_err() {
@@ -2050,10 +2103,14 @@ impl App {
     fn on_color(&mut self, lparam: isize) {
         self.color_busy = false;
         self.color_sampling = None;
-        let (token, hmon, target, rgb) = *unsafe { Box::from_raw(lparam as *mut (u64, isize, isize, Rgb)) };
-        if token != self.color_token {
+        let CaptionResult { token, hmon, target, kind, rgb } =
+            *unsafe { Box::from_raw(lparam as *mut CaptionResult) };
+        // 后台取色期间可能切换了前台窗口或打开菜单，快速复查不能覆盖新状态。
+        if token != self.color_token || (kind == CaptionSample::AfterInput
+            && (target != self.snap.foreground || self.has_topbar_overlay()))
+        {
             if !self.has_topbar_overlay() {
-                self.sample_next_dirty_topbar(false);
+                self.sample_topbar(CaptionSample::Recheck);
             }
             return;
         }
@@ -2061,18 +2118,20 @@ impl App {
         let mut applied = false;
         for bar in &mut self.topbars {
             if bar.monitor.hmonitor.0 as isize == hmon && bar.fused_hwnd == target && target != 0 {
-                bar.color_dirty = false;
-                let base_rgb = bar.desktop_base;
-                bar.set_fused_target(Some(rgb), base_rgb, instant);
-                invalidate(bar.hwnd);
-                applied = true;
+                // 快速复查不能清除并发到达的常规取色请求。
+                if kind != CaptionSample::AfterInput {
+                    bar.color_dirty = false;
+                }
+                if let Some(rgb) = rgb {
+                    applied |= bar.set_fused_target(Some(rgb), bar.desktop_base, instant);
+                }
             }
         }
         if applied {
             self.ensure_frame();
         }
         if !self.has_topbar_overlay() {
-            self.sample_next_dirty_topbar(false);
+            self.sample_topbar(CaptionSample::Recheck);
         }
     }
 
@@ -2916,7 +2975,7 @@ impl App {
         }
         self.sync_topbar_visibility();
         self.apply_taskbar_hide();
-        self.sync_ime_timer();
+        self.sync_topbar_timer();
     }
 
     fn sync_topbar_visibility(&mut self) {
@@ -2928,23 +2987,24 @@ impl App {
         self.sync_promoted_tray_items();
     }
 
-    /// 仅当顶部栏可见且展示输入法项时启用 200ms 轻量校对，实时响应 Shift 等内部切换。
-    fn sync_ime_timer(&mut self) {
+    /// 顶栏可见且展示输入法或跟随前台最大化窗口时才启用 200ms 校对。
+    fn sync_topbar_timer(&mut self) {
         let need = !self.exiting
             && self.topbar_visible
             && self.config.topbar.enabled
             && !self.topbars.is_empty()
-            && self.config.topbar.has_status("ime")
-            && !self.snap.fullscreen;
-        if need && !self.ime_timer_on {
-            self.ime_timer_on = true;
+            && !self.snap.fullscreen
+            && (self.config.topbar.has_status("ime")
+                || self.topbars.iter().any(|bar| bar.tracks_foreground(self.snap.foreground)));
+        if need && !self.topbar_timer_on {
+            self.topbar_timer_on = true;
             unsafe {
-                let _ = SetTimer(self.hwnd, TIMER_IME_SYNC, 200, None);
+                let _ = SetTimer(self.hwnd, TIMER_TOPBAR_SYNC, 200, None);
             }
-        } else if !need && self.ime_timer_on {
-            self.ime_timer_on = false;
+        } else if !need && self.topbar_timer_on {
+            self.topbar_timer_on = false;
             unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_IME_SYNC);
+                let _ = KillTimer(self.hwnd, TIMER_TOPBAR_SYNC);
             }
         }
     }
@@ -3665,7 +3725,7 @@ impl App {
             }
         }
         self.sync_edge_timer();
-        self.sync_ime_timer();
+        self.sync_topbar_timer();
         self.ensure_frame();
     }
 
@@ -3857,7 +3917,8 @@ impl App {
             TIMER_TOPBAR_LEAVE_SYNC => {
                 self.confirm_external_mouse_leave_for_topbar();
             }
-            TIMER_IME_SYNC => {
+            TIMER_TOPBAR_SYNC => {
+                self.recheck_caption_after_input();
                 self.sync_ime_status(false);
             }
             TIMER_IME_RECHECK => {
@@ -4143,6 +4204,12 @@ impl App {
     fn update_monitor_snapshot(&mut self) {
         let next = monitor::snapshot();
         if self.snap.foreground != next.foreground {
+            // 独立预览窗关闭后，底层最大化窗口可能一直是融合目标；回到前台也要重新取色。
+            for bar in &mut self.topbars {
+                if bar.tracks_foreground(next.foreground) {
+                    bar.color_dirty = true;
+                }
+            }
             if let Some(TrayWork::Refresh { cancel, .. }) = &self.tray_work {
                 cancel.cancel();
             }
@@ -7043,6 +7110,29 @@ mod tests {
     }
 
     #[test]
+    fn caption_probe_catches_in_place_preview_close_then_goes_idle() {
+        // 最后一次输入后，每 200ms 校对；即使第一次仍是预览动画，第二次也能取到原色。
+        let mut last = None;
+        let mut probes = Vec::new();
+        for now in (1100..=3100).step_by(200) {
+            if caption_probe_due(now, 1000, last) {
+                probes.push(now);
+                last = Some(now);
+            }
+        }
+        assert_eq!(probes, [1100, 1500]);
+        // 关闭前刚采过一次时，第一轮被限频，仍能在动画结束后补采。
+        assert!(!caption_probe_due(1200, 1000, Some(990)));
+        assert!(caption_probe_due(1400, 1000, Some(990)));
+        assert!(caption_probe_due(1800, 1000, Some(1400)));
+        // 连续操作时不逐次采样，系统运行约 49.7 天后计数回绕仍按实际间隔判断。
+        assert!(!caption_probe_due(1700, 1699, last));
+        assert!(caption_probe_due(1900, 1899, last));
+        assert!(caption_probe_due(100, u32::MAX - 10, Some(u32::MAX - 320)));
+        assert!(!caption_probe_due(100, u32::MAX - 10, Some(u32::MAX - 80)));
+    }
+
+    #[test]
     fn transient_popups_do_not_break_maximized_bar_fusion() {
         let mut snap = MonitorState::default();
         snap.maximized_windows.push(MaximizedWindow {
@@ -7756,7 +7846,7 @@ mod tests {
             last_frame: Instant::now(),
             frame_on: false,
             edge_timer_on: false,
-            ime_timer_on: false,
+            topbar_timer_on: false,
             slow_ticks: 0,
             last_clock: String::new(),
             last_ime: String::new(),
@@ -7790,6 +7880,7 @@ mod tests {
             color_sampling: None,
             color_token: 0,
             color_busy: false,
+            last_caption_probe: None,
             dock_color_token: 0,
             dock_color_busy: false,
             last_beat: Instant::now(),
@@ -7804,7 +7895,7 @@ mod tests {
                 unsafe {
                     let _ = KillTimer(self.0.hwnd, TIMER_FRAME);
                     let _ = KillTimer(self.0.hwnd, TIMER_EDGE);
-                    let _ = KillTimer(self.0.hwnd, TIMER_IME_SYNC);
+                    let _ = KillTimer(self.0.hwnd, TIMER_TOPBAR_SYNC);
                     let _ = KillTimer(self.0.hwnd, TIMER_IME_RECHECK);
                 }
                 uninstall_overlay_hooks();
