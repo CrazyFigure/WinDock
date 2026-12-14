@@ -24,7 +24,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEINPUT,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     VIRTUAL_KEY, VK_B, VK_LWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -242,12 +242,29 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
         item.registration?;
         item.app_exe.as_deref().map(canonical_exe_lower)
     }).collect();
+    // 主界面可能在安装目录下的子模块中。只合并同一安装树内名称相符、双向唯一的窗口和托盘入口。
+    // 共享目录、多个同名实例和已有独立托盘的主程序均保留各自入口。
+    let mut companions = HashMap::new();
+    for app in apps.iter().filter(|app| !app.key.is_empty() && !registered_paths.contains(&app.key)) {
+        let label = app.label.trim().to_lowercase();
+        if label.chars().count() < 2 {
+            continue;
+        }
+        let mut candidates = uia_items.iter().filter(|tray| {
+            tray.registration.is_some() && tray.name.trim().to_lowercase().starts_with(&label)
+                && tray.app_exe.as_deref().is_some_and(|exe| tray_popup::same_app_bundle(&canonical_exe_lower(exe), &app.key))
+        });
+        if let Some(tray) = candidates.next().filter(|tray| candidates.next().is_none() && tray_entry_is_unique(tray, uia_items)) {
+            companions.entry(&tray.key).and_modify(|slot| *slot = None).or_insert(Some(app));
+        }
+    }
     let mut icons_by_pid = HashMap::new();
     for pid in uia_items.iter().filter(|item| item.app_exe.is_some()).filter_map(|item| item.owner_pid) {
         *icons_by_pid.entry(pid).or_insert(0) += 1;
     }
     let mut items: Vec<_> = apps.iter().filter(|app| {
         !app.key.is_empty() && !registered_paths.contains(&canonical_exe_lower(&app.exe))
+            && !companions.values().flatten().any(|other| other.key == app.key)
     }).map(|app| TrayItem {
         key: format!("app:{}", app.key),
         name: app.label.clone(),
@@ -279,6 +296,11 @@ pub fn build_shelf_items(apps: &[crate::monitor::RuntimeApp], uia_items: &[TrayI
                         item.app_icon_key = Some(app.icon_key());
                     }
                 }
+            }
+            if let Some(Some(app)) = companions.get(&tray.key) {
+                // 保留原生回调和菜单身份，同时让原先固定的窗口键跟随托盘入口。
+                item.legacy_keys.push(format!("app:{}", app.key));
+                item.app_hwnds.extend(app.windows.iter().map(|window| window.hwnd.0 as isize));
             }
             items.push(item);
             continue;
@@ -2192,8 +2214,15 @@ fn find_target<'a>(
         .filter_map(|button| name_match(&button.item.name, &item.name).map(|rank| (button, rank))))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayMouseAction {
+    Left,
+    DoubleLeft,
+    Right,
+}
+
 /// 在 UIA 未提供动作时，把一组完整鼠标事件交给仍在该位置的原生按钮。
-fn click_button(button: &NativeButton, right: bool, cancel: &CancelSignal) -> (bool, Option<CursorMove>) {
+fn click_button(button: &NativeButton, action: TrayMouseAction, cancel: &CancelSignal) -> (bool, Option<CursorMove>) {
     let Some(rect) = (unsafe { button.element.CurrentBoundingRectangle().ok() }) else {
         return (false, None);
     };
@@ -2217,16 +2246,14 @@ fn click_button(button: &NativeButton, right: bool, cancel: &CancelSignal) -> (b
     let sent = if moved_to == point && belongs_to(button.root, point)
         && !crate::topbar::any_mouse_button_down() && !cancel.is_canceled()
     {
-        if right {
+        if action == TrayMouseAction::Right {
             MenuPlacement::set_live_source(point);
         }
-        let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) }
-            else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
-        send_tray_mouse_click(down, up)
+        send_tray_mouse_click(action)
     } else {
         false
     };
-    if sent && right {
+    if sent && action == TrayMouseAction::Right {
         (true, Some(cursor_move))
     } else {
         // 用户已移动光标时保留其新位置。
@@ -2236,8 +2263,11 @@ fn click_button(button: &NativeButton, right: bool, cancel: &CancelSignal) -> (b
 }
 
 /// 按下与抬起在同一批次入队，标记用于阻止 WinDock 消费自己的合成点击。
-fn send_tray_mouse_click(down: MOUSE_EVENT_FLAGS, up: MOUSE_EVENT_FLAGS) -> bool {
-    let events = [down, up].map(|flags| INPUT {
+fn send_tray_mouse_click(action: TrayMouseAction) -> bool {
+    // 双击必须在同一批输入中完成，避免分次移动光标后第二击落到别处。
+    let (down, up) = if action == TrayMouseAction::Right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) }
+        else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
+    let events = [down, up, down, up].map(|flags| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT {
             dwFlags: flags,
@@ -2245,12 +2275,13 @@ fn send_tray_mouse_click(down: MOUSE_EVENT_FLAGS, up: MOUSE_EVENT_FLAGS) -> bool
             ..Default::default()
         } },
     });
-    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
-    if sent == 1 {
+    let events = if action == TrayMouseAction::DoubleLeft { &events[..] } else { &events[..2] };
+    let sent = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if sent % 2 == 1 {
         // 部分提交时结束本次合成按键，不在稍后检查或修改用户的物理按键。
-        unsafe { SendInput(&events[1..], std::mem::size_of::<INPUT>() as i32); }
+        unsafe { SendInput(&events[1..2], std::mem::size_of::<INPUT>() as i32); }
     }
-    sent == 2
+    sent == events.len()
 }
 
 /// 只有明确知道托盘归属时才交接一次前台权限。
@@ -2299,6 +2330,36 @@ fn one_new_tray_window(
 ) -> Option<(isize, u32)> {
     let mut shown = after.difference(before);
     shown.next().copied().filter(|_| shown.next().is_none())
+}
+
+/// 仅当原生回调本身就是隐藏的普通主窗口时，才有依据在单击无响应后尝试双击。
+/// 消息窗口、工具窗和已经可见的窗口都不能作为补发依据。
+fn hidden_callback_window(item: &TrayItem) -> bool {
+    let (Some(handle), Some(pid)) = (item.callback_hwnd, item.owner_pid) else { return false };
+    let hwnd = HWND(handle as *mut _);
+    crate::taskbar::window_pid(hwnd) == pid && !unsafe { IsWindowVisible(hwnd).as_bool() }
+        && crate::monitor::is_restorable_app_window(hwnd)
+}
+
+/// 只有点击期间未切换应用、未产生新输入且 Shell 槽位仍属于原实例，才能补发鼠标操作。
+fn retry_double_click(
+    button: &NativeButton, entry: &Registration, foreground: HWND, input_tick: u32, cancel: &CancelSignal,
+) -> bool {
+    let active = unsafe { GetForegroundWindow() };
+    if active != foreground && !(crate::taskbar::window_pid(active) == crate::taskbar::window_pid(button.root)
+        && crate::monitor::is_transient_tray_or_popup_class(&crate::win32::class_name(active)))
+    {
+        return false;
+    }
+    if !hidden_callback_window(&button.item)
+        || !entry.live_rect().is_some_and(|rect| same_overflow_slot(rect, button.button_rect))
+        // 单击可能已经打开无激活菜单，避免后续双击把它关掉。
+        || tray_popup::popup_windows().into_iter().any(|hwnd| Some(crate::taskbar::window_pid(hwnd)) == entry.owner_pid)
+        || !cancel.can_retry_click(input_tick)
+    {
+        return false;
+    }
+    click_button(button, TrayMouseAction::DoubleLeft, cancel).0
 }
 
 fn invoke(
@@ -2426,12 +2487,28 @@ fn invoke(
         pids.dedup();
         let exes: Vec<_> = button.item.app_exe.iter().chain(item.app_exe.iter()).cloned().collect();
         let elevated = pids.iter().any(|&pid| is_process_elevated(pid));
+        let element = button.element.cast::<IUIAutomationElement3>().ok();
+        let mouse_first = cache.menu_uses_mouse(&button.item.key);
+        // 无激活自绘菜单依赖原前台，弹出后再隐藏 Explorer 会令它立即失焦关闭。
+        // 主区 UIA 控件可以跨显隐使用，先收回借用，再由同一控件打开菜单。
+        let borrowed = reveal.as_ref().filter(|_| !button.item.overflow && !mouse_first && element.is_some());
+        if let Some(display) = borrowed {
+            display.peek.set_visible(false);
+            wait_until_cancel(cancel, || !crate::taskbar::is_visible(tray));
+        }
         let opened = MenuPlacement::new(anchor, center(button.button_rect), cursor, &item.app_hwnds, &pids, &exes, elevated)
             .open_at(
-                cache.menu_uses_mouse(&button.item.key),
-                || button.element.cast::<IUIAutomationElement3>()
-                    .is_ok_and(|el| !cancel.is_canceled() && unsafe { el.ShowContextMenu().is_ok() }),
-                || if stopped() { (false, None) } else { click_button(button, true, cancel) },
+                mouse_first,
+                || element.as_ref().is_some_and(|el| !cancel.is_canceled() && unsafe { el.ShowContextMenu().is_ok() }),
+                || {
+                    // 旧版控件隐藏后可能失效，仅在 UIA 明确失败时恢复原生按钮并重新校验落点。
+                    if let Some(display) = borrowed.filter(|_| !stopped()) {
+                        if display.peek.set_visible(true) {
+                            wait_until_cancel(cancel, || surface_on_screen(tray));
+                        }
+                    }
+                    if stopped() { (false, None) } else { click_button(button, TrayMouseAction::Right, cancel) }
+                },
             );
         if let Some(window) = opened.window {
             cache.remember_menu_input(&button.item.key, opened.used_mouse);
@@ -2456,10 +2533,13 @@ fn invoke(
         };
         let before = visible_tray_windows(owns_pid);
         // 优先让 Explorer 发送原生激活通知，应用自行决定创建、恢复或切换哪个窗口。
+        let retry_entry = registered.as_deref().and_then(|entries| entries.iter()
+            .find(|entry| Some(entry.id) == button.item.registration))
+            .filter(|_| before.is_empty() && !shared_owner && hidden_callback_window(window_item));
         let dispatched = invoke_element(&button.element)
-            || (!cancel.is_canceled() && click_button(button, false, cancel).0);
+            || (!cancel.is_canceled() && click_button(button, TrayMouseAction::Left, cancel).0);
         if dispatched {
-            let input_tick = tray_popup::last_input_tick();
+            let mut input_tick = tray_popup::last_input_tick();
             // 等应用自行切换到前台，或记录一次确实显示在底层的目标窗口。
             let arrived = || {
                 let active = unsafe { GetForegroundWindow() };
@@ -2474,7 +2554,19 @@ fn invoke(
                 }
                 false
             };
-            let _ = wait_until_timeout(Some(cancel), Duration::from_millis(650), arrived);
+            // UIA 成功只说明 Explorer 接收了单击。先留出窗口显示时间，未响应时才补一次原生双击。
+            if let (Some(entry), Some(tick)) = (retry_entry, input_tick) {
+                if !wait_until_timeout(Some(cancel), Duration::from_millis(350), arrived) && !stopped() {
+                    if visible_tray_windows(owns_pid).is_empty()
+                        && retry_double_click(button, entry, foreground, tick, cancel)
+                    {
+                        input_tick = tray_popup::last_input_tick();
+                    }
+                    let _ = wait_until_timeout(Some(cancel), Duration::from_millis(300), arrived);
+                }
+            } else {
+                let _ = wait_until_timeout(Some(cancel), Duration::from_millis(650), arrived);
+            }
             if !cancel.is_canceled() {
                 if let Some(input_tick) = input_tick {
                     if let Some((handle, pid)) = one_new_tray_window(&before, &visible_tray_windows(owns_pid)) {
@@ -3485,6 +3577,35 @@ mod tests {
     }
 
     #[test]
+    fn companion_window_and_tray_share_one_entry_and_migrate_the_pin() {
+        let exe = r"c:\apps\manager\v1\ui\main.exe";
+        let app = RuntimeApp {
+            key: exe.into(), exe: exe.into(), label: "电脑管家".into(),
+            windows: vec![WinInfo {
+                hwnd: HWND(7 as *mut _), pid: 71, title: "电脑管家".into(), exe: exe.into(),
+                exe_raw: exe.into(), aumid: None, display_name: "电脑管家".into(), minimized: false,
+            }],
+        };
+        let tray = TrayItem {
+            name: "电脑管家实时防护".into(), owner_pid: Some(70), callback_hwnd: Some(6),
+            ..registered_tray_item(r"C:\Apps\Manager\v1\tray.exe", 10)
+        };
+        let shelf = build_shelf_items(std::slice::from_ref(&app), std::slice::from_ref(&tray));
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(shelf[0].app_hwnds, [7]);
+        assert_eq!(shelf[0].callback_hwnd, Some(6));
+        assert_eq!(shelf[0].owner_pid, Some(70));
+        let old_pin = format!("app:{exe}");
+        assert_eq!(resolve_pinned_keys(&[old_pin, tray.key.clone()], &shelf), [tray.key.clone()]);
+
+        // 同一个应用有两份独立注册时不能猜测窗口归属，也不能吞掉同目录的其他工具。
+        let second = TrayItem { name: tray.name.clone(), ..registered_tray_item(tray.app_exe.as_ref().unwrap(), 11) };
+        assert_eq!(build_shelf_items(std::slice::from_ref(&app), &[tray.clone(), second]).len(), 3);
+        let other = RuntimeApp { label: "更新助手".into(), ..app };
+        assert_eq!(build_shelf_items(&[other], &[tray]).len(), 2);
+    }
+
+    #[test]
     fn registered_pin_keeps_its_dragged_position_when_window_closes_and_reopens() {
         let exe = r"C:\Software\Weixin\Weixin.exe";
         let app_key = r"app:c:\software\weixin\weixin.exe";
@@ -3952,8 +4073,17 @@ mod tests {
         unsafe { SetWindowPos(blocker.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap(); }
         let before = visible_tray_windows(|owner| owner == pid);
 
+        // 仅隐藏且进程身份相符的主窗口可以触发双击补偿，第一次回调显示后立即失效。
+        let mut callback = registered_tray_item("demo.exe", 10);
+        callback.callback_hwnd = Some(opened.0.0 as isize);
+        callback.owner_pid = Some(pid + 1);
+        assert!(!hidden_callback_window(&callback));
+        callback.owner_pid = Some(pid);
+        assert!(hidden_callback_window(&callback));
+
         // 模拟原生托盘回调把窗口显示在已有窗口后方。
         unsafe { SetWindowPos(opened.0, blocker.0, 0, 0, 0, 0, flags).unwrap(); }
+        assert!(!hidden_callback_window(&callback));
         let (handle, owner) = one_new_tray_window(&before, &visible_tray_windows(|owner| owner == pid)).unwrap();
         assert_eq!(handle, opened.0.0 as isize);
         assert_eq!(unsafe { GetWindow(opened.0, GW_HWNDPREV) }.unwrap(), blocker.0);

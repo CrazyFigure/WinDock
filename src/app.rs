@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::io::IntoRawHandle;
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -888,7 +888,7 @@ thread_local! {
     // 底层钩子在主消息线程安装并回调，使用线程局部存储避免跨线程锁竞争
     static OVERLAY_HOOKS: RefCell<OverlayHooks> = RefCell::new(OverlayHooks::default());
     // 只保存操作序号，鼠标移动和 WinDock 自己合成的托盘输入不改变序号。
-    static DISCRETE_INPUT_SEQUENCE: Cell<usize> = const { Cell::new(0) };
+    static DISCRETE_INPUT_SEQUENCE: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 }
 
 /// 两类低级钩子均已安装时，取当前线程的离散操作序号。
@@ -896,7 +896,7 @@ fn tray_input_sequence() -> Option<usize> {
     OVERLAY_HOOKS.with(|slot| {
         let hooks = slot.try_borrow().ok()?;
         (!hooks.mouse.is_invalid() && !hooks.keyboard.is_invalid())
-            .then(|| DISCRETE_INPUT_SEQUENCE.get())
+            .then(|| DISCRETE_INPUT_SEQUENCE.with(|seq| seq.load(Ordering::Relaxed)))
     })
 }
 
@@ -906,7 +906,7 @@ fn count_tray_input(message: u32, extra_info: usize) {
         && matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
             | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN)
     {
-        DISCRETE_INPUT_SEQUENCE.set(DISCRETE_INPUT_SEQUENCE.get().wrapping_add(1));
+        DISCRETE_INPUT_SEQUENCE.with(|seq| seq.fetch_add(1, Ordering::Relaxed));
     }
 }
 
@@ -5550,8 +5550,12 @@ impl App {
                 input_sequence: None, queued_click: None, started_at: Instant::now(),
             });
             self.sync_overlay_hooks();
-            if let Some(TrayWork::Click { input_sequence, .. }) = &mut self.tray_work {
+            if let Some(TrayWork::Click { input_sequence, cancel, .. }) = &mut self.tray_work {
                 *input_sequence = tray_input_sequence();
+                // 工作线程与结果处理共用本次点击的输入序号，移动鼠标不会打断窗口唤起。
+                if let Some(start) = *input_sequence {
+                    cancel.watch_click_input(DISCRETE_INPUT_SEQUENCE.with(Arc::clone), start);
+                }
             }
         } else {
             self.taskbar.end_tray_peek();
@@ -7098,15 +7102,19 @@ mod tests {
 
     #[test]
     fn tray_focus_tracks_discrete_input_and_ignores_pointer_motion() {
-        let before = DISCRETE_INPUT_SEQUENCE.get();
+        let sequence = DISCRETE_INPUT_SEQUENCE.with(Arc::clone);
+        let before = sequence.load(Ordering::Relaxed);
+        let click = CancelSignal::new();
+        click.watch_click_input(sequence.clone(), before);
         count_tray_input(WM_MOUSEMOVE, 0);
         count_tray_input(WM_KEYDOWN, crate::topbar::tray_popup::TRAY_INPUT_EXTRA_INFO);
         count_tray_input(WM_LBUTTONDOWN, crate::topbar::tray_popup::TRAY_INPUT_EXTRA_INFO);
-        assert_eq!(DISCRETE_INPUT_SEQUENCE.get(), before);
+        assert!(click.can_retry_click(0));
         count_tray_input(WM_MOUSEHWHEEL, 0);
         count_tray_input(WM_LBUTTONDOWN, 0);
         count_tray_input(WM_SYSKEYDOWN, 0);
-        assert_eq!(DISCRETE_INPUT_SEQUENCE.get(), before.wrapping_add(3));
+        assert_eq!(sequence.load(Ordering::Relaxed), before.wrapping_add(3));
+        assert!(!click.can_retry_click(0));
     }
 
     #[test]

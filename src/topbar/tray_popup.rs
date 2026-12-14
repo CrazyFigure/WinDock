@@ -93,6 +93,8 @@ fn any_mouse_button_down() -> bool {
 /// 可立即唤醒等待线程的轻量取消信号，确保 Dock 交互或鼠标移入底部时毫秒级中断后台托盘采样。
 pub(crate) struct CancelSignal {
     canceled: AtomicBool,
+    // 点击线程启动后主线程才装好钩子，每次请求只登记一次输入序号。
+    click_input: OnceLock<(Arc<AtomicUsize>, usize)>,
     lock: Mutex<bool>,
     cv: Condvar,
     has_input_guard: bool,
@@ -104,6 +106,7 @@ impl CancelSignal {
     pub fn new() -> Self {
         Self {
             canceled: AtomicBool::new(false),
+            click_input: OnceLock::new(),
             lock: Mutex::new(false),
             cv: Condvar::new(),
             has_input_guard: false,
@@ -145,6 +148,19 @@ impl CancelSignal {
             foreground: external_foreground(unsafe { GetForegroundWindow() }),
             ..Self::new()
         }
+    }
+
+    /// 只共享计数器，不向托盘线程传递键盘或鼠标内容。
+    pub fn watch_click_input(&self, sequence: Arc<AtomicUsize>, start: usize) {
+        let _ = self.click_input.set((sequence, start));
+    }
+
+    /// 补发前拒绝已取消或发生新操作的请求，钩子不可用时保守检查系统输入时间。
+    pub(crate) fn can_retry_click(&self, tick: u32) -> bool {
+        !self.is_canceled() && self.click_input.get().map_or_else(
+            || last_input_tick() == Some(tick),
+            |(sequence, start)| sequence.load(Ordering::Relaxed) == *start,
+        )
     }
 
     pub fn cancel(&self) {
@@ -1198,7 +1214,7 @@ fn window_popup_kind(hwnd: HWND) -> Option<PopupKind> {
     }
 }
 
-fn popup_windows() -> Vec<HWND> {
+pub(super) fn popup_windows() -> Vec<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd).as_bool() && window_popup_kind(hwnd).is_some() {
             (*(data.0 as *mut Vec<HWND>)).push(hwnd);
@@ -1331,6 +1347,12 @@ pub(super) fn same_app_bundle(a: &str, b: &str) -> bool {
         && matches!(l_str.as_bytes().get(s_str.len()), Some(b'\\') | Some(b'/'))
 }
 
+/// 部分不激活的分层菜单自行按指针定位，每次悬停重绘都会回到原位。
+/// 已在点击图标处弹出的菜单保留应用坐标，避免用户移入后菜单项在指针下跳动。
+fn keep_native_popup_position(ex_style: WINDOW_EX_STYLE, rect: RECT, anchor: RECT) -> bool {
+    ex_style.contains(WS_EX_NOACTIVATE | WS_EX_LAYERED) && rects_intersect(rect, anchor)
+}
+
 /// 将指定已捕获菜单窗口与顶部栏锚点对齐，返回当前窗口矩形与本次是否实际调整了位置。
 fn align_menu_to_anchor(hwnd: HWND, anchor: RECT) -> Option<(RECT, bool)> {
     if hwnd.0.is_null() || unsafe { !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() } {
@@ -1342,6 +1364,10 @@ fn align_menu_to_anchor(hwnd: HWND, anchor: RECT) -> Option<(RECT, bool)> {
         || rect.bottom <= rect.top
     {
         return None;
+    }
+    let ex_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32);
+    if keep_native_popup_position(ex_style, rect, anchor) {
+        return Some((rect, false));
     }
     let monitor = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
     let monitor = monitor_info(monitor)?;
@@ -1791,6 +1817,18 @@ impl MenuPlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layered_menu_at_icon_keeps_native_hover_coordinates() {
+        let anchor = RECT { left: 600, top: 0, right: 660, bottom: 60 };
+        let menu = RECT { left: 552, top: 0, right: 960, bottom: 300 };
+        let style = WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        assert!(keep_native_popup_position(style, menu, anchor));
+        // 仍在原生任务栏处的菜单必须搬回顶栏，普通菜单也沿用原有定位规则。
+        assert!(!keep_native_popup_position(style, RECT { top: 700, bottom: 1000, ..menu }, anchor));
+        assert!(!keep_native_popup_position(WS_EX_LAYERED, menu, anchor));
+        assert!(!keep_native_popup_position(WS_EX_NOACTIVATE, menu, anchor));
+    }
 
     #[test]
     fn anchored_menu_stays_inside_the_clicked_monitor() {
