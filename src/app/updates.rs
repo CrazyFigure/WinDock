@@ -8,9 +8,9 @@ use super::App;
 use crate::config::Config;
 use crate::update::{self, prompt::Prompt, CheckResult, UpdateBundle, WorkerEvent};
 
-// 与 WinLaunchpad 一样，启动后等 10 秒首次检测，常驻运行时每 4 小时复查。
+// 与 WinLaunchpad 一样，启动后等 10 秒首次检测，常驻运行时每 30 分钟复查。
 const STARTUP_DELAY: Duration = Duration::from_secs(10);
-const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 // 启动时网络可能尚未就绪，检测或展示失败后短暂等待再试，避免每个定时器周期都重试。
 const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -312,7 +312,9 @@ mod tests {
         assert!(state.auto_check_due(true, retry));
         state.schedule_after_check(retry, &CheckResult::Latest);
         assert!(!state.auto_check_due(true, retry + RETRY_INTERVAL));
-        assert!(state.auto_check_due(true, retry + CHECK_INTERVAL));
+        let regular = retry + Duration::from_secs(30 * 60);
+        assert!(!state.auto_check_due(true, regular - Duration::from_secs(1)));
+        assert!(state.auto_check_due(true, regular));
     }
 
     #[test]
