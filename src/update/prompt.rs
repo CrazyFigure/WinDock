@@ -52,11 +52,27 @@ impl Prompt {
         bundle: &UpdateBundle,
     ) -> windows::core::Result<Self> {
         let prompt = Self::create(owner, appearance, bundle)?;
+        prompt.show(SW_SHOW)?;
         unsafe {
-            let _ = ShowWindow(prompt.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(prompt.hwnd);
         }
         Ok(prompt)
+    }
+
+    /// 只有窗口实际可见才算提醒成功，避免启动时的隐藏或最小化状态消耗本次提醒。
+    fn show(&self, command: SHOW_WINDOW_CMD) -> windows::core::Result<()> {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, command);
+            let visible = || IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool();
+            if !visible() {
+                // 恢复时先不抢焦点，正式打开后由调用方统一请求前台。
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                if !visible() {
+                    return Err(windows::core::Error::new(E_FAIL, "更新提示窗口未显示"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 创建并布局窗口，交给调用方选择何时显示。
@@ -568,22 +584,25 @@ fn invalidate(hwnd: HWND) {
 }
 
 fn register_class() -> windows::core::Result<()> {
-    static RESULT: OnceLock<windows::core::Result<()>> = OnceLock::new();
-    RESULT
-        .get_or_init(|| unsafe {
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: hinstance(),
-                hCursor: LoadCursorW(None, IDC_ARROW)?,
-                lpszClassName: w!("WinDockUpdatePrompt"),
-                ..Default::default()
-            };
-            if RegisterClassW(&class) == 0 {
-                return Err(windows::core::Error::from_win32());
-            }
-            Ok(())
-        })
-        .clone()
+    // 仅缓存成功的注册，临时失败后允许下一次自动检查重新注册。
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    if REGISTERED.get().is_some() {
+        return Ok(());
+    }
+    unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: hinstance(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("WinDockUpdatePrompt"),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(windows::core::Error::from_win32());
+        }
+    }
+    let _ = REGISTERED.set(());
+    Ok(())
 }
 
 /// 处理原生边框、按钮、键盘与 DPI 消息，不获取主窗口状态。
@@ -715,12 +734,12 @@ mod tests {
             }],
             local_path: None,
         };
-        // 不激活测试窗口，避免干扰并行运行的输入法和前台窗口测试。
+        // 模拟首次显示被隐藏，验证恢复后窗口仍可用。
         let mut prompt = Prompt::create(HWND::default(), &appearance, &bundle).unwrap();
         let hwnd = prompt.hwnd;
         let notes = prompt.view.notes;
+        prompt.show(SW_HIDE).unwrap();
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             assert!(IsWindowVisible(hwnd).as_bool());
             assert_ne!(
                 GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0,

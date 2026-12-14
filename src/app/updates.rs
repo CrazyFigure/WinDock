@@ -11,6 +11,8 @@ use crate::update::{self, prompt::Prompt, CheckResult, UpdateBundle, WorkerEvent
 // 与 WinLaunchpad 一样，启动后等 10 秒首次检测，常驻运行时每 4 小时复查。
 const STARTUP_DELAY: Duration = Duration::from_secs(10);
 const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+// 启动时网络可能尚未就绪，检测或展示失败后短暂等待再试，避免每个定时器周期都重试。
+const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// 只有自动检查的可用结果会触发提醒。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,14 @@ impl UpdateState {
 
     fn auto_check_due(&self, enabled: bool, now: Instant) -> bool {
         enabled && self.activity == Activity::Idle && now >= self.next_check
+    }
+
+    /// 手动检测失败也不能把下一次自动检查推迟到四小时后。
+    fn schedule_after_check(&mut self, now: Instant, result: &CheckResult) {
+        self.next_check = now + match result {
+            CheckResult::Failed(_) => RETRY_INTERVAL,
+            CheckResult::Latest | CheckResult::Available(_) => CHECK_INTERVAL,
+        };
     }
 
     pub fn close_prompt(&mut self) {
@@ -213,7 +223,7 @@ impl App {
         if automatic && !self.config.general.auto_check_update {
             return;
         }
-        self.update.next_check = Instant::now() + CHECK_INTERVAL;
+        self.update.schedule_after_check(Instant::now(), &result);
         match result {
             CheckResult::Available(bundle) => {
                 let version = bundle.version.clone();
@@ -239,7 +249,11 @@ impl App {
                             self.update.prompt = Some(prompt);
                             self.update.prompted_versions.insert(version);
                         }
-                        Err(err) => crate::log::log(&format!("创建更新提示窗口失败：{err}")),
+                        Err(err) => {
+                            // 保留设置页的更新入口，复查版本后再尝试弹窗。
+                            self.update.next_check = Instant::now() + RETRY_INTERVAL;
+                            crate::log::log(&format!("显示更新提示窗口失败：{err}"));
+                        }
                     }
                 }
                 self.update.bundle = Some(bundle);
@@ -286,6 +300,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_check_retries_early_and_success_restores_normal_interval() {
+        let now = Instant::now();
+        let mut state = UpdateState::new(now);
+        let retry = now + Duration::from_secs(300);
+        state.schedule_after_check(now, &CheckResult::Failed("网络不可用".into()));
+        assert!(!state.auto_check_due(true, retry - Duration::from_secs(1)));
+        assert!(!state.auto_check_due(false, retry));
+        assert!(state.auto_check_due(true, retry));
+        state.schedule_after_check(retry, &CheckResult::Latest);
+        assert!(!state.auto_check_due(true, retry + RETRY_INTERVAL));
+        assert!(state.auto_check_due(true, retry + CHECK_INTERVAL));
+    }
 
     #[test]
     fn automatic_check_waits_for_startup_and_suspends_while_busy_or_disabled() {
