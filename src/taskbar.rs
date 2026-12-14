@@ -29,11 +29,12 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, ABS_AUTOHIDE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, PostMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    FindWindowExW, FindWindowW, GetClientRect, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos,
     ShowWindowAsync, EVENT_OBJECT_SHOW, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNA, WINDOW_EX_STYLE, WS_EX_LAYERED,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WS_EX_LAYERED,
 };
 
 use crate::config::Store;
@@ -328,6 +329,48 @@ fn full_window_region(hwnd: HWND) -> Option<RECT> {
     Some(RECT { left: 0, top: 0, right: bounds.right - bounds.left, bottom: bounds.bottom - bounds.top })
 }
 
+/// Win11 默认高度的任务栏挤满后，开始按钮会从约 45×48 缩到 33×48。
+/// 用同一窗口的宽高比识别紧凑布局，避免把不同 DPI 或整体变矮的小任务栏当成异常。
+fn compact_buttons(start: RECT) -> bool {
+    start.right > 0 && start.right * 4 < start.bottom * 3
+}
+
+/// 隐藏期间托盘和应用按钮可能挤满主屏，空间释放后 Explorer 仍沿用紧凑布局。
+/// 只让 XAML 内容重新测量一次宽松布局，再按实际可用宽度排版，由系统决定最终图标大小。
+fn refresh_primary_buttons(tray: HWND) {
+    unsafe {
+        let Ok(start) = FindWindowExW(tray, None, w!("Start"), None) else { return };
+        if !full_window_region(start).is_some_and(compact_buttons) {
+            return;
+        }
+        let Ok(content) = FindWindowExW(tray, None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
+            else { return };
+        let pid = window_pid(tray);
+        let mut client = RECT::default();
+        if window_pid(content) != pid || GetClientRect(tray, &mut client).is_err()
+            || client.right <= client.bottom || client.bottom <= 0 || full_window_region(content) != Some(client)
+            || !crate::win32::window_responsive(content, 80)
+        {
+            return;
+        }
+        // 留出从紧凑按钮恢复到常规按钮的宽度差。只调整内容子窗，不改变任务栏和工作区。
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let width = client.right + client.right / 2;
+        if SetWindowPos(content, None, 0, 0, width, client.bottom, flags).is_err() {
+            return;
+        }
+        // 同一帧内连续改宽会合并为一次布局。若此时发生切屏，按最新客户区归位。
+        std::thread::sleep(Duration::from_millis(50));
+        if window_pid(content) == pid && window_pid(tray) == pid {
+            let mut current = RECT::default();
+            if GetClientRect(tray, &mut current).is_ok() && current.right > 0 && current.bottom > 0 {
+                client = current;
+            }
+            let _ = SetWindowPos(content, None, 0, 0, client.right, client.bottom, flags);
+        }
+    }
+}
+
 /// Explorer 有时用完整矩形表示无裁剪。更复杂的原生区域留给 Explorer 管理。
 fn unclipped_region(hwnd: HWND) -> Option<bool> {
     let mut bounds = RECT::default();
@@ -373,12 +416,18 @@ fn set_secondary_transparent(hwnd: HWND, hidden: bool) -> bool {
         return false;
     }
     if !hidden {
+        // 先撤销全透明，再退出分层，避免合成器沿用最后一帧的零透明度。
+        unsafe { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA); }
         if !set_window_ex_style(hwnd, WINDOW_EX_STYLE(style.0 & !WS_EX_LAYERED.0)) {
             return false;
         }
         // 退出分层后请 Explorer 重新绘制原生窗口及其子窗口，保留当前其他扩展样式。
-        unsafe { let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN); }
-        return true;
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE
+                | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+        return window_ex_style(hwnd).is_some_and(|style| !style.contains(WS_EX_LAYERED));
     }
     if !layered && !set_window_ex_style(hwnd, style | WS_EX_LAYERED) {
         return false;
@@ -450,20 +499,48 @@ impl SecondaryClip {
         true
     }
 
-    /// 主进程异常退出时 Explorer 会同时清理 AppBar。给短暂忙碌的任务栏几次恢复机会。
-    fn restore(self, explorer_pid: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+    /// 显示事件和 AppBar 状态切换都可能再次改变区域，需读取实际结果。
+    fn released(self) -> bool {
         let hwnd = HWND(self.hwnd as *mut _);
-        loop {
-            if window_pid(hwnd) != explorer_pid || self.apply(false) {
-                return true;
+        (self.preserve_region || unsafe { GetWindowRgnBox(hwnd, &mut RECT::default()) } != NULLREGION)
+            && (!self.added_layer || window_ex_style(hwnd).is_some_and(|style| !style.contains(WS_EX_LAYERED)))
+    }
+}
+
+/// 常驻任务栏偶尔仍停在自动隐藏位置，只露出屏幕边缘。仅在同一屏底部已有匹配的
+/// 工作区预留时归位，避免误移动上下排列的其他屏幕、侧边任务栏或其他 AppBar。
+fn bottom_restore_top(bar: RECT, screen: RECT, work: RECT) -> Option<i32> {
+    let height = bar.bottom - bar.top;
+    (height > 0 && bar.left == screen.left && bar.right == screen.right
+        && screen.bottom - work.bottom == height
+        && bar.top > work.bottom && bar.top <= screen.bottom).then_some(work.bottom)
+}
+
+/// 从自动隐藏切回常驻时，WS_VISIBLE 并不保证任务栏已滑回屏幕。
+fn secondary_in_place(hwnd: HWND, monitors: &[crate::win32::MonitorInfo]) -> bool {
+    let mut bar = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut bar) }.is_err() || bar.right <= bar.left || bar.bottom <= bar.top {
+        return false;
+    }
+    // 工作区可能比窗口位置晚更新。只剩边缘可见时继续等待预留生效，不能提前清除恢复记录。
+    let center_x = bar.left + (bar.right - bar.left) / 2;
+    let center_y = bar.top + (bar.bottom - bar.top) / 2;
+    let mut on_screen = false;
+    for monitor in monitors {
+        let screen = monitor.rect;
+        on_screen |= (screen.left..screen.right).contains(&center_x)
+            && (screen.top..screen.bottom).contains(&center_y);
+        if let Some(top) = bottom_restore_top(bar, screen, monitor.work) {
+            // 防止 Explorer 在 WM_WINDOWPOSCHANGING 中又套用尚未刷新的缩回坐标。
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, bar.left, top, 0, 0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
             }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+            // 跨线程移动异步完成，下一轮再核实。
+            return false;
         }
     }
+    on_screen
 }
 
 impl RecoveryRecord {
@@ -490,44 +567,64 @@ impl RecoveryRecord {
     /// 独立恢复入口：按记录还原任务栏可见性与原始自动隐藏状态（不依赖主进程状态）。
     pub fn restore(&self) -> bool {
         HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        if self.restore_autohide {
-            set_autohide(self.original_autohide_state & ABS_AUTOHIDE != 0);
-        }
         // Explorer 已重建时新窗口由系统管理，旧句柄可能已被其他窗口复用。
         let bars: Vec<_> = find_taskbars().into_iter().filter(|&hwnd| {
             self.hidden_hwnds.contains(&(hwnd.0 as isize)) && window_pid(hwnd) == self.explorer_pid
         }).collect();
-        let mut restored = true;
+        // 先撤销副屏遮蔽，让 Explorer 在原生样式下完成自动隐藏切换和布局。
+        let clip_for = |hwnd: HWND| self.secondary_clips.iter().find(|clip| clip.hwnd == hwnd.0 as isize);
         for &hwnd in &bars {
-            if let Some(clip) = self.secondary_clips.iter().find(|clip| clip.hwnd == hwnd.0 as isize) {
-                restored &= clip.restore(self.explorer_pid);
+            if let Some(clip) = clip_for(hwnd) {
+                clip.apply(false);
+            } else if class_name(hwnd) == "Shell_TrayWnd" {
+                refresh_primary_buttons(hwnd);
             }
         }
         for &hwnd in &bars {
             show_window(hwnd);
         }
-        if abm_state() & ABS_AUTOHIDE != 0 || bars.is_empty() {
-            return restored;
+        let autohide = if self.restore_autohide {
+            let original = self.original_autohide_state & ABS_AUTOHIDE != 0;
+            set_autohide(original);
+            original
+        } else {
+            abm_state() & ABS_AUTOHIDE != 0
+        };
+        if bars.is_empty() {
+            return !self.restore_autohide || (abm_state() & ABS_AUTOHIDE != 0) == autohide;
         }
-        // Explorer 切回常驻时仍可能处理上一轮显隐消息。确认窗口连续两次可见后才交还恢复记录。
+        // 所有屏幕共用超时，连续两次确认可绘制后才清除记录。原本自动隐藏时允许窗口缩回。
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut visible_last_check = false;
+        let mut ready_last_check = false;
         loop {
             std::thread::sleep(Duration::from_millis(100));
-            let mut all_visible = true;
+            let state_ready = !self.restore_autohide || (abm_state() & ABS_AUTOHIDE != 0) == autohide;
+            let mut ready = state_ready;
             for &hwnd in &bars {
-                if window_pid(hwnd) == self.explorer_pid && !is_visible(hwnd) {
-                    all_visible = false;
+                if window_pid(hwnd) != self.explorer_pid {
+                    continue;
+                }
+                if let Some(clip) = clip_for(hwnd).filter(|clip| !clip.released()) {
+                    ready = false;
+                    clip.apply(false);
+                }
+                if autohide {
+                    continue;
+                }
+                if !is_visible(hwnd) {
+                    ready = false;
                     show_window(hwnd);
+                } else if state_ready && class_name(hwnd) == "Shell_SecondaryTrayWnd" {
+                    ready &= secondary_in_place(hwnd, &crate::win32::all_monitors());
                 }
             }
-            if all_visible && visible_last_check {
-                return restored;
+            if ready && ready_last_check {
+                return true;
             }
             if Instant::now() >= deadline {
                 return false;
             }
-            visible_last_check = all_visible;
+            ready_last_check = ready;
         }
     }
 }
@@ -921,6 +1018,33 @@ mod tests {
     }
 
     #[test]
+    fn compact_buttons_distinguishes_icon_shrink_from_small_taskbar() {
+        let button = |right, bottom| RECT { right, bottom, ..Default::default() };
+        // 主屏 200% 缩放，图标缩小后任务栏本身高度不变。
+        assert!(compact_buttons(button(66, 96)));
+        assert!(!compact_buttons(button(90, 96)));
+        assert!(compact_buttons(button(41, 60)));
+        assert!(!compact_buttons(button(56, 60)));
+        assert!(!compact_buttons(button(33, 32)));
+        assert!(!compact_buttons(button(0, 0)));
+    }
+
+    #[test]
+    fn secondary_returns_only_to_its_matching_reserved_bottom() {
+        // 左侧副屏 125% 缩放，任务栏缩到边缘仍有两个像素留在屏幕内。
+        let screen = RECT { left: -2560, top: 0, right: 0, bottom: 1440 };
+        let work = RECT { bottom: 1380, ..screen };
+        let hidden = RECT { top: 1438, bottom: 1498, ..screen };
+        assert_eq!(bottom_restore_top(hidden, screen, work), Some(1380));
+        assert_eq!(bottom_restore_top(RECT { top: 1440, bottom: 1500, ..screen }, screen, work), Some(1380));
+        assert_eq!(bottom_restore_top(RECT { top: 1380, ..screen }, screen, work), None);
+        // 未预留、其他应用栏占位或另一块屏幕都不能触发纠偏。
+        assert_eq!(bottom_restore_top(hidden, screen, screen), None);
+        assert_eq!(bottom_restore_top(hidden, screen, RECT { bottom: 1350, ..work }), None);
+        assert_eq!(bottom_restore_top(RECT { left: 0, right: 2880, ..hidden }, screen, work), None);
+    }
+
+    #[test]
     fn secondary_transparency_survives_an_explorer_region_reset_and_is_reversible() {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -940,12 +1064,34 @@ mod tests {
         let clip = SecondaryClip::from_window(window.0).unwrap();
         assert!(clip.added_layer);
         assert!(clip.apply(true));
+        // 窗口已经可见也可能仍被裁空，或在 Explorer 重置区域之后仍然全透明。
+        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(window.0, SW_SHOWNA); }
+        assert!(is_visible(window.0));
+        assert!(!clip.released());
         assert_eq!(unsafe { GetWindowRgnBox(window.0, &mut RECT::default()) }, NULLREGION);
         assert_ne!(unsafe { SetWindowRgn(window.0, HRGN::default(), true) }, 0);
         assert_eq!(window_layer_alpha(window.0), Some(0));
+        assert!(!clip.released());
         assert!(clip.apply(false));
+        assert!(clip.released());
         assert_eq!(window_ex_style(window.0), Some(before));
         assert_eq!(unclipped_region(window.0), Some(false));
+
+        // 延迟到达的空区域也需要单独修复，不依赖分层样式是否存在。
+        assert!(clip.apply_region(true));
+        assert!(!clip.released());
+        assert!(clip.apply(false));
+        assert!(clip.released());
+
+        // 用屏幕外的真实窗口模拟一个尚未完成工作区切换的副屏，不接触用户桌面。
+        let rect = RECT { left: -32000, top: -32100, right: -31936, bottom: -31998 };
+        let mut monitor = crate::win32::MonitorInfo {
+            hmonitor: Default::default(), rect, work: rect, primary: false, dpi: 96,
+        };
+        assert!(!secondary_in_place(window.0, &[monitor]));
+        monitor.work.bottom = rect.bottom - 24;
+        assert!(!secondary_in_place(window.0, &[monitor]));
+        assert!(secondary_in_place(window.0, &[monitor]));
     }
 
     #[test]
