@@ -2674,11 +2674,6 @@ pub fn icon_deviation_ratio(a: &IconPixels, b: &IconPixels) -> f32 {
 
 /// 注册缓存有效期：常规非溢出轮询复用该缓存，避免每次都枚举全部进程与解码注册表图标。
 const REGISTRATION_CACHE_TTL: Duration = Duration::from_secs(4);
-/// 实时抓图超过这么久没有成功抓取过，判定抓图路径失效，允许注册表快照覆盖。
-///
-/// 只看"是否成功抓取"，不看"像素是否变化"：图标本来就不该变，
-/// 按像素变化计时会把稳定图标误判为失效，从而放行陈旧快照覆盖实时画面。
-const LIVE_STALE: Duration = Duration::from_secs(20);
 /// 溢出面板被 Explorer 释放后的初始化冷却（仅显式同步使用，防止反复借用）。
 #[cfg_attr(not(test), allow(dead_code))]
 const OVERFLOW_INIT_COOLDOWN: Duration = Duration::from_secs(8);
@@ -2699,12 +2694,8 @@ pub struct TrayIconCache {
     attention: Mutex<crate::attention::AttentionState>,
     /// 注册表 `IconSnapshot` 原始字节哈希（id -> (hash, generation)），用于感知图标动态更新并避免重复 WIC 解码。
     snapshot_hashes: Mutex<HashMap<u64, (u64, u64)>>,
-    /// 每个缓存键上一次写入的注册表图标像素哈希，用于判断快照是否真的变了。
+    /// 每个缓存键上一次观测到的注册表像素哈希，区分重新编码和应用实际换图。
     registry_hashes: Mutex<HashMap<String, u64>>,
-    /// 每个缓存键最近一次实时抓图**像素发生变化**的时间，用于判断实时画面是否已陈旧。
-    live_written_at: Mutex<HashMap<String, Instant>>,
-    /// 每个缓存键连续"抓图成功但像素未变"的次数。
-    live_same_frame: Mutex<HashMap<String, u32>>,
     /// 每个缓存键最近一次实时抓图的像素哈希与"连续相同帧"次数，用于基线学习的稳定性门禁。
     live_stable: Mutex<HashMap<String, (u64, u32)>>,
     /// 收到过图标更新事件、等待抓图跟上的键（值为标记时刻，过期后不再怀疑）。
@@ -2738,8 +2729,6 @@ impl Default for TrayIconCache {
             attention: Default::default(),
             snapshot_hashes: Default::default(),
             registry_hashes: Default::default(),
-            live_written_at: Default::default(),
-            live_same_frame: Default::default(),
             live_stable: Default::default(),
             suspect_keys: Default::default(),
             baselines: Default::default(),
@@ -2873,12 +2862,10 @@ impl TrayIconCache {
         }
     }
 
+    /// 隐藏任务栏或用户持续操作时可能长时间不采样。只要像素还在，原始快照未变就不重复解码。
     fn snapshot_unchanged(&self, id: u64, hash: u64) -> bool {
         let key = format!("tray:{id}");
-        let has_px = self.get(&key).is_some();
-        // 实时画面已判定失效时必须重新解码，否则注册表通道连写入都不会发生，旧画面永久锁死。
-        has_px
-            && !self.live_is_stale(&key)
+        self.get(&key).is_some()
             && self
                 .snapshot_hashes
                 .lock()
@@ -2936,44 +2923,37 @@ impl TrayIconCache {
     fn insert_with_source(&self, key: &str, px: IconPixels, generation: u64, source: IconSource) -> bool {
         let hash = fnv1a64(&px.px);
         let cost = px.px.len() + 64;
-        if source == IconSource::Live {
-            // 稳定性计数必须覆盖"像素未变"的重复抓图，因此要在任何早退之前记录。
-            self.note_live_frame(key, hash);
-        }
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = map.get_mut(key) {
-            if cur.1 > generation {
-                // 落后代的快照不能污染"注册表快照是否变了"的判定，否则会误放行陈旧图标。
+        let current = map.get_mut(key);
+        // 落后代的结果不能污染快照哈希和实时帧稳定性计数。
+        if current.as_ref().is_some_and(|cur| cur.1 > generation) {
+            return false;
+        }
+        if source == IconSource::Registry {
+            let changed = self.note_registry_hash(key, hash);
+            // 采样间隔不能证明应用已切换状态。同一注册项只有快照像素真正变化才允许替换实时图标。
+            // 快照追上实时画面时只更新注册表哈希，不能冒充本轮实时采样。
+            if current.as_ref().is_some_and(|cur| cur.3 == IconSource::Live && (!changed || cur.2 == hash)) {
                 return false;
             }
-            // 已采集的实时屏幕图标不可被注册表陈旧快照（如 QQ 离线灰企鹅）覆盖回退；
-            // 但注册表快照确实更新过、或实时抓图已长期失败时必须放行，否则旧画面会永久锁死。
-            if cur.3 == IconSource::Live && source == IconSource::Registry {
-                let registry_changed = self.note_registry_hash(key, hash);
-                if !registry_changed && !self.live_is_stale(key) {
-                    return false;
-                }
-            }
+        } else {
+            // 稳定性计数也要覆盖像素未变的重复抓图。
+            self.note_live_frame(key, hash);
+        }
+        if let Some(cur) = current {
             if cur.2 == hash {
                 cur.1 = generation;
-                if source == IconSource::Live {
-                    cur.3 = IconSource::Live;
-                    self.note_live_write(key);
-                }
+                cur.3 = source;
                 return false;
             }
         }
         if source == IconSource::Registry {
-            self.note_registry_hash(key, hash);
             self.note_registry_baseline(key, &px);
         }
         if let Some(old) = map.insert(key.to_string(), (px, generation, hash, source)) {
             let _ = self.bytes.fetch_sub(old.0.px.len() + 64, Ordering::SeqCst);
         }
         let _ = self.bytes.fetch_add(cost, Ordering::SeqCst);
-        if source == IconSource::Live {
-            self.note_live_write(key);
-        }
         while self.bytes.load(Ordering::SeqCst) > TRAY_ICON_BUDGET {
             let Some(k) = map.iter().min_by_key(|(_, (_, g, _, _))| *g).map(|(k, _)| k.clone()) else { break };
             if let Some(old) = map.remove(&k) {
@@ -2993,21 +2973,10 @@ impl TrayIconCache {
     /// 丢弃某个键的全部派生状态，避免随历史图标无限增长。
     fn forget_key(&self, key: &str) {
         self.registry_hashes.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
-        self.live_written_at.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
-        self.live_same_frame.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         self.live_stable.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         self.suspect_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         // 基线持有完整像素克隆，必须一并释放，否则随历史图标单调增长。
         self.baselines.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
-    }
-
-    /// 记录一次成功的实时抓图写入时间。
-    ///
-    /// 无论像素是否变化都要记录：这里的"陈旧"只表示**抓图路径本身失败**，
-    /// 而不是"图标本来就不变"。若按像素变化计时，稳定图标会被误判为抓图失效，
-    /// 从而放行陈旧的注册表快照覆盖实时画面。
-    fn note_live_write(&self, key: &str) {
-        self.live_written_at.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), Instant::now());
     }
 
     /// 记录一次实时抓图的像素哈希，累计"连续相同帧"次数。
@@ -3030,15 +2999,6 @@ impl TrayIconCache {
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .map_or(0, |(_, count)| *count)
-    }
-
-    /// 实时抓图是否已失效：超过 `LIVE_STALE` 没有成功抓取过。
-    fn live_is_stale(&self, key: &str) -> bool {
-        self.live_written_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .is_none_or(|at| at.elapsed() > LIVE_STALE)
     }
 
     /// 以注册表快照作为初始常态基线；已有动态学习值时不得覆盖。
@@ -4147,25 +4107,22 @@ mod tests {
     }
 
     #[test]
-    fn registry_snapshot_can_replace_a_stale_live_icon() {
+    fn registry_catching_up_to_live_pixels_is_not_a_new_live_frame() {
         let cache = TrayIconCache::default();
         let key = "tray:200";
-        let avatar = solid_icon_32([200, 40, 40, 255]);
-        let normal = solid_icon_32([30, 175, 65, 255]);
-        let stale_gray = solid_icon_32([90, 90, 90, 255]);
+        let original = solid_icon_32([90, 90, 90, 255]);
+        let online = solid_icon_32([30, 175, 65, 255]);
 
-        // 实时抓到头像后，注册表陈旧快照不得回退覆盖。
-        assert!(cache.insert_live_if_changed(key, avatar.clone(), 1));
-        assert!(!cache.insert_if_changed(key, stale_gray.clone(), 2));
-        assert_eq!(cache.get(key).unwrap().px, avatar.px);
+        // 注册表稍后也变为在线图标，此时既不用重绘，也没有采到新的实时帧。
+        assert!(cache.insert_if_changed(key, original.clone(), 1));
+        assert!(cache.insert_live_if_changed(key, online.clone(), 2));
+        assert!(!cache.insert_if_changed(key, online, 3));
+        assert!(cache.has_live_sample(key, 2));
+        assert!(!cache.has_live_sample(key, 3));
 
-        // 实时画面长期未刷新（抓图路径持续失败）时必须放行，避免旧头像永久锁死。
-        cache.live_written_at.lock().unwrap().insert(
-            key.to_string(),
-            Instant::now() - LIVE_STALE - Duration::from_secs(1),
-        );
-        assert!(cache.insert_if_changed(key, normal.clone(), 3));
-        assert_eq!(cache.get(key).unwrap().px, normal.px);
+        // 注册表再次变回原始图标才是有效的状态变化。
+        assert!(cache.insert_if_changed(key, original.clone(), 4));
+        assert_eq!(cache.get(key).unwrap().px, original.px);
     }
 
     #[test]
@@ -4289,32 +4246,45 @@ mod tests {
         let registry = solid_icon_32([90, 90, 90, 255]);
 
         assert!(cache.insert_live_if_changed(key, stable.clone(), 1));
-        // 抓图持续成功（哪怕像素不变）都算新鲜：图标本来就不该变，
-        // 不能因此放行陈旧的注册表快照覆盖实时画面。
+        // 抓图持续成功时，即使图标没变也要更新实时采样代次。
         assert!(!cache.insert_live_if_changed(key, stable.clone(), 2));
         assert!(!cache.insert_live_if_changed(key, stable.clone(), 3));
-        assert!(!cache.live_is_stale(key));
+        assert!(cache.has_live_sample(key, 3));
         assert!(!cache.insert_if_changed(key, registry.clone(), 4));
         assert_eq!(cache.get(key).unwrap().px, stable.px);
     }
 
     #[test]
-    fn a_broken_capture_path_lets_the_registry_snapshot_through() {
+    fn registry_only_polls_keep_the_last_live_tray_icon() {
         let cache = TrayIconCache::default();
         let key = "tray:303";
-        let avatar = solid_icon_32([200, 40, 40, 255]);
-        let normal = solid_icon_32([30, 175, 65, 255]);
+        let original = solid_icon_32([90, 90, 90, 255]);
+        let online = solid_icon_32([30, 175, 65, 255]);
 
-        assert!(cache.insert_live_if_changed(key, avatar.clone(), 1));
-        // 抓图路径彻底失败超过阈值后必须放行注册表快照，避免旧头像永久锁死。
-        cache
-            .live_written_at
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), Instant::now() - LIVE_STALE - Duration::from_secs(1));
-        assert!(cache.live_is_stale(key));
-        assert!(cache.insert_if_changed(key, normal.clone(), 2));
-        assert_eq!(cache.get(key).unwrap().px, normal.px);
+        // 应用启动时 Shell 保存原始图标，登录后只有 Explorer 的托盘画面更新。
+        cache.sync_active_ids(&HashSet::from([303]));
+        assert!(cache.insert_if_changed(key, original.clone(), 1));
+        cache.record_snapshot_hash(303, 42, 1);
+        assert!(cache.snapshot_unchanged(303, 42));
+        assert!(cache.insert_live_if_changed(key, online.clone(), 2));
+
+        // 持续操作期间可能只有注册扫描。原始快照即使重新编码也不能覆盖在线状态。
+        assert!(cache.snapshot_unchanged(303, 42));
+        assert!(!cache.snapshot_unchanged(303, 43));
+        assert!(!cache.insert_if_changed(key, original, 3));
+        cache.record_snapshot_hash(303, 43, 3);
+        assert!(cache.snapshot_unchanged(303, 43));
+        assert!(cache.has_live_sample(key, 2));
+        assert_eq!(cache.get(key).unwrap().px, online.px);
+
+        // 恢复采样后仍能立即跟随 Explorer 更新。
+        let next = solid_icon_32([200, 40, 40, 255]);
+        assert!(cache.insert_live_if_changed(key, next.clone(), 4));
+        assert_eq!(cache.get(key).unwrap().px, next.px);
+
+        // 注册项注销后，即使重启时快照完全相同也要重新加载。
+        cache.sync_active_ids(&HashSet::new());
+        assert!(!cache.snapshot_unchanged(303, 43));
     }
 
     #[test]
