@@ -1,4 +1,4 @@
-//! 校对没有响应 Windows 工作区变化的最大化窗口。
+//! 校对未遵守 Windows 工作区的最大化窗口和被顶栏遮挡的远控窗口。
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
@@ -60,6 +60,69 @@ impl MaximizedFrame {
             work_top: self.monitor.work.top,
             target,
         })
+    }
+}
+
+/// 普通远控只平移，不缩放视频。跨屏或已铺满工作区的窗口交给原有的让位逻辑。
+fn remote_title_position(mon: MonitorInfo, bar: RECT, visible: RECT, outer: RECT) -> Option<(i32, i32)> {
+    if visible.top < mon.rect.top || visible.top < bar.top || visible.top >= bar.bottom
+        || visible.bottom <= mon.work.top || bar.bottom > mon.work.top
+        || visible.left < bar.left || visible.right > bar.right
+        || crate::monitor::fills_work_area(visible, mon)
+    {
+        return None;
+    }
+    // 保留 DWM 隐形边框，按可见顶边计算实际位移。
+    Some((outer.left, outer.top + (mon.work.top - visible.top)))
+}
+
+/// 只校正名单内的前台普通会话。允许自绘无标题窗口，跳过鼠标拖动和辅助浮层。
+pub(crate) fn reveal_remote_title(bars: &[TopBar], snap: &crate::monitor::MonitorState, apps: &[String]) {
+    let hwnd = HWND(snap.foreground as *mut _);
+    if apps.is_empty() || bars.is_empty() || hwnd.0.is_null() || snap.fullscreen
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } != hwnd
+    {
+        return;
+    }
+    align_remote_title(bars, hwnd, &snap.foreground_exe, apps);
+}
+
+/// 按当前窗口所在屏幕的实际预留区域定位，避免跨屏移动时沿用旧坐标。
+fn align_remote_title(bars: &[TopBar], hwnd: HWND, exe: &str, apps: &[String]) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, SWP_ASYNCWINDOWPOS, SWP_NOSIZE,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    if unsafe {
+        IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool()
+            || GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 != 0
+    } {
+        return;
+    }
+    let Some(mon) = monitor_of_window(hwnd) else { return };
+    let Some(bar) = bars.iter().find(|bar| {
+        bar.monitor.hmonitor == mon.hmonitor && bar.appbar && bar.visible && !bar.hidden_by_fullscreen
+    }) else { return };
+    let mut bounds = RECT::default();
+    let mut outer = RECT::default();
+    unsafe {
+        if GetWindowRect(bar.hwnd, &mut bounds).is_err() || GetWindowRect(hwnd, &mut outer).is_err() {
+            return;
+        }
+    }
+    let Some((x, y)) = remote_title_position(mon, bounds, visible_window_rect(hwnd), outer) else { return };
+    // 仅在确实被遮挡时才对无法读取路径的高权限程序查询进程快照。
+    let name = crate::monitor::covering_program(window_pid(hwnd), exe);
+    if !apps.iter().any(|app| name.eq_ignore_ascii_case(app)) {
+        return;
+    }
+    // 跨进程异步移动，不等待远端绘制，也不改变焦点、层级和窗口大小。
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0,
+            SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER);
     }
 }
 
@@ -295,6 +358,60 @@ fn overlaps_reserved_top(frame: MaximizedFrame, bar: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_video_window_reveals_title_without_yielding_or_resizing() {
+        let rect = RECT { left: 0, top: 0, right: 3072, bottom: 1920 };
+        let work = RECT { top: 60, ..rect };
+        let bar = RECT { bottom: 60, ..rect };
+        let mon = MonitorInfo { hmonitor: Default::default(), rect, work, primary: true, dpi: 192 };
+        // 无界趣连按 2880 × 1800 的视频居中，标题栏完全落在顶栏之下。
+        let video = RECT { left: 95, top: 8, right: 2977, bottom: 1851 };
+        assert_eq!(remote_title_position(mon, bar, video, video), Some((95, 60)));
+        let outer = RECT { left: 87, top: 0, ..video };
+        assert_eq!(remote_title_position(mon, bar, video, outer), Some((87, 52)));
+        let moved = RECT { top: 60, bottom: 1903, ..video };
+        for skip in [moved, rect, work, RECT { left: -100, ..video }] {
+            assert_eq!(remote_title_position(mon, bar, skip, skip), None);
+        }
+    }
+
+    /// 用透明自绘窗验证名单过滤、真实 AppBar 遮挡及重复校正，不激活测试窗口。
+    #[test]
+    #[ignore = "需要 Explorer 桌面，临时改变工作区"]
+    fn remote_title_on_native_appbar() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let cfg = crate::config::Config::default();
+        let mon = crate::win32::primary_monitor().unwrap();
+        let mut bar = TopBar::new(std::ptr::null_mut(), mon, &cfg.topbar, &cfg.appearance).unwrap();
+        let snap = crate::monitor::MonitorState::default();
+        bar.sync_yield(&snap, &cfg);
+        let bars = std::slice::from_ref(&bar);
+        let work = crate::win32::monitor_info(mon.hmonitor).unwrap().work;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_APPWINDOW, w!("Static"), w!("Video"), WS_POPUP,
+                work.left + 95, mon.rect.top + 8, 640, 480,
+                None, None, crate::win32::hinstance(), None,
+            ).unwrap();
+            SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let before = visible_window_rect(hwnd);
+            align_remote_title(bars, hwnd, "", &cfg.dock.remote_apps);
+            let ignored = visible_window_rect(hwnd);
+            let apps = [crate::monitor::covering_program(std::process::id(), "")];
+            align_remote_title(bars, hwnd, "", &apps);
+            align_remote_title(bars, hwnd, "", &apps);
+            let after = visible_window_rect(hwnd);
+            let _ = DestroyWindow(hwnd);
+            bar.destroy();
+            eprintln!("顶栏下沿 {}，校正前 {:?}，校正后 {:?}", work.top, before, after);
+            assert_eq!(before, ignored);
+            assert!(before.top < work.top);
+            assert_eq!(after, RECT { top: work.top, bottom: work.top + before.bottom - before.top, ..before });
+        }
+    }
 
     #[test]
     fn aligns_the_visible_frame_at_the_reserved_top_on_an_offset_monitor() {

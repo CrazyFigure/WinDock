@@ -1833,6 +1833,8 @@ impl App {
             bar.layout(&self.config.topbar);
             invalidate(bar.hwnd);
         }
+        // 会话初次按视频尺寸居中时，先让被本机顶栏盖住的标题栏露出来。
+        crate::topbar::work_area::reveal_remote_title(&self.topbars, &self.snap, &self.config.dock.remote_apps);
         // 立即校正未随工作区扩展的会话；Explorer 延后重排时仍由低频校对兜底。
         if released {
             self.topbar_work_area.sync(&self.topbars, &self.snap.windows);
@@ -3645,6 +3647,8 @@ impl App {
         }
         // Explorer 可能在显示器广播之后才创建任务栏。用已有的低频校对接住迟到的窗口。
         self.apply_taskbar_hide();
+        // 远控在收到视频分辨率后可能重新居中，窗口句柄和前台状态都不会变化。
+        crate::topbar::work_area::reveal_remote_title(&self.topbars, &self.snap, &self.config.dock.remote_apps);
         // AppBar 工作区生效后，补齐仍沿用旧最大化边界的窗口。
         self.topbar_work_area.sync(&self.topbars, &self.snap.windows);
         // 托盘镜像与运行应用动态图标低频校对（仅顶部栏可见时触发，保持零高开销轮询）

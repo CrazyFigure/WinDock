@@ -1081,6 +1081,11 @@ fn classify_window_coverage(
     }
 }
 
+/// 自绘会话可能不带最大化标志，沿用让位判定，避免在全屏切换期间把它向下移动。
+pub(crate) fn fills_work_area(rect: RECT, mon: MonitorInfo) -> bool {
+    classify_window_coverage(rect, mon.rect, mon.work, false, false) != WindowCoverage::None
+}
+
 unsafe fn window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     let _ = DwmGetWindowAttribute(
@@ -1405,7 +1410,7 @@ pub(crate) fn refresh_with_released(released: Vec<ReleasedTop>) -> bool {
 }
 
 /// 某些高权限远控程序无法查询完整路径，仅在覆盖窗口缺少路径时从进程快照取文件名。
-fn covering_program(pid: u32, exe: &str) -> String {
+pub(crate) fn covering_program(pid: u32, exe: &str) -> String {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     if !exe.is_empty() {
         return exe.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
