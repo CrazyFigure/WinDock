@@ -102,11 +102,7 @@ impl Default for DockCfg {
             display_mode: "all".into(),
             hide_mode: "smart_maximized".into(),
             // 旧配置缺少此字段时使用默认名单，显式清空则保持为空。
-            remote_apps: [
-                "wujie.exe", "gameviewer.exe", "awesun.exe", "sunloginclient.exe",
-                "todesk.exe", "mstsc.exe", "msrdc.exe", "anydesk.exe",
-                "rustdesk.exe", "teamviewer.exe", "vncviewer.exe", "tvnviewer.exe",
-            ].into_iter().map(String::from).collect(),
+            remote_apps: crate::remote_apps::default_apps(),
             trigger_edge_px: 3,
             show_delay_ms: DEFAULT_SHOW_DELAY_MS,
             hide_delay_ms: 250,
@@ -223,6 +219,8 @@ impl TopbarCfg {
         if !matches!(self.display_mode.as_str(), "primary" | "all") {
             self.display_mode = "all".into();
         }
+        // 排除项没有用户指定的顺序，加载时按中英文混排。
+        self.adaptive_color_exclude.sort_by(|a, b| crate::pinyin::cmp_mixed_names(a, b));
         self.height_dp = self.height_dp.clamp(24, 38);
         self.color_transition_ms = self.color_transition_ms.clamp(0, 1000);
         if self.clock_format.is_empty() {

@@ -446,6 +446,8 @@ pub fn pick_files(owner: HWND, filter: &str, title: &str) -> Vec<PathBuf> {
         OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buf = vec![0u16; 16384];
+    // 对话框关闭前必须保留标题的 UTF-16 缓冲区。
+    let title = wide(title);
     let wfilter: Vec<u16> = format!("{filter}\0\0").encode_utf16().collect();
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -453,7 +455,7 @@ pub fn pick_files(owner: HWND, filter: &str, title: &str) -> Vec<PathBuf> {
         lpstrFilter: PCWSTR(wfilter.as_ptr()),
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
-        lpstrTitle: PCWSTR(wide(title).as_ptr()),
+        lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
         ..Default::default()
     };

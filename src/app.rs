@@ -3735,7 +3735,7 @@ impl App {
         if let Some(s) = self.settings.as_mut().filter(|s| s.is_open()) {
             s.activate();
             if let Some(p) = page {
-                s.show_page(p);
+                s.show_page(p, &self.config, &self.snap);
             }
             return;
         }
@@ -3743,7 +3743,7 @@ impl App {
         match crate::settings::Settings::open(self) {
             Ok(mut s) => {
                 if let Some(p) = page {
-                    s.show_page(p);
+                    s.show_page(p, &self.config, &self.snap);
                 }
                 self.settings = Some(s);
             }

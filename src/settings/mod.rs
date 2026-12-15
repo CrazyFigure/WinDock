@@ -54,10 +54,11 @@ const TIMER_DOCK_DRAG_SCROLL: usize = 302;
 const TIMER_SMOOTH_SCROLL: usize = 303;
 const WM_PRINTCLIENT: u32 = 0x0318;
 const LIST_ROW_DP: f32 = 36.0;
-// Dock 固定项列表与托盘应用列表默认展示 6 行
+// 四处内嵌列表使用相同的行数，右侧留出外层页面滚动区。
 const DOCK_VISIBLE: usize = 6;
 const TRAY_VISIBLE: usize = 6;
-const EXCLUDE_VISIBLE: usize = 3;
+const EXCLUDE_VISIBLE: usize = 6;
+const LIST_RIGHT_DP: f32 = 34.0;
 // 平滑滚动阻尼时间常数（ms）：约 115ms 收敛 95%，兼具丝滑与跟手
 const SMOOTH_SCROLL_TAU_MS: f32 = 38.0;
 const WHEEL_PAGE_STEP_DP: f32 = 72.0;
@@ -150,7 +151,7 @@ enum Hit {
     TrayRefresh,
     TrayRow(usize),
     ExcludeAdd,
-    ExcludeRemove(usize),
+    ProgramRow(usize),
     ScrollBar(ScrollBarKind),
     // 关于
     UpdateBtn,
@@ -345,6 +346,7 @@ struct Dlg {
     dock_scroll: usize,
     tray_scroll: usize,
     exclude_scroll: usize,
+    remote_choices: Vec<String>,
     update: ChangelogState,
 }
 
@@ -423,8 +425,15 @@ fn inset(r: RECT, v: i32) -> RECT {
     rc(r.left + v, r.top + v, r.right - v, r.bottom - v)
 }
 
-fn tray_items(app: &App) -> &[TrayItem] {
+fn tray_source(app: &App) -> &[TrayItem] {
     app.topbars.first().map(|b| b.tray_items.as_slice()).unwrap_or(&[])
+}
+
+/// 只对设置页视图排序，不改变顶部菜单栏的实际排列或固定顺序。
+fn tray_items(app: &App) -> Vec<&TrayItem> {
+    let mut rows: Vec<_> = tray_source(app).iter().collect();
+    rows.sort_by_cached_key(|it| crate::pinyin::mixed_sort_key(&it.name));
+    rows
 }
 
 fn dock_kind_label(item: &crate::config::DockItem) -> &'static str {
@@ -534,12 +543,12 @@ impl Settings {
         }
     }
 
-    pub fn show_page(&mut self, page: Page) {
+    pub fn show_page(&mut self, page: Page, cfg: &Config, snap: &crate::monitor::MonitorState) {
         if !self.is_open() {
             return;
         }
         unsafe {
-            (*self.dlg).show_page(page);
+            (*self.dlg).show_page(page, cfg, snap);
         }
         self.invalidate();
     }
@@ -667,6 +676,7 @@ impl Dlg {
             dock_scroll: 0,
             tray_scroll: 0,
             exclude_scroll: 0,
+            remote_choices: Vec::new(),
             update,
         }
     }
@@ -736,7 +746,16 @@ impl Dlg {
         self.target.release();
     }
 
-    fn show_page(&mut self, page: Page) {
+    fn show_page(&mut self, page: Page, cfg: &Config, snap: &crate::monitor::MonitorState) {
+        // 复用窗口监控快照，绘制、命中和滚动共用同一组候选。
+        if page == Page::Dock {
+            let running = snap.windows.iter().filter_map(|w| {
+                std::path::Path::new(&w.exe).file_name().map(|n| n.to_string_lossy().into_owned())
+            });
+            self.remote_choices = crate::remote_apps::choices(
+                cfg.dock.remote_apps.iter().cloned().chain(running)
+            );
+        }
         self.page = page;
         self.rows = pages::rows(page);
         self.scroll = 0;
@@ -974,7 +993,7 @@ impl Dlg {
                 let (list, _, _) = g.list?;
                 let (total, visible, offset) = match kind {
                     ScrollBarKind::DockList => (app.dock_items.items.len(), DOCK_VISIBLE, self.dock_scroll),
-                    ScrollBarKind::TrayList => (tray_items(app).len(), TRAY_VISIBLE, self.tray_scroll),
+                    ScrollBarKind::TrayList => (tray_source(app).len(), TRAY_VISIBLE, self.tray_scroll),
                     ScrollBarKind::ExcludeList => (
                         self.program_list(&app.config).len(),
                         EXCLUDE_VISIBLE,
@@ -1353,7 +1372,7 @@ impl Dlg {
                     x -= self.px(6.0);
                 }
                 g.label.right = x - self.px(8.0);
-                let list = rc(row.left + self.px(8.0), hdr_b, right - self.px(8.0), row.bottom - self.px(8.0));
+                let list = rc(row.left + self.px(8.0), hdr_b, right - self.px(LIST_RIGHT_DP), row.bottom - self.px(8.0));
                 let n = app.dock_items.items.len();
                 g.list = Some((list, self.list_rows(list, n, self.dock_scroll, DOCK_VISIBLE), Vec::new()));
             }
@@ -1364,8 +1383,8 @@ impl Dlg {
                 let top = row.top + (self.px(44.0) - hh) / 2;
                 g.button = rc(right - self.px(12.0) - self.px(64.0), top, right - self.px(12.0), top + hh);
                 g.label.right = g.button.left - self.px(12.0);
-                let list = rc(row.left + self.px(8.0), hdr_b, right - self.px(8.0), row.bottom - self.px(8.0));
-                let n = tray_items(app).len();
+                let list = rc(row.left + self.px(8.0), hdr_b, right - self.px(LIST_RIGHT_DP), row.bottom - self.px(8.0));
+                let n = tray_source(app).len();
                 g.list = Some((list, self.list_rows(list, n, self.tray_scroll, TRAY_VISIBLE), Vec::new()));
             }
             Row::Exclude => {
@@ -1375,7 +1394,7 @@ impl Dlg {
                 let top = row.top + (self.px(44.0) - hh) / 2;
                 g.button = rc(right - self.px(12.0) - self.px(64.0), top, right - self.px(12.0), top + hh);
                 g.label.right = g.button.left - self.px(12.0);
-                let list = rc(row.left + self.px(8.0), hdr_b, right - self.px(8.0), row.bottom - self.px(8.0));
+                let list = rc(row.left + self.px(8.0), hdr_b, right - self.px(LIST_RIGHT_DP), row.bottom - self.px(8.0));
                 let n = self.program_list(cfg).len();
                 let rows = self.list_rows(list, n, self.exclude_scroll, EXCLUDE_VISIBLE);
                 let btns = rows
@@ -1467,7 +1486,7 @@ impl Dlg {
                     }
                     match &g.list {
                         Some((list, rows, _)) => {
-                            if tray_items(app).len() > TRAY_VISIBLE
+                            if tray_source(app).len() > TRAY_VISIBLE
                                 && inside(&list_scrollbar_hit_rect(list, self.scale), x, y)
                             {
                                 return Hit::ScrollBar(ScrollBarKind::TrayList);
@@ -1488,10 +1507,10 @@ impl Dlg {
                             {
                                 return Hit::ScrollBar(ScrollBarKind::ExcludeList);
                             }
-                            if let Some(vi) = btns.iter().position(|b| inside(b, x, y)) {
-                                return Hit::ExcludeRemove(self.exclude_scroll + vi);
+                            let targets = if self.page == Page::Dock { rows } else { btns };
+                            if let Some(vi) = targets.iter().position(|b| inside(b, x, y)) {
+                                return Hit::ProgramRow(self.exclude_scroll + vi);
                             }
-                            let _ = rows;
                             Hit::None
                         }
                         None => Hit::None,
@@ -1611,7 +1630,7 @@ impl Dlg {
                 Row::Exclude => {
                     v.push(Hit::ExcludeAdd);
                     if let Some((_, _, btns)) = &g.list {
-                        v.extend((0..btns.len()).map(|vi| Hit::ExcludeRemove(self.exclude_scroll + vi)));
+                        v.extend((0..btns.len()).map(|vi| Hit::ProgramRow(self.exclude_scroll + vi)));
                     }
                 }
                 _ => {}
@@ -1679,9 +1698,16 @@ impl Dlg {
             }
             Hit::ExcludeAdd if self.page == Page::Dock => (g.button, "选择远控窗口使用的程序（按文件名匹配）".to_string()),
             Hit::ExcludeAdd => (g.button, "选择不参与最大化取色的程序（按文件名匹配）".to_string()),
-            Hit::ExcludeRemove(i) => {
-                let rect = g.list.as_ref().map(|(_, _, b)| in_list(b, i, self.exclude_scroll)).unwrap_or(g.row);
-                (rect, "移除".to_string())
+            Hit::ProgramRow(i) => {
+                let rect = g.list.as_ref().map(|(_, rows, buttons)| {
+                    let targets = if self.page == Page::Dock { rows } else { buttons };
+                    in_list(targets, i, self.exclude_scroll)
+                }).unwrap_or(g.row);
+                if self.page == Page::Dock {
+                    (rect, "勾选后，远控窗口最大化或全屏时本机 Dock 将避让".into())
+                } else {
+                    (rect, "移除".to_string())
+                }
             }
             Hit::UpdateBtn => (l.about.btn, "优先检测 GitHub，失败时回退腾讯云 CNB；安装包经 Ed25519 验签后静默安装".to_string()),
             Hit::UpdateToggle => (l.about.auto_toggle, Field::AutoCheckUpdate.tip().to_string()),
@@ -1729,7 +1755,7 @@ impl Dlg {
             (Row::Startup, Hit::Startup) => true,
             (Row::DockList, Hit::DockRow(_) | Hit::DockUp | Hit::DockDown | Hit::DockRemove | Hit::DockAdd | Hit::DockReset) => true,
             (Row::TrayList, Hit::TrayRow(_) | Hit::TrayRefresh) => true,
-            (Row::Exclude, Hit::ExcludeAdd | Hit::ExcludeRemove(_)) => true,
+            (Row::Exclude, Hit::ExcludeAdd | Hit::ProgramRow(_)) => true,
             _ => false,
         })
     }
@@ -1743,10 +1769,10 @@ impl Dlg {
                 let _ = DestroyWindow(self.hwnd);
             },
             Hit::Nav(p) => {
-                self.show_page(p);
+                self.show_page(p, &app.config, &app.snap);
                 if p == Page::Topbar {
                     app.refresh_tray();
-                    self.tray_scroll = self.tray_scroll.min(tray_items(app).len().saturating_sub(TRAY_VISIBLE));
+                    self.tray_scroll = self.tray_scroll.min(tray_source(app).len().saturating_sub(TRAY_VISIBLE));
                 }
             }
             Hit::Toggle(f) => {
@@ -1860,7 +1886,7 @@ impl Dlg {
             }
             Hit::TrayRefresh => {
                 app.refresh_tray_with_overflow();
-                self.tray_scroll = self.tray_scroll.min(tray_items(app).len().saturating_sub(TRAY_VISIBLE));
+                self.tray_scroll = self.tray_scroll.min(tray_source(app).len().saturating_sub(TRAY_VISIBLE));
             }
             Hit::TrayRow(i) => {
                 if let Some(key) = tray_items(app).get(i).map(|t| t.key.clone()) {
@@ -1868,25 +1894,46 @@ impl Dlg {
                 }
             }
             Hit::ExcludeAdd => {
-                let title = if self.page == Page::Dock { "选择远控程序" } else { "选择不参与取色的程序" };
-                let files = pick_files(self.hwnd, "程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*", title);
-                let mut changed = false;
+                let files = if self.page == Page::Dock {
+                    pick_files(self.hwnd, "程序 (*.exe)\0*.exe", "选择远控程序")
+                } else {
+                    pick_files(self.hwnd, "程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*", "选择不参与取色的程序")
+                };
+                let mut added = None;
                 for f in files {
                     if let Some(n) = std::path::Path::new(&f).file_name().map(|n| n.to_string_lossy().to_lowercase()) {
+                        if self.page == Page::Dock && !n.ends_with(".exe") {
+                            continue;
+                        }
                         let ex = self.program_list_mut(&mut app.config);
-                        if !ex.contains(&n) {
-                            ex.push(n);
-                            changed = true;
+                        if !ex.iter().any(|v| v.to_lowercase() == n) {
+                            ex.push(n.clone());
+                            added = Some(n);
                         }
                     }
                 }
-                if changed {
-                    // 默认名单超过一屏，添加后直接显示新条目。
-                    self.exclude_scroll = self.program_list(&app.config).len().saturating_sub(EXCLUDE_VISIBLE);
+                if let Some(name) = added {
+                    if self.page == Page::Dock {
+                        self.remote_choices = crate::remote_apps::choices(
+                            self.remote_choices.drain(..).chain(app.config.dock.remote_apps.iter().cloned())
+                        );
+                    } else {
+                        app.config.topbar.adaptive_color_exclude.sort_by(|a, b| crate::pinyin::cmp_mixed_names(a, b));
+                    }
+                    // 排序后定位新增项，避免误跳到末尾。
+                    let rows = self.program_list(&app.config);
+                    self.exclude_scroll = rows.iter().position(|n| n == &name).unwrap_or(0)
+                        .min(rows.len().saturating_sub(EXCLUDE_VISIBLE));
                     self.commit(app, false, true);
                 }
             }
-            Hit::ExcludeRemove(i) => {
+            Hit::ProgramRow(i) if self.page == Page::Dock => {
+                if let Some(name) = self.remote_choices.get(i) {
+                    crate::remote_apps::toggle(&mut app.config.dock.remote_apps, name);
+                    self.commit(app, false, true);
+                }
+            }
+            Hit::ProgramRow(i) => {
                 if i < self.program_list(&app.config).len() {
                     self.program_list_mut(&mut app.config).remove(i);
                     self.exclude_scroll = self.exclude_scroll.min(
@@ -1947,14 +1994,15 @@ impl Dlg {
         app.set_dock_items(di);
     }
 
-    /// 两个页面共用程序名单控件，读写始终指向当前页的配置。
-    fn program_list<'a>(&self, cfg: &'a Config) -> &'a [String] {
+    /// 远控页展示所有可勾选的候选，取色页仅展示已排除的程序。
+    fn program_list<'a>(&'a self, cfg: &'a Config) -> &'a [String] {
         match self.page {
-            Page::Dock => &cfg.dock.remote_apps,
+            Page::Dock => &self.remote_choices,
             _ => &cfg.topbar.adaptive_color_exclude,
         }
     }
 
+    /// 增删只修改当前页配置，不能将未勾选的候选写入配置。
     fn program_list_mut<'a>(&self, cfg: &'a mut Config) -> &'a mut Vec<String> {
         match self.page {
             Page::Dock => &mut cfg.dock.remote_apps,
@@ -1978,7 +2026,11 @@ impl Dlg {
             }
         }
         if matches!(self.page, Page::Dock | Page::Topbar) {
-            *self.program_list_mut(&mut app.config) = self.program_list(&def).to_vec();
+            *self.program_list_mut(&mut app.config) = if self.page == Page::Dock {
+                def.dock.remote_apps
+            } else {
+                def.topbar.adaptive_color_exclude
+            };
             self.exclude_scroll = 0;
         }
         if self.page == Page::General {
@@ -2117,7 +2169,7 @@ fn render_surface(dlg: &mut Dlg, app: &App) -> Option<(HDC, i32, i32)> {
     }
     let dc = dlg.target.mem_dc?;
     dlg.dock_scroll = dlg.dock_scroll.min(app.dock_items.items.len().saturating_sub(DOCK_VISIBLE));
-    dlg.tray_scroll = dlg.tray_scroll.min(tray_items(app).len().saturating_sub(TRAY_VISIBLE));
+    dlg.tray_scroll = dlg.tray_scroll.min(tray_source(app).len().saturating_sub(TRAY_VISIBLE));
     dlg.exclude_scroll = dlg.exclude_scroll.min(
         dlg.program_list(&app.config).len().saturating_sub(EXCLUDE_VISIBLE),
     );
@@ -2442,7 +2494,7 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
         }
         Row::DockList => paint_dock_list(dlg, app, sf, dc, &g),
         Row::TrayList => paint_tray_list(dlg, app, sf, dc, &g),
-        Row::Exclude => paint_exclude(dlg, app, sf, dc, &g),
+        Row::Exclude => paint_exclude(dlg, &app.config, sf, dc, &g),
         Row::About => {}
     }
 }
@@ -2641,7 +2693,7 @@ fn paint_tray_list(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
     );
 }
 
-fn paint_exclude(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
+fn paint_exclude(dlg: &Dlg, cfg: &Config, sf: &mut Surface, dc: HDC, g: &Geom) {
     let s = dlg.scale;
     let p = &dlg.pal;
     let remote = dlg.page == Page::Dock;
@@ -2651,7 +2703,7 @@ fn paint_exclude(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
     focus_ring(dlg, sf, Hit::ExcludeAdd, g.button, s);
     let Some((list, rows, btns)) = &g.list else { return };
     sf.fill_rrect(list, 8.0 * s, p.input_bg);
-    let ex = dlg.program_list(&app.config);
+    let ex = dlg.program_list(cfg);
     if ex.is_empty() {
         let empty = if remote { "未添加远控应用" } else { "未设置排除项：所有最大化窗口都会参与取色" };
         draw_text(dc, empty, dlg.font_sub, list, p.text_secondary, TextAlign::Center, false, false);
@@ -2661,9 +2713,33 @@ fn paint_exclude(dlg: &Dlg, app: &App, sf: &mut Surface, dc: HDC, g: &Geom) {
         for (vi, r) in rows.iter().enumerate() {
             let idx = dlg.exclude_scroll + vi;
             let Some(name) = ex.get(idx) else { break };
+            if remote {
+                let hit = Hit::ProgramRow(idx);
+                let hover = dlg.hover == hit;
+                let pressed = dlg.pressed == hit;
+                let rr = inset(*r, dlg.px(2.0));
+                if hover || pressed {
+                    sf.fill_rrect(&rr, 6.0 * s, if pressed { accent_alpha(p, dlg.dark, 0.20) } else { p.card_hover });
+                }
+                let checked = cfg.dock.remote_apps.iter().any(|n| crate::remote_apps::matches(n, name));
+                let cy = (r.top + r.bottom) / 2;
+                let cb = rc(r.left + dlg.px(14.0), cy - dlg.px(8.0), r.left + dlg.px(30.0), cy + dlg.px(8.0));
+                use crate::ui::{draw_checkbox, CheckState};
+                draw_checkbox(sf, &cb, if checked { CheckState::Checked } else { CheckState::Unchecked }, hover, pressed, s);
+                let label = crate::remote_apps::label(name);
+                let mut text = rc(cb.right + dlg.px(10.0), r.top, r.right - dlg.px(20.0), r.bottom);
+                if label != name {
+                    let mid = (text.left + text.right) / 2;
+                    draw_text(dc, name, dlg.font_sub, &RECT { left: mid, ..text }, p.text_secondary, TextAlign::Right, true, false);
+                    text.right = mid - dlg.px(6.0);
+                }
+                draw_text(dc, label, dlg.font_body, &text, p.text, TextAlign::Left, true, false);
+                focus_ring(dlg, sf, hit, rr, s);
+                continue;
+            }
             draw_text(dc, name, dlg.font_body, &rc(r.left + dlg.px(14.0), r.top, btns[vi].left - dlg.px(8.0), r.bottom), p.text, TextAlign::Left, true, false);
             let b = btns[vi];
-            let hit = Hit::ExcludeRemove(idx);
+            let hit = Hit::ProgramRow(idx);
             let hov = dlg.hover == hit;
             let (cx, cy) = ((b.left + b.right) as f32 * 0.5, (b.top + b.bottom) as f32 * 0.5);
             if dlg.pressed == hit {
@@ -3072,7 +3148,7 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 let visible = list_visible(&dlg.rows[ri]);
                                 let total = match &dlg.rows[ri] {
                                     Row::DockList => app.dock_items.items.len(),
-                                    Row::TrayList => tray_items(app).len(),
+                                    Row::TrayList => tray_source(app).len(),
                                     Row::Exclude => dlg.program_list(&app.config).len(),
                                     _ => 0,
                                 };
@@ -3359,11 +3435,14 @@ mod tests {
     fn remote_list_is_independent_of_color_exclusions() {
         let mut cfg = Config::default();
         let mut dlg = Dlg::new(std::ptr::null_mut(), 1.0, &cfg);
-        dlg.show_page(Page::Dock);
+        dlg.show_page(Page::Dock, &cfg, &Default::default());
         assert!(dlg.rows.contains(&Row::Exclude));
         assert!(dlg.program_list(&cfg).iter().any(|n| n == "wujie.exe"));
         dlg.program_list_mut(&mut cfg).clear();
-        dlg.show_page(Page::Topbar);
+        // 清空勾选仍可看见预设，不能据候选列表重新勾选。
+        dlg.show_page(Page::Dock, &cfg, &Default::default());
+        assert!(!dlg.program_list(&cfg).is_empty());
+        dlg.show_page(Page::Topbar, &cfg, &Default::default());
         dlg.program_list_mut(&mut cfg).push("editor.exe".into());
         assert!(cfg.dock.remote_apps.is_empty());
         assert_eq!(cfg.topbar.adaptive_color_exclude, ["editor.exe"]);
@@ -3387,19 +3466,19 @@ mod tests {
     }
 
     #[test]
-    fn dock_and_tray_lists_display_six_rows_without_affecting_exclude_list() {
+    fn all_embedded_lists_display_six_rows() {
         assert_eq!(DOCK_VISIBLE, 6);
         assert_eq!(TRAY_VISIBLE, 6);
-        assert_eq!(EXCLUDE_VISIBLE, 3);
+        assert_eq!(EXCLUDE_VISIBLE, 6);
         assert_eq!(list_visible(&Row::DockList), 6);
         assert_eq!(list_visible(&Row::TrayList), 6);
-        assert_eq!(list_visible(&Row::Exclude), 3);
+        assert_eq!(list_visible(&Row::Exclude), 6);
 
         let cfg = Config::default();
         let dlg = Dlg::new(std::ptr::null_mut(), 1.0, &cfg);
         assert_eq!(dlg.row_height(HDC::default(), &Row::DockList, 600), 54 + 36 * 6);
         assert_eq!(dlg.row_height(HDC::default(), &Row::TrayList, 600), 54 + 36 * 6);
-        assert_eq!(dlg.row_height(HDC::default(), &Row::Exclude, 600), 54 + 36 * 3);
+        assert_eq!(dlg.row_height(HDC::default(), &Row::Exclude, 600), 54 + 36 * 6);
         let list = rc(0, 0, 500, 300);
         assert_eq!(dlg.list_rows(list, 10, 0, DOCK_VISIBLE).len(), 6);
         assert_eq!(dlg.list_rows(list, 10, 0, TRAY_VISIBLE).len(), 6);

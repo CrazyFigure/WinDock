@@ -15,6 +15,8 @@ mod hotkey;
 mod log;
 mod menu;
 mod monitor;
+mod pinyin;
+mod remote_apps;
 mod settings;
 mod startup;
 mod taskbar;
