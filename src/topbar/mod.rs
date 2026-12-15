@@ -208,6 +208,8 @@ pub struct TopBar {
     pub pinned: Vec<String>,
     pub visible: bool,
     pub hidden_by_fullscreen: bool,
+    /// 普通远控拒绝移动时只暂时隐藏顶栏，保留 AppBar 和 Dock。
+    title_yield: Option<isize>,
     /// 远控需要归还工作区，普通全屏仅隐藏窗口，避免后台应用重排。
     remote_hwnd: Option<isize>,
     pub(crate) released_top: Option<crate::monitor::ReleasedTop>,
@@ -295,6 +297,7 @@ impl TopBar {
                 pinned: Vec::new(),
                 visible: false,
                 hidden_by_fullscreen: false,
+                title_yield: None,
                 remote_hwnd: None,
                 released_top: None,
                 wanted_visible: true,
@@ -453,6 +456,8 @@ impl TopBar {
             }
             return;
         }
+        // 最大化或全屏切换时由正常让位逻辑接管，不沿用普通窗口的遮挡状态。
+        self.title_yield = None;
         self.hidden_by_fullscreen = hidden;
         self.remote_hwnd = remote;
         // 必须在 ABM_REMOVE 前读取实时工作区，建栏时的快照尚未包含本栏高度。
@@ -471,7 +476,7 @@ impl TopBar {
     pub fn apply_wanted(&mut self) {
         if !self.wanted_visible || self.remote_hwnd.is_some() {
             self.hide();
-        } else if self.hidden_by_fullscreen {
+        } else if self.hidden_by_fullscreen || self.title_yield.is_some() {
             // 普通全屏仍保留占位，从远控直接切入全屏时也要恢复注册。
             self.mouse_in = false;
             self.hover = None;

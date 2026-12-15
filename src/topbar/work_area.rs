@@ -77,18 +77,32 @@ fn remote_title_position(mon: MonitorInfo, bar: RECT, visible: RECT, outer: RECT
 }
 
 /// 只校正名单内的前台普通会话。允许自绘无标题窗口，跳过鼠标拖动和辅助浮层。
-pub(crate) fn reveal_remote_title(bars: &[TopBar], snap: &crate::monitor::MonitorState, apps: &[String]) {
+pub(crate) fn reveal_remote_title(bars: &mut [TopBar], snap: &crate::monitor::MonitorState, apps: &[String]) {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let hwnd = HWND(snap.foreground as *mut _);
-    if apps.is_empty() || bars.is_empty() || hwnd.0.is_null() || snap.fullscreen
-        || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } != hwnd
+    let blocked = if apps.is_empty() || bars.is_empty() || hwnd.0.is_null() || snap.fullscreen
+        || unsafe { GetForegroundWindow() } != hwnd
     {
-        return;
-    }
-    align_remote_title(bars, hwnd, &snap.foreground_exe, apps);
+        None
+    } else {
+        align_remote_title(bars, hwnd, &snap.foreground_exe, apps)
+    };
+    sync_title_yield(bars, blocked);
 }
 
-/// 按当前窗口所在屏幕的实际预留区域定位，避免跨屏移动时沿用旧坐标。
-fn align_remote_title(bars: &[TopBar], hwnd: HWND, exe: &str, apps: &[String]) {
+/// 切换前台、移出遮挡区或切换显示器时，及时恢复原屏，避免重复显示和隐藏。
+fn sync_title_yield(bars: &mut [TopBar], blocked: Option<(usize, isize)>) {
+    for (index, bar) in bars.iter_mut().enumerate() {
+        let target = blocked.filter(|(i, _)| *i == index).map(|(_, hwnd)| hwnd);
+        if bar.title_yield != target {
+            bar.title_yield = target;
+            bar.apply_wanted();
+        }
+    }
+}
+
+/// 返回无法移动的窗口和所在顶栏，仅在这次遮挡持续期间保留让位状态。
+fn align_remote_title(bars: &[TopBar], hwnd: HWND, exe: &str, apps: &[String]) -> Option<(usize, isize)> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, GWL_EXSTYLE, SWP_ASYNCWINDOWPOS, SWP_NOSIZE,
@@ -97,33 +111,46 @@ fn align_remote_title(bars: &[TopBar], hwnd: HWND, exe: &str, apps: &[String]) {
 
     if unsafe {
         IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool()
-            || GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
             || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 != 0
     } {
-        return;
+        return None;
     }
-    let Some(mon) = monitor_of_window(hwnd) else { return };
-    let Some(bar) = bars.iter().find(|bar| {
-        bar.monitor.hmonitor == mon.hmonitor && bar.appbar && bar.visible && !bar.hidden_by_fullscreen
-    }) else { return };
+    let mon = monitor_of_window(hwnd)?;
+    let (index, bar) = bars.iter().enumerate().find(|(_, bar)| {
+        bar.monitor.hmonitor == mon.hmonitor && bar.appbar && bar.wanted_visible
+            && (bar.visible || bar.title_yield.is_some()) && !bar.hidden_by_fullscreen
+    })?;
     let mut bounds = RECT::default();
     let mut outer = RECT::default();
     unsafe {
         if GetWindowRect(bar.hwnd, &mut bounds).is_err() || GetWindowRect(hwnd, &mut outer).is_err() {
-            return;
+            return None;
         }
     }
-    let Some((x, y)) = remote_title_position(mon, bounds, visible_window_rect(hwnd), outer) else { return };
+    let (x, y) = remote_title_position(mon, bounds, visible_window_rect(hwnd), outer)?;
     // 仅在确实被遮挡时才对无法读取路径的高权限程序查询进程快照。
     let name = crate::monitor::covering_program(window_pid(hwnd), exe);
     if !apps.iter().any(|app| name.eq_ignore_ascii_case(app)) {
-        return;
+        return None;
     }
-    // 跨进程异步移动，不等待远端绘制，也不改变焦点、层级和窗口大小。
-    unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, 0, 0,
-            SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER);
+    // 权限不同的窗口会持续拒绝移动。仍有遮挡时不反复请求，也不在拖动中抢位置。
+    let blocked = Some((index, hwnd.0 as isize));
+    if bar.title_yield == Some(hwnd.0 as isize) {
+        return blocked;
     }
+    if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 } {
+        return None;
+    }
+    // 跨进程异步移动，不改变焦点、层级和窗口大小。被拒绝时只隐藏本屏顶栏。
+    let result = unsafe {
+        SetWindowPos(hwnd, None, x, y, 0, 0,
+            SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER)
+    };
+    if let Err(err) = result {
+        crate::log::log(&format!("远控标题栏被遮挡，移动 {name} 失败，临时隐藏本屏顶栏：{err}"));
+        return blocked;
+    }
+    None
 }
 
 /// 把工作区的可见顶边换算为包括隐形边框在内的 Win32 窗口坐标。
@@ -404,8 +431,22 @@ mod tests {
             align_remote_title(bars, hwnd, "", &apps);
             align_remote_title(bars, hwnd, "", &apps);
             let after = visible_window_rect(hwnd);
+            // 模拟高权限远控拒绝移动，重复校对仍应保留占位，切走后恢复。
+            let bars = std::slice::from_mut(&mut bar);
+            let denied = Some((0, hwnd.0 as isize));
+            sync_title_yield(bars, denied);
+            let hidden = !bars[0].visible && bars[0].appbar && bars[0].remote_hwnd.is_none();
+            SetWindowPos(hwnd, None, before.left, before.top, 0, 0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE).unwrap();
+            let retained = align_remote_title(bars, hwnd, "", &apps);
+            let reserved = crate::win32::monitor_info(mon.hmonitor).unwrap().work;
+            sync_title_yield(bars, None);
+            let restored = bars[0].visible && bars[0].appbar;
             let _ = DestroyWindow(hwnd);
             bar.destroy();
+            assert!(hidden && restored);
+            assert_eq!(retained, denied);
+            assert_eq!(reserved, work);
             eprintln!("顶栏下沿 {}，校正前 {:?}，校正后 {:?}", work.top, before, after);
             assert_eq!(before, ignored);
             assert!(before.top < work.top);
