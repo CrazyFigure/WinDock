@@ -3164,7 +3164,7 @@ impl TrayIconCache {
             .suppress_for(duration, Instant::now());
     }
 
-    /// 覆盖提醒的安全过期时长（来自用户配置）。
+    /// 设置闪烁时限，超时后保留常亮红点。
     pub fn set_attention_safety_timeout(&self, timeout: Duration) {
         self.attention
             .lock()
@@ -4342,6 +4342,47 @@ mod tests {
         assert_ne!(a.callback_hwnd, b.callback_hwnd);
         assert_ne!(a.owner_pid, b.owner_pid);
         assert_ne!(a.owner_pids, b.owner_pids);
+    }
+
+    #[test]
+    fn shell_badge_stays_visible_after_timeout_and_registry_refresh_until_acknowledged() {
+        use crate::attention::AttentionReason;
+        use crate::dock::icons::IconCache;
+        use crate::ui::Surface;
+
+        let item = registered_tray_item("chat.exe", 100);
+        let key = &item.key;
+        let cache = TrayIconCache::default();
+        let app_icons = IconCache::default();
+        let original = solid_icon_32([90, 90, 90, 255]);
+        let online = solid_icon_32([30, 175, 65, 255]);
+        cache.insert_if_changed(key, original.clone(), 1);
+        cache.insert_live_if_changed(key, online.clone(), 2);
+        cache.insert_live_if_changed(key, online, 3);
+
+        // 走顶栏实际使用的图标绘制路径，比较右上角红点与未提醒时的像素。
+        let render = || {
+            let mut pixels = [0u32; 32 * 32];
+            let mut sf = Surface { w: 32, h: 32, ptr: pixels.as_mut_ptr(), clip: None };
+            crate::topbar::tray_popover::draw_shelf_item_icon_with_attention(
+                &mut sf, &mut DibTarget::default(), Default::default(), &item, &app_icons, &cache,
+                16.0, 16.0, 16.0, false, 1.0, cache.attention_visual(key),
+            );
+            pixels
+        };
+        let normal = render();
+        cache.raise_attention(key, Some(7), AttentionReason::ShellHook);
+        let alert = render();
+        assert_ne!(alert[9 * 32 + 23], normal[9 * 32 + 23]);
+
+        // 模拟十分钟内只有注册表刷新。常亮提醒仍要阻止基线学习，并能被点击清除。
+        let later = Instant::now() + Duration::from_secs(600);
+        assert_eq!(cache.attention.lock().unwrap().advance(later), (None, true));
+        assert!(!cache.insert_if_changed(key, original, 4));
+        assert_eq!(render(), alert);
+        assert!(!cache.learn_baseline(key));
+        assert!(cache.stop_flash(key));
+        assert_eq!(render(), normal);
     }
 
     #[test]

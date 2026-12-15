@@ -1,17 +1,16 @@
 //! 提醒状态机：纯逻辑，不依赖 Win32，可独立单元测试。
 //!
-//! 起闪判据来自事件（图标更新事件、Shell Hook），停闪判据来自用户行为
-//! （点击、切入前台）与事件静默。整组共享同一个相位，保持同步闪烁的观感。
+//! 图标更新和 Shell Hook 触发提醒。闪烁结束后保留常亮红点，直到收到清除信号。
+//! 正在闪烁的图标共享相位，不影响其他图标的常亮红点。
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// 整组共享的半周期：常态与提醒态各占一半。
 pub const PHASE_MS: u32 = 500;
-/// 提醒条目在这么久没有新事件后自动停止（应用停止更新图标即视为已读）。
-/// 仅适用于由图标更新事件驱动的条目；`HSHELL_FLASH` 是一次性事件，改由安全过期兜底。
+/// 图标更新静默后转为常亮。系统闪烁通知可能只有一次，使用单独的闪烁时限。
 pub const IDLE_STOP: Duration = Duration::from_millis(2000);
-/// 事件完全缺失（例如订阅失效）时的安全过期，避免永久闪烁。
+/// 默认闪烁时限，只控制动画，不代表用户已读。
 pub const SAFETY_TIMEOUT: Duration = Duration::from_secs(90);
 /// 突发抑制窗口：窗口内多个互不相关的图标同时起闪视为任务栏整体重绘。
 pub const BURST_WINDOW: Duration = Duration::from_millis(400);
@@ -66,9 +65,9 @@ pub struct AttentionVisual {
 /// 一次判定的结果，供调用方决定是否重绘与记录日志。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// 新进入提醒态。
+    /// 首次起闪或常亮后再次起闪，调用方需要启动定时器。
     Raised,
-    /// 已在提醒态，本次事件仅刷新有效期。
+    /// 正在闪烁，本次事件仅延长动画。
     Refreshed,
     /// 处于全局抑制期，事件被丢弃。
     Suppressed,
@@ -79,8 +78,8 @@ pub enum Outcome {
 struct Entry {
     reason: AttentionReason,
     owner_pid: Option<u32>,
-    last_event: Instant,
-    expires: Instant,
+    /// 有截止时间时参与同步闪烁，None 表示保留常亮红点。
+    flash_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -97,7 +96,7 @@ pub struct AttentionState {
 }
 
 impl AttentionState {
-    /// 覆盖安全过期时长（来自用户配置）。
+    /// 使用配置中的闪烁时限。
     pub fn set_safety_timeout(&mut self, timeout: Duration) {
         self.safety_timeout = if timeout.is_zero() { SAFETY_TIMEOUT } else { timeout };
     }
@@ -129,9 +128,9 @@ impl AttentionState {
     }
 
     pub fn visual(&self, key: &str) -> Option<AttentionVisual> {
-        self.entries
-            .contains_key(key)
-            .then_some(AttentionVisual { showing_alert: self.showing_alert })
+        self.entries.get(key).map(|entry| AttentionVisual {
+            showing_alert: entry.flash_until.is_none() || self.showing_alert,
+        })
     }
 
     /// 记录一次"当前像素偏离常态"的观测，返回本次是否允许进入提醒态。
@@ -165,17 +164,29 @@ impl AttentionState {
         if self.is_suppressed(now) {
             return Outcome::Suppressed;
         }
-        let expires = now + self.safety_timeout();
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.last_event = now;
-            entry.expires = expires;
+        let timeout = self.safety_timeout();
+        let entry = if let Some(entry) = self.entries.get_mut(key) {
+            // 系统通知优先。应用可能根本不更换托盘图标，不能因图标恢复常态而清掉系统提醒。
+            if reason == AttentionReason::ShellHook {
+                entry.reason = reason;
+                entry.owner_pid = owner_pid.or(entry.owner_pid);
+            }
+            entry
+        } else {
+            // 突发抑制只针对新红点，不能把已有的常亮提醒当作新条目删除。
+            if self.detect_burst(key, owner_pid, now) {
+                return Outcome::Burst;
+            }
+            self.recent_raises.push((now, key.to_string(), owner_pid));
+            self.entries.entry(key.to_string()).or_insert(Entry { reason, owner_pid, flash_until: None })
+        };
+        let duration = match entry.reason {
+            AttentionReason::IconUpdate => IDLE_STOP.min(timeout),
+            AttentionReason::ShellHook => timeout,
+        };
+        if entry.flash_until.replace(now + duration).is_some() {
             return Outcome::Refreshed;
         }
-        if self.detect_burst(key, owner_pid, now) {
-            return Outcome::Burst;
-        }
-        self.recent_raises.push((now, key.to_string(), owner_pid));
-        self.entries.insert(key.to_string(), Entry { reason, owner_pid, last_event: now, expires });
         if self.epoch.is_none() {
             self.epoch = Some(now);
             self.showing_alert = true;
@@ -258,30 +269,30 @@ impl AttentionState {
         changed
     }
 
-    /// 推进整组相位并清理静默/过期条目，返回（下次切换毫秒数, 是否需要重绘）。
+    /// 推进整组相位。到期只结束动画，所有红点常亮后即可停用定时器。
     pub fn advance(&mut self, now: Instant) -> (Option<u32>, bool) {
-        let before = self.entries.len();
-        let phase_before = self.showing_alert;
-        self.entries.retain(|_, entry| {
-            if now >= entry.expires {
-                return false;
+        let mut flashing = false;
+        let mut settled = false;
+        for entry in self.entries.values_mut() {
+            let Some(until) = entry.flash_until else { continue };
+            if now >= until {
+                entry.flash_until = None;
+                settled = true;
+            } else {
+                flashing = true;
             }
-            // 图标更新驱动的条目以事件静默为准；Shell Hook 是一次性事件，只能靠安全过期兜底。
-            entry.reason == AttentionReason::ShellHook
-                || now.saturating_duration_since(entry.last_event) <= IDLE_STOP
-        });
+        }
         self.recent_raises
             .retain(|(at, _, _)| now.saturating_duration_since(*at) <= BURST_WINDOW);
-        let removed = before != self.entries.len();
-        if self.entries.is_empty() {
+        if !flashing {
             self.epoch = None;
             self.showing_alert = false;
-            return (None, removed || phase_before);
+            return (None, settled);
         }
         let elapsed = now.saturating_duration_since(self.epoch.unwrap_or(now)).as_millis();
         let phase = u128::from(PHASE_MS);
         let showing_alert = (elapsed / phase).is_multiple_of(2);
-        let changed = removed || showing_alert != self.showing_alert;
+        let changed = settled || showing_alert != self.showing_alert;
         self.showing_alert = showing_alert;
         (Some(PHASE_MS - (elapsed % phase) as u32), changed)
     }
@@ -317,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_stops_once_updates_go_silent() {
+    fn silent_icon_updates_leave_a_steady_badge_until_cleared() {
         let start = Instant::now();
         let mut state = AttentionState::default();
         state.note_event("a", Some(1), at(start, 0));
@@ -328,19 +339,26 @@ mod tests {
         let (next, changed) = state.advance(at(start, IDLE_STOP.as_millis() as u64 + 1));
         assert_eq!(next, None);
         assert!(changed);
-        assert!(!state.has_active());
+        assert!(state.visual("a").is_some_and(|v| v.showing_alert));
+        assert_eq!(state.advance(at(start, 600_500)), (None, false));
+        assert!(state.clear("a"));
+        assert!(state.visual("a").is_none());
     }
 
     #[test]
-    fn safety_timeout_expires_even_without_silence_checks() {
+    fn shell_flash_timeout_stops_animation_without_acknowledging_the_message() {
         let start = Instant::now();
         let mut state = AttentionState::default();
         state.raise("a", Some(1), AttentionReason::ShellHook, at(start, 0));
-        // Shell Hook 是一次性事件，不受静默停止影响，只由安全过期兜底。
+        // 系统可能只发一次通知，即使停在暗相位也要在超时后亮起常驻红点。
         let before_expiry = at(start, SAFETY_TIMEOUT.as_millis() as u64 - 10);
         assert!(state.advance(before_expiry).0.is_some());
         let far = at(start, SAFETY_TIMEOUT.as_millis() as u64 + 10);
         assert_eq!(state.advance(far), (None, true));
+        assert_eq!(state.advance(at(start, 600_500)), (None, false));
+        assert!(state.visual("a").is_some_and(|v| v.showing_alert));
+        assert!(state.clear_for_pid(1));
+        assert!(!state.has_active());
     }
 
     #[test]
@@ -351,6 +369,31 @@ mod tests {
         state.raise("a", Some(1), AttentionReason::ShellHook, at(start, 0));
         assert!(state.advance(at(start, 19_000)).0.is_some());
         assert_eq!(state.advance(at(start, 21_000)), (None, true));
+        assert!(state.is_active("a"));
+        // 常亮时收到同一应用的新消息，需要让主窗口重新启动闪烁定时器。
+        assert_eq!(state.raise("a", Some(1), AttentionReason::ShellHook, at(start, 22_000)), Outcome::Raised);
+        assert_eq!(state.advance(at(start, 22_500)), (Some(PHASE_MS), true));
+        assert!(state.visual("a").is_some_and(|v| !v.showing_alert));
+    }
+
+    #[test]
+    fn steady_badges_do_not_blink_with_other_icons_or_lose_shell_notifications() {
+        let start = Instant::now();
+        let mut state = AttentionState::default();
+        state.note_event("a", Some(1), start);
+        state.note_event("b", Some(2), start);
+        // 图标更新和系统提醒先后到达，后续的图标帧不能让系统提醒降级。
+        state.raise("b", Some(2), AttentionReason::ShellHook, at(start, 100));
+        state.note_event("b", Some(2), at(start, 200));
+        assert_eq!(state.reason("b"), Some(AttentionReason::ShellHook));
+        assert_eq!(state.advance(at(start, 2_500)), (Some(PHASE_MS), true));
+        assert!(state.visual("a").is_some_and(|v| v.showing_alert));
+        assert!(state.visual("b").is_some_and(|v| !v.showing_alert));
+        assert!(state.clear_for_pid(2));
+        assert_eq!(state.advance(at(start, 3_000)).0, None);
+        assert!(state.is_active("a"));
+        assert!(state.clear_all());
+        assert!(!state.has_active());
     }
 
     #[test]

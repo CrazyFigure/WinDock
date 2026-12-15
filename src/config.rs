@@ -186,7 +186,7 @@ pub struct TopbarCfg {
     /// 托盘提醒（闪烁）总开关。
     #[serde(default = "default_true")]
     pub tray_attention: bool,
-    /// 事件完全缺失时的安全过期时长（秒），避免永久闪烁。
+    /// 托盘提醒的闪烁时限（秒），超时后红点常亮。
     #[serde(default = "default_attention_safety_secs")]
     pub tray_attention_safety_secs: u64,
 }

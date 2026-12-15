@@ -2696,7 +2696,7 @@ impl App {
         stopped
     }
 
-    /// 应用托盘提醒相关配置：总开关与安全过期时长。
+    /// 应用托盘提醒总开关与闪烁时限。
     fn apply_attention_config(&mut self) {
         self.tray_icons.set_attention_safety_timeout(Duration::from_secs(
             self.config.topbar.tray_attention_safety_secs.max(1),
@@ -2757,7 +2757,7 @@ impl App {
         })
     }
 
-    /// 按共用相位边界安排下一次重绘；没有提醒条目时不再驱动任何轮询。
+    /// 按共用相位安排下一次重绘，仅剩常亮红点时停止动画定时器。
     fn schedule_tray_flash(&self) -> bool {
         let (next, changed) = self.tray_icons.advance_flash_frames();
         unsafe {
