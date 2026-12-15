@@ -35,7 +35,7 @@ use crate::dock::render::{render, RenderCtx};
 use crate::dock::Dock;
 use crate::guard::Heartbeat;
 use crate::hotkey;
-use crate::menu::{ContextMenu, MenuItem};
+use crate::menu::{icon, ContextMenu, MenuItem};
 use crate::monitor::{self, MonitorState};
 use crate::taskbar::{self, TaskbarController, WM_APP_TASKBAR_RESHOW};
 use crate::topbar::color_sync::{self, Rgb};
@@ -136,7 +136,7 @@ const M_APP_ADMIN: usize = 102;
 const M_APP_LOCATION: usize = 103;
 const M_APP_PIN: usize = 104;
 const M_APP_UNPIN: usize = 105;
-const M_APP_QUIT: usize = 106;
+const M_APP_CLOSE_WINDOWS: usize = 106;
 const M_TRASH_OPEN: usize = 111;
 const M_TRASH_EMPTY: usize = 112;
 const M_FUNC_OPEN: usize = 113;
@@ -4152,21 +4152,21 @@ impl App {
     /// 构建产品菜单（顶部栏左上角图标 & Dock 空白区右键菜单）条目列表。
     fn product_menu_items(dock_visible: bool, topbar_visible: bool, taskbar_label: &'static str) -> Vec<MenuItem> {
         vec![
-            MenuItem::normal(M_SETTINGS, "WinDock 设置"),
-            MenuItem::normal(M_ABOUT, "关于 WinDock"),
+            MenuItem::normal(M_SETTINGS, "WinDock 设置").with_icon(icon::SETTINGS),
+            MenuItem::normal(M_ABOUT, "关于 WinDock").with_icon(icon::ABOUT),
             MenuItem::sep(),
-            MenuItem::normal(M_TOGGLE_DOCK, if dock_visible { "隐藏 Dock" } else { "显示 Dock" }),
-            MenuItem::normal(M_TOGGLE_TOPBAR, if topbar_visible { "隐藏顶部栏" } else { "显示顶部栏" }),
-            MenuItem::normal(M_TOGGLE_TASKBAR, taskbar_label),
+            MenuItem::normal(M_TOGGLE_DOCK, if dock_visible { "隐藏 Dock" } else { "显示 Dock" }).with_icon(icon::DOCK),
+            MenuItem::normal(M_TOGGLE_TOPBAR, if topbar_visible { "隐藏顶部栏" } else { "显示顶部栏" }).with_icon(icon::TOPBAR),
+            MenuItem::normal(M_TOGGLE_TASKBAR, taskbar_label).with_icon(icon::TASKBAR),
             MenuItem::sep(),
-            MenuItem::normal(M_LOCK, "锁定屏幕"),
-            MenuItem::normal(M_SLEEP, "睡眠"),
-            MenuItem::danger(M_RESTART, "重新启动"),
-            MenuItem::danger(M_SHUTDOWN, "关机"),
+            MenuItem::normal(M_LOCK, "锁定屏幕").with_icon(icon::LOCK),
+            MenuItem::normal(M_SLEEP, "睡眠").with_icon(icon::SLEEP),
+            MenuItem::danger(M_RESTART, "重新启动").with_icon(icon::RESTART),
+            MenuItem::danger(M_SHUTDOWN, "关机").with_icon(icon::POWER),
             MenuItem::sep(),
-            MenuItem::normal(M_TASKMGR, "任务管理器"),
-            MenuItem::normal(M_RESTART_APP, "重启 WinDock"),
-            MenuItem::danger(M_EXIT, "退出 WinDock"),
+            MenuItem::normal(M_TASKMGR, "任务管理器").with_icon(icon::PERFORMANCE),
+            MenuItem::normal(M_RESTART_APP, "重启 WinDock").with_icon(icon::REFRESH),
+            MenuItem::danger(M_EXIT, "退出 WinDock").with_icon(icon::EXIT),
         ]
     }
 
@@ -4352,7 +4352,7 @@ impl App {
                 }
             }
             M_FUNC_OPEN..=M_FUNC_UNPIN => self.dock_func_menu_action(id, ctx),
-            M_APP_OPEN..=M_APP_QUIT => self.dock_menu_action(id, ctx),
+            M_APP_OPEN..=M_APP_CLOSE_WINDOWS => self.dock_menu_action(id, ctx),
             M_FG_MIN..=M_FG_RIGHT_HALF => {
                 if let MenuCtx::Foreground(h) = ctx {
                     self.foreground_action(HWND(h as *mut _), id);
@@ -4494,11 +4494,13 @@ impl App {
                 items::remove_pinned(&mut self.dock_items, &e.id);
                 self.after_items_change();
             }
-            _ => {
+            // 逐个请求关闭窗口，后台进程是否保留由应用决定。
+            M_APP_CLOSE_WINDOWS => {
                 for w in &e.windows {
                     items::close_window(HWND(w.0 as *mut _));
                 }
             }
+            _ => {}
         }
     }
 
@@ -4700,8 +4702,8 @@ impl App {
                     match self.docks[i].func_kind(h) {
                         Some(FuncKind::Trash) => self.popup(
                             vec![
-                                MenuItem::normal(M_TRASH_OPEN, "打开回收站"),
-                                MenuItem::danger(M_TRASH_EMPTY, "清空回收站"),
+                                MenuItem::normal(M_TRASH_OPEN, "打开回收站").with_icon(icon::FOLDER),
+                                MenuItem::danger(M_TRASH_EMPTY, "清空回收站").with_icon(icon::DELETE),
                             ],
                             MenuCtx::None,
                         ),
@@ -4724,10 +4726,10 @@ impl App {
         }
         self.popup(
             vec![
-                MenuItem::normal(M_FUNC_OPEN, "打开"),
-                MenuItem::normal(M_FUNC_LOCATION, "打开所在位置"),
+                MenuItem::normal(M_FUNC_OPEN, "打开").with_icon(icon::FOLDER),
+                MenuItem::normal(M_FUNC_LOCATION, "打开所在位置").with_icon(icon::LOCATION),
                 MenuItem::sep(),
-                MenuItem::danger(M_FUNC_UNPIN, "从 Dock 中移除"),
+                MenuItem::normal(M_FUNC_UNPIN, "取消固定到 Dock").with_icon(icon::UNPIN),
             ],
             MenuCtx::DockFunc(pinned_idx),
         );
@@ -4758,26 +4760,26 @@ impl App {
             return;
         };
         if e.id == "special:launchpad" {
-            self.popup(vec![MenuItem::normal(M_APP_OPEN, "打开启动台")], MenuCtx::DockEntry(dock_idx, i));
+            self.popup(vec![MenuItem::normal(M_APP_OPEN, "打开启动台").with_icon(icon::GRID)], MenuCtx::DockEntry(dock_idx, i));
             return;
         }
-        let mut v = vec![MenuItem::normal(M_APP_OPEN, "打开")];
+        let mut v = vec![MenuItem::normal(M_APP_OPEN, "打开").with_icon(icon::OPEN)];
         if e.pinned.is_some() || e.running_exe.is_some() {
-            v.push(MenuItem::normal(M_APP_NEW, "新建窗口"));
+            v.push(MenuItem::normal(M_APP_NEW, "新建窗口").with_icon(icon::NEW_WINDOW));
         }
         if e.pinned.is_some() {
-            v.push(MenuItem::normal(M_APP_ADMIN, "以管理员身份运行"));
-            v.push(MenuItem::normal(M_APP_LOCATION, "打开所在位置"));
+            v.push(MenuItem::normal(M_APP_ADMIN, "以管理员身份运行").with_icon(icon::SHIELD));
+            v.push(MenuItem::normal(M_APP_LOCATION, "打开所在位置").with_icon(icon::LOCATION));
         }
         v.push(MenuItem::sep());
         if e.pinned.is_some() {
-            v.push(MenuItem::danger(M_APP_UNPIN, "从 Dock 中移除"));
+            v.push(MenuItem::normal(M_APP_UNPIN, "取消固定到 Dock").with_icon(icon::UNPIN));
         } else {
-            v.push(MenuItem::normal(M_APP_PIN, "固定到 Dock"));
+            v.push(MenuItem::normal(M_APP_PIN, "固定到 Dock").with_icon(icon::PIN));
         }
         if !e.windows.is_empty() {
             v.push(MenuItem::sep());
-            v.push(MenuItem::danger(M_APP_QUIT, format!("退出「{}」", e.label)));
+            v.push(MenuItem::danger(M_APP_CLOSE_WINDOWS, format!("关闭「{}」窗口", e.label)).with_icon(icon::CLOSE));
         }
         self.popup(v, MenuCtx::DockEntry(dock_idx, i));
     }
@@ -6139,19 +6141,19 @@ impl App {
                         let zoomed = unsafe { IsZoomed(fg).as_bool() };
                         (
                             vec![
-                                MenuItem::normal(M_FG_MIN, "最小化"),
-                                MenuItem::normal(M_FG_MAX, if zoomed { "还原" } else { "最大化" }),
-                                MenuItem::normal(M_FG_CENTER, "居中"),
+                                MenuItem::normal(M_FG_MIN, "最小化").with_icon(icon::MINIMIZE),
+                                MenuItem::normal(M_FG_MAX, if zoomed { "还原" } else { "最大化" }).with_icon(if zoomed { icon::RESTORE } else { icon::MAXIMIZE }),
+                                MenuItem::normal(M_FG_CENTER, "居中").with_icon(icon::CENTER),
                                 MenuItem::sep(),
-                                MenuItem::danger(M_FG_CLOSE, "关闭窗口"),
+                                MenuItem::danger(M_FG_CLOSE, "关闭窗口").with_icon(icon::CLOSE),
                             ],
                             MenuCtx::Foreground(fg.0 as isize),
                         )
                     }
                     None => (
                         vec![
-                            MenuItem::normal(M_OPEN_FILE_MANAGER, "打开文件管理器"),
-                            MenuItem::normal(M_SETTINGS, "WinDock 设置"),
+                            MenuItem::normal(M_OPEN_FILE_MANAGER, "打开文件管理器").with_icon(icon::FOLDER),
+                            MenuItem::normal(M_SETTINGS, "WinDock 设置").with_icon(icon::SETTINGS),
                         ],
                         MenuCtx::None,
                     ),
@@ -6160,12 +6162,12 @@ impl App {
             }
             Hit::MenuFile => {
                 let mut v = vec![
-                    MenuItem::normal(M_OPEN_FILE_MANAGER, "新建文件管理器窗口"),
-                    MenuItem::normal(M_OPEN_TERMINAL, "打开终端"),
+                    MenuItem::normal(M_OPEN_FILE_MANAGER, "新建文件管理器窗口").with_icon(icon::NEW_WINDOW),
+                    MenuItem::normal(M_OPEN_TERMINAL, "打开终端").with_icon(icon::TERMINAL),
                 ];
                 let ctx = if let Some(fg) = self.foreground_window() {
                     v.push(MenuItem::sep());
-                    v.push(MenuItem::danger(M_FG_CLOSE, "关闭当前窗口"));
+                    v.push(MenuItem::danger(M_FG_CLOSE, "关闭当前窗口").with_icon(icon::CLOSE));
                     MenuCtx::Foreground(fg.0 as isize)
                 } else {
                     MenuCtx::None
@@ -6178,12 +6180,12 @@ impl App {
                         let zoomed = unsafe { IsZoomed(fg).as_bool() };
                         (
                             vec![
-                                MenuItem::normal(M_FG_MIN, "最小化"),
-                                MenuItem::normal(M_FG_MAX, if zoomed { "还原" } else { "最大化" }),
-                                MenuItem::normal(M_FG_CENTER, "居中显示"),
+                                MenuItem::normal(M_FG_MIN, "最小化").with_icon(icon::MINIMIZE),
+                                MenuItem::normal(M_FG_MAX, if zoomed { "还原" } else { "最大化" }).with_icon(if zoomed { icon::RESTORE } else { icon::MAXIMIZE }),
+                                MenuItem::normal(M_FG_CENTER, "居中显示").with_icon(icon::CENTER),
                                 MenuItem::sep(),
-                                MenuItem::normal(M_FG_LEFT_HALF, "贴靠左半屏"),
-                                MenuItem::normal(M_FG_RIGHT_HALF, "贴靠右半屏"),
+                                MenuItem::normal(M_FG_LEFT_HALF, "贴靠左半屏").with_icon(icon::LEFT),
+                                MenuItem::normal(M_FG_RIGHT_HALF, "贴靠右半屏").with_icon(icon::RIGHT),
                                 MenuItem::sep(),
                             ],
                             MenuCtx::Foreground(fg.0 as isize),
@@ -6191,18 +6193,18 @@ impl App {
                     }
                     None => (Vec::new(), MenuCtx::None),
                 };
-                v.push(MenuItem::normal(M_SHOW_DESKTOP, "最小化全部窗口（显示桌面）"));
+                v.push(MenuItem::normal(M_SHOW_DESKTOP, "最小化全部窗口（显示桌面）").with_icon(icon::DESKTOP));
                 self.popup_topbar_menu(i, hit, v, ctx, anchor, dpi, false);
             }
             Hit::MenuGo => {
                 let v = vec![
-                    MenuItem::normal(M_OPEN_BASE, "此电脑"),
-                    MenuItem::normal(M_OPEN_BASE + 1, "桌面"),
-                    MenuItem::normal(M_OPEN_BASE + 2, "下载"),
-                    MenuItem::normal(M_OPEN_BASE + 3, "文档"),
+                    MenuItem::normal(M_OPEN_BASE, "此电脑").with_icon(icon::PC),
+                    MenuItem::normal(M_OPEN_BASE + 1, "桌面").with_icon(icon::DESKTOP),
+                    MenuItem::normal(M_OPEN_BASE + 2, "下载").with_icon(icon::DOWNLOAD),
+                    MenuItem::normal(M_OPEN_BASE + 3, "文档").with_icon(icon::DOCUMENT),
                     MenuItem::sep(),
-                    MenuItem::normal(M_OPEN_BASE + 4, "回收站"),
-                    MenuItem::normal(M_OPEN_BASE + 5, "Windows 设置"),
+                    MenuItem::normal(M_OPEN_BASE + 4, "回收站").with_icon(icon::TRASH),
+                    MenuItem::normal(M_OPEN_BASE + 5, "Windows 设置").with_icon(icon::SYSTEM),
                 ];
                 self.popup_topbar_menu(i, hit, v, MenuCtx::None, anchor, dpi, false);
             }
@@ -7268,6 +7270,11 @@ mod tests {
         assert_eq!(App::taskbar_menu_label_for(false, false), "隐藏 Windows 任务栏");
 
         let product = App::product_menu_items(true, true, "显示 Windows 任务栏");
+        // 产品菜单每个动作都有独立图标，分隔线不占图标。
+        let mut icons = std::collections::HashSet::new();
+        for item in product.iter().filter(|it| !it.separator) {
+            assert!(!item.icon.is_empty() && icons.insert(item.icon));
+        }
         let exit_idx = product.iter().position(|it| !it.separator && it.id == M_EXIT).unwrap();
         assert_eq!(exit_idx, product.len() - 1);
         assert_eq!(product[exit_idx - 1].id, M_RESTART_APP);

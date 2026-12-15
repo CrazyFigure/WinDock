@@ -25,10 +25,50 @@ pub const CLASS_MENU: &str = "WinDockContextMenu";
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
+/// Windows 自带的 Segoe MDL2 Assets 线框符号，按动作命名，避免依赖菜单文案。
+pub mod icon {
+    pub const SETTINGS: &str = "\u{e713}";
+    pub const ABOUT: &str = "\u{e946}";
+    pub const DOCK: &str = "\u{e75b}";
+    pub const TOPBAR: &str = "\u{e737}";
+    pub const TASKBAR: &str = "\u{e90e}";
+    pub const LOCK: &str = "\u{e72e}";
+    pub const SLEEP: &str = "\u{e708}";
+    pub const RESTART: &str = "\u{e72c}";
+    pub const POWER: &str = "\u{e7e8}";
+    pub const PERFORMANCE: &str = "\u{e9d9}";
+    pub const REFRESH: &str = "\u{e895}";
+    pub const EXIT: &str = "\u{e8bb}";
+    pub const OPEN: &str = "\u{e8a7}";
+    pub const DELETE: &str = "\u{e74d}";
+    pub const FOLDER: &str = "\u{e8b7}";
+    pub const LOCATION: &str = "\u{e819}";
+    pub const UNPIN: &str = "\u{e77a}";
+    pub const GRID: &str = "\u{e80a}";
+    pub const NEW_WINDOW: &str = "\u{e78b}";
+    pub const SHIELD: &str = "\u{e730}";
+    pub const PIN: &str = "\u{e718}";
+    pub const CLOSE: &str = "\u{e947}";
+    pub const MINIMIZE: &str = "\u{e921}";
+    pub const MAXIMIZE: &str = "\u{e922}";
+    pub const RESTORE: &str = "\u{e923}";
+    pub const CENTER: &str = "\u{e9a6}";
+    pub const LEFT: &str = "\u{e90c}";
+    pub const RIGHT: &str = "\u{e90d}";
+    pub const DESKTOP: &str = "\u{e7f4}";
+    pub const TERMINAL: &str = "\u{e756}";
+    pub const PC: &str = "\u{e977}";
+    pub const DOWNLOAD: &str = "\u{e896}";
+    pub const DOCUMENT: &str = "\u{e8a5}";
+    pub const TRASH: &str = "\u{e74d}";
+    pub const SYSTEM: &str = "\u{e9f5}";
+}
+
 #[derive(Clone, Debug)]
 pub struct MenuItem {
     pub id: usize,
     pub label: String,
+    pub icon: &'static str,
     pub checked: bool,
     pub danger: bool,
     pub separator: bool,
@@ -38,6 +78,7 @@ impl MenuItem {
     pub fn normal(id: usize, label: impl Into<String>) -> Self {
         Self {
             id,
+            icon: "",
             label: label.into(),
             checked: false,
             danger: false,
@@ -48,6 +89,7 @@ impl MenuItem {
     pub fn checked(id: usize, label: impl Into<String>, checked: bool) -> Self {
         Self {
             id,
+            icon: "",
             label: label.into(),
             checked,
             danger: false,
@@ -58,6 +100,7 @@ impl MenuItem {
     pub fn danger(id: usize, label: impl Into<String>) -> Self {
         Self {
             id,
+            icon: "",
             label: label.into(),
             checked: false,
             danger: true,
@@ -65,9 +108,16 @@ impl MenuItem {
         }
     }
 
+    /// 同一菜单内图标与勾选标记共用左侧栏。
+    pub fn with_icon(mut self, glyph: &'static str) -> Self {
+        self.icon = glyph;
+        self
+    }
+
     pub fn sep() -> Self {
         Self {
             id: 0,
+            icon: "",
             label: String::new(),
             checked: false,
             danger: false,
@@ -90,10 +140,11 @@ pub struct ContextMenu {
     item_rects: Vec<RECT>,
     hover: Option<usize>,
     pressed: Option<usize>,
-    has_check_col: bool,
+    text_inset: i32,
     dark: bool,
     accent: (f32, f32, f32),
     font: HFONT,
+    icon_font: HFONT,
     target: DibTarget,
     scratch: DibTarget,
 }
@@ -114,10 +165,11 @@ impl Default for ContextMenu {
             item_rects: Vec::new(),
             hover: None,
             pressed: None,
-            has_check_col: false,
+            text_inset: 0,
             dark: false,
             accent: (0.04, 0.52, 1.0),
             font: HFONT::default(),
+            icon_font: HFONT::default(),
             target: DibTarget::default(),
             scratch: DibTarget::default(),
         }
@@ -139,6 +191,13 @@ fn ensure_class() {
         };
         let _ = RegisterClassExW(&wc);
     }
+}
+
+/// 黑白对比度相等时的相对亮度约为 0.179。
+fn highlight_foreground(hl: Rgba, bg: Rgba) -> Rgba {
+    let blend = |a: f32, b: f32| ((a * hl.3 + b * (1.0 - hl.3)) * 255.0).round() as u8;
+    let color = crate::topbar::color_sync::Rgb::new(blend(hl.0, bg.0), blend(hl.1, bg.1), blend(hl.2, bg.2));
+    if color.luminance() > 0.179 { rgb(0, 1.0) } else { rgb(0xFFFFFF, 1.0) }
 }
 
 impl ContextMenu {
@@ -178,12 +237,21 @@ impl ContextMenu {
     }
 
     fn rebuild_font(&mut self) {
-        if !self.font.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.font.0));
+        self.release_fonts();
+        self.font = make_font(dp(13, self.dpi), 400);
+        self.icon_font = make_named_font(dp(16, self.dpi), 400, w!("Segoe MDL2 Assets"));
+    }
+
+    /// DPI 改变和菜单销毁时一并释放两个 GDI 字体。
+    fn release_fonts(&mut self) {
+        for font in [&mut self.font, &mut self.icon_font] {
+            if !font.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+                *font = HFONT::default();
             }
         }
-        self.font = make_font(dp(13, self.dpi), 400);
     }
 
     /// 是否处于打开态（未进入收起动画）。
@@ -313,13 +381,20 @@ impl ContextMenu {
         self.pressed = None;
         self.dark = appearance.is_dark();
         self.accent = accent_from_config(appearance);
-        self.has_check_col = self.items.iter().any(|it| !it.separator && it.checked);
+        // 测量和绘制共用缩进。图标左右各留 10dp，纯文字和勾选菜单保留原布局。
+        self.text_inset = dp(if self.items.iter().any(|it| !it.icon.is_empty()) {
+            36
+        } else if self.items.iter().any(|it| it.checked) {
+            28
+        } else {
+            14
+        }, dpi);
 
         let pad_x = dp(6, dpi);
         let pad_y = dp(6, dpi);
         let row_h = dp(34, dpi);
         let sep_h = dp(9, dpi);
-        let text_pad_l = if self.has_check_col { dp(28, dpi) } else { dp(14, dpi) };
+        let text_pad_l = self.text_inset;
         let text_pad_r = dp(16, dpi);
 
         // 确保用于测量文字的临时 DC 可用
@@ -474,12 +549,7 @@ impl ContextMenu {
             }
             self.hwnd = HWND::default();
         }
-        if !self.font.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.font.0));
-            }
-            self.font = HFONT::default();
-        }
+        self.release_fonts();
     }
 
     fn hit_index(&self, x: i32, y: i32) -> Option<usize> {
@@ -626,7 +696,7 @@ impl ContextMenu {
         sf.fill_rrect(&card, 10.0 * s, bg);
         sf.stroke_rrect(&card, 10.0 * s, 1.0, bd);
 
-        let text_pad_l = if self.has_check_col { dp(28, self.dpi) } else { dp(14, self.dpi) };
+        let text_pad_l = self.text_inset;
         let text_pad_r = dp(14, self.dpi);
 
         for (i, it) in self.items.iter().enumerate() {
@@ -652,7 +722,7 @@ impl ContextMenu {
 
             let hov = self.hover == Some(i);
             let prs = self.pressed == Some(i);
-            if hov || prs {
+            let fg = if hov || prs {
                 let hl = if it.danger {
                     if prs { danger_press } else { danger_bg }
                 } else if prs {
@@ -661,10 +731,8 @@ impl ContextMenu {
                     accent_bg
                 };
                 sf.fill_rrect(&r, 6.0 * s, hl);
-            }
-
-            let fg = if hov || prs {
-                rgb(0xFFFFFF, 1.0)
+                // 根据高亮色与卡片的合成亮度选择黑白前景，避免浅色强调色吞掉图标和文字。
+                highlight_foreground(hl, bg)
             } else if it.danger {
                 fg_danger
             } else {
@@ -676,6 +744,11 @@ impl ContextMenu {
                 let cy = (r.top + r.bottom) as f32 * 0.5;
                 sf.thick_line(cx - 3.2 * s, cy + 0.2 * s, cx - 0.6 * s, cy + 2.8 * s, 1.7 * s, fg);
                 sf.thick_line(cx - 0.6 * s, cy + 2.8 * s, cx + 4.2 * s, cy - 2.6 * s, 1.7 * s, fg);
+            } else if !it.icon.is_empty() {
+                let slot = RECT { right: r.left + text_pad_l, ..r };
+                draw_transparent_text_aligned(
+                    &mut sf, &mut self.scratch, it.icon, self.icon_font, &slot, fg, TextAlign::Center, false, s,
+                );
             }
 
             let trc = RECT {
@@ -765,14 +838,23 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 mod tests {
     use super::*;
 
+    /// 明亮和深色强调色都应保证图标、文字与高亮底色之间有足够对比度。
+    #[test]
+    fn menu_highlight_adapts_to_accent_brightness() {
+        for card in [rgb(0x24262C, 0.96), rgb(0xFAFBFD, 0.97)] {
+            assert_eq!(highlight_foreground(rgb(0xFFDA33, 0.96), card), rgb(0, 1.0));
+            assert_eq!(highlight_foreground(rgb(0x193399, 0.96), card), rgb(0xFFFFFF, 1.0));
+        }
+    }
+
     #[test]
     fn anchored_topbar_menu_animates_smoothly_and_cursor_menu_stays_immediate() {
         let mut menu = ContextMenu::default();
         let items = vec![
-            MenuItem::normal(101, "新建文件管理器窗口"),
-            MenuItem::normal(102, "打开终端"),
+            MenuItem::normal(101, "新建文件管理器窗口").with_icon(icon::NEW_WINDOW),
+            MenuItem::normal(102, "打开终端").with_icon(icon::TERMINAL),
             MenuItem::sep(),
-            MenuItem::danger(103, "关闭当前窗口"),
+            MenuItem::danger(103, "关闭当前窗口").with_icon(icon::CLOSE),
         ];
         let anchor = RECT { left: 120, top: 0, right: 170, bottom: 30 };
         let app = Appearance::default();
@@ -781,6 +863,7 @@ mod tests {
         menu.open_anchored(std::ptr::null_mut(), items.clone(), anchor, 96, false, HWND::default(), &app);
         assert!(menu.is_open());
         assert!(menu.anchored);
+        assert_eq!(menu.text_inset, 36);
         assert!(menu.is_animating());
         unsafe {
             let ex = GetWindowLongPtrW(menu.hwnd, GWL_EXSTYLE) as u32;

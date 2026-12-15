@@ -255,6 +255,11 @@ pub enum TextAlign {
 
 /// 创建 ClearType 抗锯齿字体（像素高度，负值表示字符高度）。
 pub fn make_font(px: i32, weight: i32) -> HFONT {
+    make_named_font(px, weight, w!("Microsoft YaHei UI"))
+}
+
+/// 菜单符号字体与正文共用相同的像素高度和抗锯齿设置。
+pub fn make_named_font(px: i32, weight: i32, family: windows::core::PCWSTR) -> HFONT {
     let px = px.max(9);
     unsafe {
         CreateFontW(
@@ -271,7 +276,7 @@ pub fn make_font(px: i32, weight: i32) -> HFONT {
             0,
             5, // CLEARTYPE_QUALITY
             0,
-            w!("Microsoft YaHei UI"),
+            family,
         )
     }
 }
