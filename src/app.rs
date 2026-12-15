@@ -1791,7 +1791,16 @@ impl App {
             .map(|w| w.hwnd)
     }
 
+    /// 与显隐状态共用全屏、远控和手动开关判定，隐藏时及时归还工作区。
+    fn sync_dock_work_area(&mut self, recheck: bool) {
+        for i in 0..self.docks.len() {
+            let visible = self.dock_state(i).0;
+            self.docks[i].sync_work_area(visible, recheck);
+        }
+    }
+
     fn on_state_changed(&mut self) {
+        self.sync_dock_work_area(false);
         let label = self.active_app_label();
         let fullscreen = self.snap.fullscreen;
         // 仅远控会话前台时收起残留浮层，其他屏幕的菜单仍可正常操作。
@@ -1972,6 +1981,7 @@ impl App {
         let Some((hmon, zone_rect, cap_screen, win_rect, mon_rect, above_y_hint, flank_bounds)) = target else {
             return;
         };
+        let source = color_sync::DockBackdrop::for_mode(&self.config.dock.hide_mode, true);
         self.dock_color_busy = true;
         self.dock_color_token += 1;
         let token = self.dock_color_token;
@@ -1984,7 +1994,7 @@ impl App {
                     cap_screen,
                     win_rect,
                     mon_rect,
-                    true,
+                    source,
                     is_liquid,
                     above_y_hint,
                     flank_bounds,
@@ -3010,6 +3020,7 @@ impl App {
 
     fn toggle_dock(&mut self) {
         self.dock_visible = !self.dock_visible;
+        self.sync_dock_work_area(false);
         self.dock_revealed = false;
         self.edge_since = None;
         self.mouse_in_dock = false;
@@ -3477,7 +3488,7 @@ impl App {
                     self.docks[i].capsule_screen_rect(),
                     self.docks[i].win_rect,
                     self.docks[i].monitor.rect,
-                    false,
+                    color_sync::DockBackdrop::for_mode(&self.config.dock.hide_mode, false),
                     is_liquid,
                     None,
                     self.docks[i].glass_flank_x_bounds(),
@@ -3488,8 +3499,10 @@ impl App {
             self.docks[i].apply_backdrop_color(bg, &appearance_snapshot, true);
             self.docks[i].apply_glass_strip(glass, &appearance_snapshot);
         } else if is_liquid && self.docks[i].want_visible && self.docks[i].glass_strip.is_none() {
-            // 仅当背后确认为纯桌面无外部窗口遮挡时才先填入缓存壁纸条带，有应用窗口遮挡时等待异步真实采样
-            if monitor::dock_backdrop_windows(self.docks[i].capsule_screen_rect()).is_empty() {
+            // 常驻模式直接填入壁纸，临时浮出时仍需判断背后是否有应用窗口。
+            if self.config.dock.hide_mode == "always"
+                || monitor::dock_backdrop_windows(self.docks[i].capsule_screen_rect()).is_empty()
+            {
                 let strip = color_sync::dock_wallpaper_glass_strip(
                     self.docks[i].monitor.rect,
                     self.docks[i].glass_zone_rect(),
@@ -3647,6 +3660,7 @@ impl App {
         }
         // Explorer 可能在显示器广播之后才创建任务栏。用已有的低频校对接住迟到的窗口。
         self.apply_taskbar_hide();
+        self.sync_dock_work_area(true);
         // 远控在收到视频分辨率后可能重新居中，窗口句柄和前台状态都不会变化。
         crate::topbar::work_area::reveal_remote_title(&mut self.topbars, &self.snap, &self.config.dock.remote_apps);
         // AppBar 工作区生效后，补齐仍沿用旧最大化边界的窗口。
@@ -3746,6 +3760,8 @@ impl App {
 
     /// 设置页实时预览：应用当前配置（不落盘）。`rebuild` 表示显示器集合或启用状态变化需重建双栏。
     pub fn apply_config(&mut self, rebuild: bool) {
+        // 配置预览切换显隐模式后，丢弃上一模式尚未返回的窗口采样。
+        self.dock_color_token += 1;
         self.update.sync_prompt(&self.config);
         self.apply_attention_config();
         if rebuild {
@@ -3914,6 +3930,11 @@ impl App {
         crate::attention::resubscribe();
         self.tray_icons.invalidate_registrations();
         self.tray_raw_items.clear();
+        // Explorer 重启后旧的底栏注册也已经失效。
+        for dock in &mut self.docks {
+            dock.reserved_bottom = None;
+        }
+        self.sync_dock_work_area(false);
         self.sync_shelf_items();
         self.schedule_tray_flash();
         for bar in &mut self.topbars {

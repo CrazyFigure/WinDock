@@ -895,6 +895,25 @@ fn sample_visible_dock_strips(
     (dom, glass)
 }
 
+/// 常驻时固定使用桌面，临时浮出时根据窗口是否已显示选择采样方式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DockBackdrop {
+    Wallpaper,
+    BeforeShow,
+    Visible,
+}
+
+impl DockBackdrop {
+    /// 首帧和后续刷新必须遵守相同的壁纸策略。
+    pub fn for_mode(mode: &str, visible: bool) -> Self {
+        match (mode, visible) {
+            ("always", _) => Self::Wallpaper,
+            (_, false) => Self::BeforeShow,
+            (_, true) => Self::Visible,
+        }
+    }
+}
+
 /// 单次统一采集 Dock 背后主色与（可选）液态玻璃双层预烘焙条带。
 ///
 /// - 纯桌面态零抓屏开销：直接复用缓存的显示器底部壁纸几何映射；
@@ -905,7 +924,7 @@ pub fn sample_dock_backdrop_bundle(
     cap_screen: RECT,
     dock_win_rect: RECT,
     mon_rect: RECT,
-    dock_visible: bool,
+    source: DockBackdrop,
     need_glass: bool,
     above_y_hint: Option<i32>,
     flank_x_bounds: (i32, i32),
@@ -916,7 +935,8 @@ pub fn sample_dock_backdrop_bundle(
         right: zone_rect.right.min(mon_rect.right),
         bottom: zone_rect.bottom.min(mon_rect.bottom),
     };
-    let roots = crate::monitor::dock_backdrop_windows(cap_screen);
+    // 常驻底栏固定使用本屏壁纸，忽略跨越工作区边界的浮窗和临时弹窗。
+    let roots = if source == DockBackdrop::Wallpaper { Vec::new() } else { crate::monitor::dock_backdrop_windows(cap_screen) };
     if roots.is_empty() {
         let glass = if need_glass {
             Some(dock_wallpaper_glass_strip(mon_rect, clamped_zone))
@@ -926,7 +946,7 @@ pub fn sample_dock_backdrop_bundle(
         return (None, glass);
     }
 
-    if !dock_visible {
+    if source == DockBackdrop::BeforeShow {
         // Dock 尚未显示：单次局部抓屏同时提取背后窗口主色与完整玻璃条带
         if let Some((zw, zh, z_buf)) = capture_screen_bgra(clamped_zone) {
             let mut pixels = Vec::with_capacity(256);
@@ -2432,6 +2452,28 @@ mod tests {
         assert_eq!(live.w, 480);
         assert_eq!(live.h, 43);
         assert_eq!(live.blur_bgra.len(), (live.w * live.h) as usize);
+    }
+
+    #[test]
+    fn always_visible_dock_uses_wallpaper_for_first_frame_and_refresh() {
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let zone = RECT { left: -1460, top: 990, right: -460, bottom: 1076 };
+        let wallpaper = dock_wallpaper_glass_strip(screen, zone);
+        for visible in [false, true] {
+            let source = DockBackdrop::for_mode("always", visible);
+            assert!(source == DockBackdrop::Wallpaper);
+            let (color, glass) = sample_dock_backdrop_bundle(
+                zone, zone, zone, screen, source, true, None, (zone.left, zone.right),
+            );
+            assert!(color.is_none());
+            let glass = glass.unwrap();
+            assert_eq!(glass.blur_bgra, wallpaper.blur_bgra);
+            assert_eq!(glass.refract_bgra, wallpaper.refract_bgra);
+        }
+        for mode in ["auto", "smart_maximized"] {
+            assert!(DockBackdrop::for_mode(mode, false) == DockBackdrop::BeforeShow);
+            assert!(DockBackdrop::for_mode(mode, true) == DockBackdrop::Visible);
+        }
     }
 
     #[test]

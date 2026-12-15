@@ -6,6 +6,7 @@ pub mod items;
 pub mod layout;
 pub mod preview;
 pub mod render;
+mod work_area;
 
 use std::time::Instant;
 use windows::core::{implement, Result};
@@ -108,6 +109,8 @@ pub fn visual_slot_for_entry(
 pub struct Dock {
     pub hwnd_overlay: HWND,
     pub hwnd_trigger: HWND,
+    /// Explorer 分配的底边区域，注销或重启后清空。
+    pub(crate) reserved_bottom: Option<RECT>,
     pub monitor: MonitorInfo,
     pub dpi: u32,
     pub target: DibTarget,
@@ -243,6 +246,7 @@ impl Dock {
             let mut dock = Dock {
                 hwnd_overlay: overlay,
                 hwnd_trigger: trigger,
+                reserved_bottom: None,
                 dpi: monitor.dpi,
                 monitor,
                 target: DibTarget::default(),
@@ -1143,6 +1147,7 @@ impl Dock {
     }
 
     pub fn destroy(&mut self) {
+        self.sync_work_area(false, false);
         unsafe {
             let _ = windows::Win32::System::Ole::RevokeDragDrop(self.hwnd_overlay);
             let _ = DestroyWindow(self.hwnd_overlay);
