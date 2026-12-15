@@ -335,13 +335,34 @@ fn compact_buttons(start: RECT) -> bool {
     start.right > 0 && start.right * 4 < start.bottom * 3
 }
 
+/// Explorer 会异步撤销托盘图标的临时提升。窗口已显示时，通知区仍可能占用旧宽度。
+fn notify_area_width(tray: HWND) -> Option<i32> {
+    let notify = unsafe { FindWindowExW(tray, None, w!("TrayNotifyWnd"), None) }.ok()?;
+    full_window_region(notify).map(|r| r.right).filter(|&width| width > 0)
+}
+
 /// 隐藏期间托盘和应用按钮可能挤满主屏，空间释放后 Explorer 仍沿用紧凑布局。
 /// 只让 XAML 内容重新测量一次宽松布局，再按实际可用宽度排版，由系统决定最终图标大小。
-fn refresh_primary_buttons(tray: HWND) {
+fn refresh_primary_buttons(tray: HWND, previous_width: Option<i32>) {
     unsafe {
         let Ok(start) = FindWindowExW(tray, None, w!("Start"), None) else { return };
         if !full_window_region(start).is_some_and(compact_buttons) {
             return;
+        }
+        // 等通知区缩小且连续两次读数稳定。没有临时提升或宽度未变时，最多额外等待半秒。
+        if let Some(before) = previous_width {
+            let mut last = notify_area_width(tray);
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(50));
+                if !full_window_region(start).is_some_and(compact_buttons) {
+                    return;
+                }
+                let Some(width) = notify_area_width(tray) else { break };
+                if width < before && last == Some(width) {
+                    break;
+                }
+                last = Some(width);
+            }
         }
         let Ok(content) = FindWindowExW(tray, None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
             else { return };
@@ -366,7 +387,15 @@ fn refresh_primary_buttons(tray: HWND) {
             if GetClientRect(tray, &mut current).is_ok() && current.right > 0 && current.bottom > 0 {
                 client = current;
             }
-            let _ = SetWindowPos(content, None, 0, 0, client.right, client.bottom, flags);
+            if SetWindowPos(content, None, 0, 0, client.right, client.bottom, flags).is_ok() {
+                // 异步归位后按钮通常再过一帧才更新。确实需要小图标时尊重 Explorer 的决定。
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if full_window_region(content) == Some(client) && !full_window_region(start).is_some_and(compact_buttons) {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -395,20 +424,20 @@ fn set_window_ex_style(hwnd: HWND, style: WINDOW_EX_STYLE) -> bool {
     }
 }
 
-fn window_layer_alpha(hwnd: HWND) -> Option<u8> {
+/// 只匹配 WinDock 写入的纯全透明样式，保留原有的半透明或色键分层。
+fn has_hidden_layer(hwnd: HWND) -> bool {
     let mut alpha = 0;
+    let mut key = COLORREF::default();
     let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
-    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
-        .ok()
-        .filter(|_| flags.contains(LWA_ALPHA))
-        .map(|_| alpha)
+    unsafe { GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags)) }
+        .is_ok() && flags == LWA_ALPHA && alpha == 0 && key == COLORREF(0)
 }
 
 /// 任务栏区域会被 Explorer 重设。窗口的全局透明度独立于区域和显示状态。
 fn set_secondary_transparent(hwnd: HWND, hidden: bool) -> bool {
     let Some(style) = window_ex_style(hwnd) else { return false };
     let layered = style.contains(WS_EX_LAYERED);
-    if (hidden && layered && window_layer_alpha(hwnd) == Some(0)) || (!hidden && !layered) {
+    if (hidden && layered && has_hidden_layer(hwnd)) || (!hidden && !layered) {
         return true;
     }
     // 修改跨进程窗口样式前先确认 Explorer 仍可处理消息。
@@ -441,10 +470,10 @@ fn set_secondary_transparent(hwnd: HWND, hidden: bool) -> bool {
 }
 
 impl SecondaryClip {
-    /// 原本采用分层样式的窗口保留 Explorer 自己的透明度设置。
+    /// 上次退出可能只恢复了窗口区域，不能把遗留的全透明层记作 Explorer 的原始样式。
     fn from_window(hwnd: HWND) -> Option<Self> {
         let region = unclipped_region(hwnd);
-        let added_layer = window_ex_style(hwnd).is_some_and(|style| !style.contains(WS_EX_LAYERED));
+        let added_layer = window_ex_style(hwnd).is_some_and(|style| !style.contains(WS_EX_LAYERED) || has_hidden_layer(hwnd));
         (region.is_some() || added_layer).then_some(Self {
             hwnd: hwnd.0 as isize,
             full_region: region.unwrap_or(false),
@@ -462,7 +491,8 @@ impl SecondaryClip {
             transparent || clipped
         } else {
             let region_restored = self.preserve_region || self.apply_region(false);
-            let layer_restored = !self.added_layer || set_secondary_transparent(hwnd, false);
+            // 兼容已把残留全透明层误记为 added_layer=false 的旧记录。
+            let layer_restored = (!self.added_layer && !has_hidden_layer(hwnd)) || set_secondary_transparent(hwnd, false);
             region_restored && layer_restored
         }
     }
@@ -503,7 +533,9 @@ impl SecondaryClip {
     fn released(self) -> bool {
         let hwnd = HWND(self.hwnd as *mut _);
         (self.preserve_region || unsafe { GetWindowRgnBox(hwnd, &mut RECT::default()) } != NULLREGION)
-            && (!self.added_layer || window_ex_style(hwnd).is_some_and(|style| !style.contains(WS_EX_LAYERED)))
+            && window_ex_style(hwnd).is_some_and(|style| {
+                !style.contains(WS_EX_LAYERED) || (!self.added_layer && !has_hidden_layer(hwnd))
+            })
     }
 }
 
@@ -571,13 +603,13 @@ impl RecoveryRecord {
         let bars: Vec<_> = find_taskbars().into_iter().filter(|&hwnd| {
             self.hidden_hwnds.contains(&(hwnd.0 as isize)) && window_pid(hwnd) == self.explorer_pid
         }).collect();
-        // 先撤销副屏遮蔽，让 Explorer 在原生样式下完成自动隐藏切换和布局。
+        // 先记录通知区宽度并撤销副屏遮蔽，让 Explorer 在原生样式下完成自动隐藏切换和布局。
+        let primary = bars.iter().copied().find(|&hwnd| class_name(hwnd) == "Shell_TrayWnd");
+        let notify_width = primary.and_then(notify_area_width);
         let clip_for = |hwnd: HWND| self.secondary_clips.iter().find(|clip| clip.hwnd == hwnd.0 as isize);
         for &hwnd in &bars {
             if let Some(clip) = clip_for(hwnd) {
                 clip.apply(false);
-            } else if class_name(hwnd) == "Shell_TrayWnd" {
-                refresh_primary_buttons(hwnd);
             }
         }
         for &hwnd in &bars {
@@ -619,6 +651,10 @@ impl RecoveryRecord {
                 }
             }
             if ready && ready_last_check {
+                // 必须在任务栏切回原有显示状态、通知区释放空间后再触发布局。
+                if let Some(tray) = primary.filter(|&hwnd| window_pid(hwnd) == self.explorer_pid) {
+                    refresh_primary_buttons(tray, notify_width);
+                }
                 return true;
             }
             if Instant::now() >= deadline {
@@ -1044,22 +1080,62 @@ mod tests {
         assert_eq!(bottom_restore_top(RECT { left: 0, right: 2880, ..hidden }, screen, work), None);
     }
 
-    #[test]
-    fn secondary_transparency_survives_an_explorer_region_reset_and_is_reversible() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-        };
-        struct TestWindow(HWND);
-        impl Drop for TestWindow {
-            fn drop(&mut self) {
-                unsafe { let _ = DestroyWindow(self.0); }
-            }
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0); }
         }
-        // 用自己的窗口模拟 Explorer 改回区域，单元测试不接管真实任务栏。
-        let window = TestWindow(unsafe {
+    }
+
+    /// 用自己的窗口模拟 Explorer 改回区域，单元测试不接管真实任务栏。
+    fn secondary_test_window() -> TestWindow {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        TestWindow(unsafe {
             CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP,
                 -32000, -32000, 64, 24, None, None, crate::win32::hinstance(), None).unwrap()
-        });
+        })
+    }
+
+    #[test]
+    fn secondary_reclaims_transparent_layer_even_with_stale_recovery_record() {
+        let window = secondary_test_window();
+        let before = window_ex_style(window.0).unwrap();
+        assert!(set_secondary_transparent(window.0, true));
+        // 新会话接管时，上一轮的全透明层已存在，旧记录曾将其误记为系统自带。
+        let clip = SecondaryClip::from_window(window.0).unwrap();
+        assert!(clip.added_layer);
+        let stale = SecondaryClip { added_layer: false, ..clip };
+        assert!(!stale.released());
+        assert!(stale.apply(false));
+        assert!(stale.released());
+        assert_eq!(window_ex_style(window.0), Some(before));
+    }
+
+    #[test]
+    fn secondary_preserves_existing_partial_alpha_and_color_key() {
+        use windows::Win32::UI::WindowsAndMessaging::LWA_COLORKEY;
+        let window = secondary_test_window();
+        let style = window_ex_style(window.0).unwrap() | WS_EX_LAYERED;
+        assert!(set_window_ex_style(window.0, style));
+        for (alpha, flags) in [(128, LWA_ALPHA), (0, LWA_ALPHA | LWA_COLORKEY)] {
+            unsafe { SetLayeredWindowAttributes(window.0, COLORREF(0), alpha, flags).unwrap(); }
+            let clip = SecondaryClip::from_window(window.0).unwrap();
+            assert!(!clip.added_layer);
+            assert!(clip.apply(true));
+            assert!(clip.apply(false));
+            assert!(clip.released());
+            let mut actual = 0;
+            let mut actual_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+            unsafe { GetLayeredWindowAttributes(window.0, None, Some(&mut actual), Some(&mut actual_flags)).unwrap(); }
+            assert_eq!((actual, actual_flags), (alpha, flags));
+        }
+    }
+
+    #[test]
+    fn secondary_transparency_survives_an_explorer_region_reset_and_is_reversible() {
+        let window = secondary_test_window();
         let before = window_ex_style(window.0).unwrap();
         let clip = SecondaryClip::from_window(window.0).unwrap();
         assert!(clip.added_layer);
@@ -1070,7 +1146,7 @@ mod tests {
         assert!(!clip.released());
         assert_eq!(unsafe { GetWindowRgnBox(window.0, &mut RECT::default()) }, NULLREGION);
         assert_ne!(unsafe { SetWindowRgn(window.0, HRGN::default(), true) }, 0);
-        assert_eq!(window_layer_alpha(window.0), Some(0));
+        assert!(has_hidden_layer(window.0));
         assert!(!clip.released());
         assert!(clip.apply(false));
         assert!(clip.released());
