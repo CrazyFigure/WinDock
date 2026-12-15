@@ -56,7 +56,7 @@ pub fn rows(page: Page) -> Vec<Row> {
             Row::Choice(Field::ShowDelay),
             Row::Choice(Field::HideDelay),
             Row::Choice(Field::BottomOffset),
-            Row::Section("远程控制"),
+            Row::Section("远程控制适配"),
             Row::Exclude,
             Row::Info("应用最大化或全屏时隐藏所在屏幕的 Dock，触底也不会唤出。顶部菜单栏开启自动让位时一同隐藏。还原、最小化或关闭后恢复原设置。".into()),
             Row::Section("图标"),

@@ -26,9 +26,19 @@ const PRESETS: &[(&str, &str)] = &[
     ("wujie.exe", "无界趣连"),
 ];
 
-/// 仅在新配置或缺失字段时应用默认值，保留已有用户的取消勾选。
+/// 新配置直接启用所有预设。
 pub fn default_apps() -> Vec<String> {
     PRESETS.iter().map(|&(exe, _)| exe.to_owned()).collect()
+}
+
+/// 旧版保存的名单未区分预设缺失和主动取消，首次升级统一补齐。
+/// 只合并内置进程，保留用户添加的应用，不自动勾选普通运行窗口。
+pub fn enable_presets(selected: &mut Vec<String>) {
+    for &(exe, _) in PRESETS {
+        if !selected.iter().any(|name| matches(name, exe)) {
+            selected.push(exe.to_owned());
+        }
+    }
 }
 
 /// 历史配置可能保留大小写。常用 ASCII 进程名比较无需逐帧分配字符串。

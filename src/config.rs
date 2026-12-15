@@ -77,6 +77,9 @@ pub struct DockCfg {
     pub hide_mode: String,
     /// 最大化或全屏时禁止本机栏和底边触发窗覆盖的应用，按程序文件名匹配。
     pub remote_apps: Vec<String>,
+    /// 旧版配置缺少此标记，首次加载时补齐预设，之后尊重手动取消。
+    #[serde(default)]
+    pub remote_presets_migrated: bool,
     pub trigger_edge_px: i32,
     pub show_delay_ms: u32,
     pub hide_delay_ms: u32,
@@ -101,8 +104,8 @@ impl Default for DockCfg {
             enabled: true,
             display_mode: "all".into(),
             hide_mode: "smart_maximized".into(),
-            // 旧配置缺少此字段时使用默认名单，显式清空则保持为空。
             remote_apps: crate::remote_apps::default_apps(),
+            remote_presets_migrated: true,
             trigger_edge_px: 3,
             show_delay_ms: DEFAULT_SHOW_DELAY_MS,
             hide_delay_ms: 250,
@@ -125,6 +128,10 @@ impl DockCfg {
     pub fn normalized(mut self) -> Self {
         if !matches!(self.display_mode.as_str(), "primary" | "cursor" | "all") {
             self.display_mode = "all".into();
+        }
+        if !self.remote_presets_migrated {
+            crate::remote_apps::enable_presets(&mut self.remote_apps);
+            self.remote_presets_migrated = true;
         }
         if !matches!(self.hide_mode.as_str(), "smart_maximized" | "always" | "auto") {
             self.hide_mode = "smart_maximized".into();
@@ -713,6 +720,29 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"{\"a\":2}");
         assert_eq!(std::fs::read(bak_of(&p)).unwrap(), b"{\"a\":1}");
         assert!(!p.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn upgrade_enables_all_remote_presets_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        std::fs::write(store.config_path(), r#"{"dock":{"remote_apps":["ToDesk.EXE","custom.exe"]}}"#).unwrap();
+        let mut cfg = store.load_config();
+        let apps = &mut cfg.dock.remote_apps;
+        let presets = crate::remote_apps::default_apps();
+        assert_eq!(apps.len(), presets.len() + 1);
+        assert!(apps.iter().any(|n| n == "custom.exe"));
+        for exe in presets {
+            assert!(apps.iter().any(|n| n.eq_ignore_ascii_case(&exe)), "{exe}");
+        }
+
+        // 手动取消后再保存、重启，不能把它重新勾上。
+        crate::remote_apps::toggle(apps, "rustdesk.exe");
+        assert!(store.save_config(&cfg));
+        let loaded = store.load_config();
+        assert!(!loaded.dock.remote_apps.iter().any(|n| n == "rustdesk.exe"));
+        assert!(loaded.dock.remote_apps.iter().any(|n| n == "uuremote.exe"));
+        assert!(loaded.dock.remote_apps.iter().any(|n| n == "sunloginremote.exe"));
     }
 
     #[test]
