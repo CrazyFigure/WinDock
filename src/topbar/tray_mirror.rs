@@ -641,7 +641,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             } else {
                 None
             }
-            .or_else(|| read_registrations_within(tray, &cache, generation, REFRESH_SCAN_TIMEOUT));
+            .or_else(|| read_registrations_within(tray, &cache, generation, REFRESH_SCAN_TIMEOUT, &cancel));
             if stop() {
                 return TraySnapshot { canceled: true, ..Default::default() };
             }
@@ -838,7 +838,7 @@ fn invoke_dock_tray(
     let registered = primary_taskbar()
                 .and_then(|tray| {
             cache.fresh_registrations(crate::taskbar::window_pid(tray))
-                .or_else(|| read_registrations_within(tray, cache, generation, CLICK_SCAN_TIMEOUT))
+                .or_else(|| read_registrations_within(tray, cache, generation, CLICK_SCAN_TIMEOUT, cancel))
         });
     log_click_stage("注册扫描", scan_started.elapsed());
     let snapshot = TraySnapshot { registered: registrations_as_items(registered.as_deref()), generation, ..Default::default() };
@@ -1241,7 +1241,11 @@ fn read_registrations_within(
     cache: &Arc<TrayIconCache>,
     generation: u64,
     timeout: Duration,
+    cancel: &CancelSignal,
 ) -> Option<Arc<[Registration]>> {
+    if cancel.is_canceled() {
+        return None;
+    }
     if SCAN_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         crate::log::log("注册扫描: 已有扫描在途，本次沿用缓存");
         return None;
@@ -1261,13 +1265,29 @@ fn read_registrations_within(
         crate::log::log("注册扫描: 辅助线程创建失败，放弃本次扫描");
         return None;
     }
-    match receiver.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(_) => {
+    wait_for_scan(receiver, timeout, cancel).flatten()
+}
+
+/// 排队的点击会取消采样。只中止等待，让唯一的扫描线程继续填充缓存，避免下次点击重复冷启动。
+fn wait_for_scan<T>(
+    receiver: std::sync::mpsc::Receiver<T>, timeout: Duration, cancel: &CancelSignal,
+) -> Option<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let deadline = Instant::now() + timeout;
+    while !cancel.is_canceled() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             crate::log::log(&format!("注册扫描超时 {}ms，沿用缓存注册项", timeout.as_millis()));
-            None
+            break;
+        }
+        // 每帧左右检查一次取消，正常结果到达时通道会立即唤醒。
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(16))) {
+            Ok(result) => return Some(result),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
         }
     }
+    None
 }
 
 /// 采集当前已展开溢出面板窗口内各注册项的实时屏幕坐标（若系统仅返回统一折叠箭头则自动过滤失效结果）。
@@ -2380,15 +2400,18 @@ fn invoke(
     let stopped = || cancel.is_canceled() || Instant::now() >= deadline;
     let generation = bump_generation();
     let tray_pid = crate::taskbar::window_pid(tray);
-    let registered = registered.or_else(|| cache.fresh_registrations(tray_pid))
+    // 右键只需要定位已显示的图标。复用身份时仍按实时 UIA 按钮匹配，不把旧列表当作新一代刷新结果。
+    let registered = registered.or_else(|| cache.fresh_registrations(tray_pid));
+    let menu_entries = anchor.filter(|_| registered.is_none())
+        .and_then(|_| cache.menu_registrations(tray_pid, item, |entry| entry.live_rect().is_some()));
+    let registered = registered.or_else(|| menu_entries.clone())
         .or_else(|| {
-            // 顶栏已知图标身份。需要重查时只等一次后台注册扫描，避免占住输入链路。
-            item.registration.and_then(|_| read_registrations_within(tray, cache, generation, CLICK_SCAN_TIMEOUT))
+            // 未确认目标时保留限时重查，避免 Explorer 重启或应用换实例后沿用旧身份。
+            item.registration.and_then(|_| read_registrations_within(tray, cache, generation, CLICK_SCAN_TIMEOUT, cancel))
         })
-        // 旧快照只用于识别已有图标，实际位置和实例仍由 Explorer 的实时按钮校验。
         .or_else(|| cache.registration_snapshot(tray_pid, None));
     let snapshot = TraySnapshot {
-        registered: registrations_as_items(registered.as_deref()),
+        registered: if menu_entries.is_some() { None } else { registrations_as_items(registered.as_deref()) },
         generation,
         ..Default::default()
     };
@@ -2777,6 +2800,24 @@ impl TrayIconCache {
                 saved_at.is_some_and(|saved_at| now.saturating_duration_since(saved_at) < REGISTRATION_CACHE_TTL)
             })).then(|| entries.clone())
         })
+    }
+
+    /// 列表过期不代表目标已退出。仅在同一 Explorer、同一实例且 Shell 仍能定位图标时跳过全量扫描。
+    fn menu_registrations(
+        &self, tray_pid: u32, item: &TrayItem, is_live: impl FnOnce(&Registration) -> bool,
+    ) -> Option<Arc<[Registration]>> {
+        let id = item.registration?;
+        let entries = self.registration_snapshot(tray_pid, None)?;
+        let entry = entries.iter().find(|entry| entry.id == id)?;
+        let (hwnd, uid, _) = entry.identity;
+        if entry.owner_pid != item.owner_pid
+            || (hwnd != 0).then_some(hwnd) != item.callback_hwnd
+            || (hwnd != 0).then_some(uid) != item.callback_uid
+            || !is_live(entry)
+        {
+            return None;
+        }
+        Some(entries)
     }
 
     /// 运行应用列表变动时要求重新扫描，保留已有图标的注册身份供点击与实时槽位核对。
@@ -3966,6 +4007,52 @@ mod tests {
             chunk.copy_from_slice(&bgra);
         }
         IconPixels { w: 32, h: 32, px: Arc::new(px) }
+    }
+
+    /// 模拟启动后后台列表失效，只有仍存活且身份一致的目标可以立即右键。
+    #[test]
+    fn menu_reuses_only_live_registration_from_same_instance() {
+        let cache = TrayIconCache::default();
+        let entry = Registration {
+            id: 7, settings_id: 7, exe: "chat.exe".into(), names: vec!["聊天".into()],
+            initial_tip: None, pids: vec![11], owner_pid: Some(11), rect: RECT::default(),
+            overflow: false, order: None, pixels: None, snapshot_hash: None,
+            identity: (123, 9, windows::core::GUID::zeroed()),
+        };
+        let mut item = registration_item(&entry);
+        *cache.registrations.lock().unwrap() = Some((42, 1, None, vec![entry].into()));
+        assert!(cache.fresh_registrations(42).is_none());
+        assert!(cache.menu_registrations(42, &item, |_| true).is_some());
+        assert!(cache.menu_registrations(42, &item, |_| false).is_none());
+        assert!(cache.menu_registrations(43, &item, |_| true).is_none());
+        item.owner_pid = Some(12);
+        assert!(cache.menu_registrations(42, &item, |_| true).is_none());
+        item.owner_pid = Some(11);
+        item.callback_hwnd = Some(124);
+        assert!(cache.menu_registrations(42, &item, |_| true).is_none());
+        item.callback_hwnd = Some(123);
+        item.callback_uid = Some(10);
+        assert!(cache.menu_registrations(42, &item, |_| true).is_none());
+    }
+
+    /// 后台扫描尚未返回时，点击取消应提前结束排队，正常完成的结果仍可直接取走。
+    #[test]
+    fn scan_wait_yields_to_click_before_timeout() {
+        let cancel = Arc::new(CancelSignal::new());
+        let signal = cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<u32>();
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            signal.cancel();
+        });
+        let start = Instant::now();
+        assert!(wait_for_scan(receiver, REFRESH_SCAN_TIMEOUT, &cancel).is_none());
+        worker.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        drop(sender);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(42).unwrap();
+        assert_eq!(wait_for_scan(receiver, REFRESH_SCAN_TIMEOUT, &CancelSignal::new()), Some(42));
     }
 
     #[test]
