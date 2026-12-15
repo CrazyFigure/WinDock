@@ -593,11 +593,22 @@ impl Store {
         write_json(&self.config_path(), c, true)
     }
 
-    pub fn load_dock_items(&self) -> DockItems {
+    /// 首屏可直接使用已保存的标签，后台名称索引完成后再执行迁移。
+    pub fn read_dock_items(&self) -> DockItems {
         let p = self.dock_items_path();
-        let mut items = read_json::<DockItems>(&p, "Dock 固定项")
+        read_json::<DockItems>(&p, "Dock 固定项")
             .or_else(|| read_json::<DockItems>(&bak_of(&p), "Dock 固定项备份"))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub fn load_dock_items(&self) -> DockItems {
+        let mut items = self.read_dock_items();
+        self.migrate_dock_labels(&mut items);
+        items
+    }
+
+    /// 使用完整的应用名称索引修正旧标签，仅在有变更时保存。
+    pub fn migrate_dock_labels(&self, items: &mut DockItems) {
         // 迁移旧版本保存的默认名称以及全小写/裸文件名固定项标签，同时保留用户自定义的标签。
         let mut migrated = false;
         for it in &mut items.items {
@@ -605,10 +616,9 @@ impl Store {
                 migrated = true;
             }
         }
-        if migrated && p.exists() {
-            let _ = self.save_dock_items(&items);
+        if migrated && self.dock_items_path().exists() {
+            let _ = self.save_dock_items(items);
         }
-        items
     }
 
     pub fn save_dock_items(&self, items: &DockItems) -> bool {
@@ -723,6 +733,26 @@ mod tests {
         assert_eq!(labels, ["文件管理器", "文件管理器", "我的文件", "应用管理器"]);
         let saved: DockItems = read_json(&store.dock_items_path(), "Dock 固定项").unwrap();
         assert_eq!(saved.items[0].label, "文件管理器");
+    }
+
+    #[test]
+    fn deferred_dock_labels_preserve_edits_during_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let items: DockItems = serde_json::from_str(r#"{"items":[
+            {"id":"1","kind":"app","target":"explorer.exe","label":"访达"},
+            {"id":"2","kind":"app","target":"notepad.exe","label":"notepad"}
+        ]}"#).unwrap();
+        assert!(store.save_dock_items(&items));
+        let mut current = store.read_dock_items();
+        assert_eq!(current.items[0].label, "访达");
+        // 模拟名称索引完成前用户已经改名并调整排序。
+        current.items[1].label = "手记".into();
+        current.items.swap(0, 1);
+        store.migrate_dock_labels(&mut current);
+        let saved = store.read_dock_items();
+        assert_eq!(saved.items[0].label, "手记");
+        assert_eq!(saved.items[1].label, "文件管理器");
     }
 
     #[test]

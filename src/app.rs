@@ -107,6 +107,9 @@ const TIMER_TOPBAR_SYNC: usize = 10;
 const TIMER_IME_RECHECK: usize = 11;
 /// 在有效点击发出的异步恢复完成后，把窗口切到前台。
 const TIMER_WINDOW_RESTORE: usize = 12;
+/// 等首屏窗口消息处理完再采样。底部有交互时短暂复查，随后交还常规刷新。
+const TIMER_TRAY_STARTUP: usize = 13;
+const TRAY_STARTUP_RETRY_MS: u32 = 100;
 const HK_DOCK: i32 = 7001;
 const HK_TOPBAR: i32 = 7002;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -652,7 +655,20 @@ impl TrayTipGate {
 
 enum TraySeed {
     Loading(Option<HWND>),
+    /// 首屏注册已完成，短暂等待 Explorer 完成布局或用户离开底部交互区。
+    PendingCapture { generation: u64, since: Instant },
     Ready,
+}
+
+impl TraySeed {
+    /// 仅在首轮可采样且已有主托盘固定项时复用身份。全在折叠区时需重读提升后的布局，
+    /// 否则一次采样失败就会让后续轮询误判为没有需要跟踪的图标。
+    fn reusable_generation(&self, current: u64, capture_live: bool, has_main: bool) -> Option<u64> {
+        match self {
+            Self::PendingCapture { generation, .. } if *generation == current && capture_live && has_main => Some(current),
+            _ => None,
+        }
+    }
 }
 
 /// 顶部栏与收纳浮层都是无边框窗口，使用实际图标矩形确定屏幕锚点。
@@ -1180,7 +1196,14 @@ pub fn run(open_settings: bool) -> i32 {
         config.general.startup_initialized = true;
         let _ = store.save_config(&config);
     }
-    let mut dock_items = store.load_dock_items();
+    // 托盘首屏不等开始菜单与商店应用枚举。索引就绪前保留磁盘标签，避免将临时名称写回。
+    let mut dock_items = if config.topbar.enabled && !config.topbar.pinned_tray_keys.is_empty()
+        && monitor::prepare_shortcut_index(hwnd)
+    {
+        store.read_dock_items()
+    } else {
+        store.load_dock_items()
+    };
     if !store.dock_items_path().exists() {
         dock_items = items::seed_items();
         let _ = store.save_dock_items(&dock_items);
@@ -1447,6 +1470,7 @@ impl App {
             let _ = KillTimer(self.hwnd, TIMER_SLOW);
             let _ = KillTimer(self.hwnd, TIMER_EDGE);
             let _ = KillTimer(self.hwnd, TIMER_TRAY_FLASH);
+            let _ = KillTimer(self.hwnd, TIMER_TRAY_STARTUP);
             let _ = KillTimer(self.hwnd, TIMER_MONITOR_SETTLE);
             let _ = KillTimer(self.hwnd, TIMER_COLOR_RECHECK);
             let _ = KillTimer(self.hwnd, TIMER_TOPBAR_LEAVE_SYNC);
@@ -2389,12 +2413,14 @@ impl App {
             return;
         }
         let reading_overflow = self.tray_details_pending;
-        // 已固定的动态图标需要读取 Explorer 的实时画面。底部有交互时只更新注册数据，
-        // 避免后台截图与 Dock 的显隐、悬停和动画竞争。
-        let capture_live = self.tracks_pinned_tray_notifications() && !self.dock_busy_for_tray_reveal();
+        // 刚提升的固定项在快照中仍标为折叠，不能等第二轮注册扫描才开始采样。
+        let promoted = matches!(self.tray_seed, TraySeed::PendingCapture { .. }) && self.tray_urgent_pending;
+        let has_main = self.tracks_pinned_tray_notifications();
+        // 底部有交互时只更新注册数据，避免后台截图与 Dock 的显隐、悬停和动画竞争。
+        let capture_live = (promoted || has_main) && !self.dock_busy_for_tray_reveal();
         let peek = if reading_overflow || capture_live { self.taskbar.begin_tray_peek() } else { None };
         let forced = std::mem::take(&mut self.tray_force_capture);
-        let initial_live_sync = forced || reading_overflow || self.has_uncaptured_pinned_live();
+        let initial_live_sync = forced || reading_overflow || promoted || self.has_uncaptured_pinned_live();
         // 主动或首屏尚未完成 Live 同步时，不因鼠标轻抖立即中止采样
         let cancel = Arc::new(if initial_live_sync {
             CancelSignal::for_explicit_capture()
@@ -2406,6 +2432,7 @@ impl App {
         })).collect();
         let cover = self.tray_cover_context();
         let request = TrayRefreshRequest {
+            seed_generation: self.tray_seed.reusable_generation(self.tray_snapshot_generation, capture_live, has_main),
             peek,
             cancel: cancel.clone(),
             overflow: reading_overflow,
@@ -2413,6 +2440,9 @@ impl App {
             cover,
         };
         if tray_mirror::spawn_refresh(self.hwnd, self.tray_icons.clone(), request) {
+            if matches!(self.tray_seed, TraySeed::PendingCapture { .. }) {
+                self.finish_startup_capture();
+            }
             self.last_tray_refresh = Some(Instant::now());
             self.tray_urgent_pending = false;
             self.tray_last_canceled = false;
@@ -2787,19 +2817,40 @@ impl App {
 
     /// 首次点开收纳时，等一次轻量注册快照，让首屏同时包含窗口和托盘条目。
     fn on_tray_seed(&mut self, snapshot: TraySnapshot) {
+        let generation = snapshot.generation;
         self.apply_tray_snapshot(snapshot);
         if let TraySeed::Loading(Some(hwnd)) = std::mem::replace(&mut self.tray_seed, TraySeed::Ready) {
             if let Some(index) = self.topbar_index(hwnd) {
                 self.open_popover(index);
             }
         }
-        // 首屏注册快照到达后继续同步已可见区域和固定项元数据。
+        // 刚提升固定项时 Explorer 正在重排任务栏，立即创建采样遮罩可能超时。
+        // 低优先级定时器让首屏绘制和布局消息先完成，避免等待下一轮秒级轮询。
+        if !self.config.topbar.pinned_tray_keys.is_empty()
+            && unsafe { SetTimer(self.hwnd, TIMER_TRAY_STARTUP, TRAY_STARTUP_RETRY_MS, None) } != 0
+        {
+            self.tray_seed = TraySeed::PendingCapture { generation, since: Instant::now() };
+            return;
+        }
+        self.try_startup_capture();
+    }
+
+    /// 首次采样仍遵守菜单、全屏和底部热区限制，繁忙时最多复查一个常规刷新周期。
+    fn try_startup_capture(&mut self) {
+        if matches!(self.tray_seed, TraySeed::PendingCapture { since, .. } if since.elapsed() >= TRAY_ICON_REFRESH_MS) {
+            self.finish_startup_capture();
+            return;
+        }
         let taskbar_open = !self.taskbar.active() || self.taskbar.temporary_show();
         if !foreground_has_menu() && (taskbar_open || !self.dock_busy_for_tray_reveal()) {
             self.refresh_tray();
-        } else {
-            self.schedule_tray_flash();
         }
+    }
+
+    /// 一旦派发或超出复查窗口，恢复常规刷新节奏。
+    fn finish_startup_capture(&mut self) {
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_TRAY_STARTUP); }
+        self.tray_seed = TraySeed::Ready;
     }
 
     /// 同步顶部栏固定托盘项到 Windows 主托盘区的临时提升状态，并在生效后安排一次主托盘复查抓图。
@@ -3875,6 +3926,7 @@ impl App {
         match id {
             TIMER_FRAME => self.on_frame(),
             TIMER_SLOW => self.on_slow(),
+            TIMER_TRAY_STARTUP if matches!(self.tray_seed, TraySeed::PendingCapture { .. }) => self.try_startup_capture(),
             TIMER_EDGE => self.on_edge_timer(),
             TIMER_TRAY_CONTEXT => self.track_tray_context(),
             TIMER_WINDOW_RESTORE => self.complete_window_restore(),
@@ -7019,6 +7071,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_APP_DOCK_COLOR => app.on_dock_color(lparam.0),
         crate::dock::icons::WM_APP_ICON => app.on_icon(lparam.0),
         crate::monitor::WM_APP_MONITOR => app.on_monitor_event(),
+        crate::monitor::WM_APP_NAMES_READY => {
+            // 只迁移当前列表，不覆盖用户在等待期间的增删、改名与排序。
+            app.store.migrate_dock_labels(&mut app.dock_items);
+            app.on_monitor_event();
+        }
         WM_APP_TASKBAR_RESHOW => app.taskbar.run_rehide(HWND(lparam.0 as *mut _)),
         WM_APP_IME_SYNC => app.sync_ime_status(true),
         crate::topbar::status::WM_APP_STATUS => {}
@@ -7980,6 +8037,17 @@ mod tests {
         app.docks[0].entries.apps[1].windows.clear();
         app.sync_open_window_preview();
         assert!(!app.window_preview.visible);
+    }
+
+    #[test]
+    fn startup_capture_reuses_only_its_own_visible_tray_snapshot() {
+        let seed = TraySeed::PendingCapture { generation: 7, since: Instant::now() };
+        assert_eq!(seed.reusable_generation(7, true, true), Some(7));
+        // 其他刷新已完成、底部交互阻止采样、固定项全部刚从折叠区提升，均需读取新布局。
+        assert_eq!(seed.reusable_generation(8, true, true), None);
+        assert_eq!(seed.reusable_generation(7, false, true), None);
+        assert_eq!(seed.reusable_generation(7, true, false), None);
+        assert_eq!(TraySeed::Ready.reusable_generation(7, true, true), None);
     }
 
     #[test]

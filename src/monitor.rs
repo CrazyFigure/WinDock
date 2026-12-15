@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,7 @@ use crate::win32::{
 };
 
 pub const WM_APP_MONITOR: u32 = WM_APP + 21;
+pub const WM_APP_NAMES_READY: u32 = WM_APP + 22;
 
 #[derive(Clone, Debug)]
 pub struct WinInfo {
@@ -194,6 +196,8 @@ static LAST_POST: Mutex<Option<Instant>> = Mutex::new(None);
 static NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 /// 开始菜单快捷方式与 `shell:AppsFolder` 名称索引缓存（5 分钟 TTL）。
 static SHORTCUT_INDEX: OnceLock<Mutex<Option<ShortcutNameIndex>>> = OnceLock::new();
+/// 首次枚举期间禁止主线程等待 Shell，临时推断的名称也不能写进长期缓存。
+static INDEX_LOADING: AtomicBool = AtomicBool::new(false);
 const SHORTCUT_INDEX_TTL: Duration = Duration::from_secs(300);
 
 /// 判断是否为顶部栏、Dock、自绘菜单或浮窗等内部壳层窗口（设置窗口按普通应用窗口参与前景与列表跟踪）。
@@ -758,7 +762,28 @@ fn windowsapps_pfn(exe_lower: &str) -> Option<String> {
     Some(format!("{pkg}_{pub_id}"))
 }
 
-fn with_shortcut_index<R>(f: impl FnOnce(&ShortcutNameIndex) -> R) -> R {
+/// 启动时在工作线程构建名称索引。只在发布结果时持锁，避免阻塞首轮窗口枚举和托盘采样。
+pub fn prepare_shortcut_index(hwnd: HWND) -> bool {
+    let target = hwnd.0 as isize;
+    INDEX_LOADING.store(true, Ordering::Release);
+    let worker = std::thread::Builder::new().name("app-names".into()).spawn(move || {
+        let index = ShortcutNameIndex::build();
+        let lock = SHORTCUT_INDEX.get_or_init(|| Mutex::new(None));
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(index);
+        INDEX_LOADING.store(false, Ordering::Release);
+        unsafe { let _ = PostMessageW(HWND(target as *mut _), WM_APP_NAMES_READY, WPARAM(0), LPARAM(0)); }
+    });
+    if worker.is_err() {
+        INDEX_LOADING.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+fn with_shortcut_index(f: impl FnOnce(&ShortcutNameIndex) -> Option<String>) -> Option<String> {
+    if INDEX_LOADING.load(Ordering::Acquire) {
+        return None;
+    }
     let lock = SHORTCUT_INDEX.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let expired = guard
@@ -919,6 +944,8 @@ pub fn app_display_name(exe_path: &str, title_hint: Option<&str>) -> String {
             return hit;
         }
     }
+    // 在查索引前记录状态，避免查询期间后台刚好完成，导致未命中索引的临时值被缓存。
+    let loading = INDEX_LOADING.load(Ordering::Acquire);
     let exists_on_disk = !exe_path.is_empty() && Path::new(exe_path).is_file();
     let shortcut_name = if exists_on_disk || lower.contains("\\windowsapps\\") {
         with_shortcut_index(|idx| idx.lookup_exe(&lower).map(str::to_string))
@@ -931,7 +958,7 @@ pub fn app_display_name(exe_path: &str, title_hint: Option<&str>) -> String {
         name = title_hint.and_then(title_fallback);
     }
     let resolved = name.unwrap_or_else(|| stem_with_case(exe_path));
-    if !lower.is_empty() && exists_on_disk && !(lower.contains("\\windowsapps\\") && title_hint.is_some()) {
+    if !loading && !lower.is_empty() && exists_on_disk && !(lower.contains("\\windowsapps\\") && title_hint.is_some()) {
         let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= 256 {
             map.clear();

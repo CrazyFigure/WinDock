@@ -543,6 +543,8 @@ impl TrayActivation {
 }
 
 pub struct TrayRefreshRequest {
+    /// 仅首屏接续注册扫描时复用实例身份，位置始终向 Explorer 实时核对。
+    pub seed_generation: Option<u64>,
     pub peek: Option<TrayPeek>,
     pub cancel: Arc<CancelSignal>,
     pub overflow: bool,
@@ -626,7 +628,7 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
     }
     let target = target.0 as isize;
     let spawn = thread::Builder::new().name("tray-uia".into()).spawn(move || {
-        let TrayRefreshRequest { peek, cancel, overflow: read_overflow, pinned, cover: cover_ctx } = request;
+        let TrayRefreshRequest { seed_generation, peek, cancel, overflow: read_overflow, pinned, cover: cover_ctx } = request;
         let stop = || cancel.is_canceled();
         let generation = bump_generation();
         let snapshot = with_uia(|uia| {
@@ -634,7 +636,8 @@ pub fn spawn_refresh(target: HWND, cache: Arc<TrayIconCache>, request: TrayRefre
             let tray_pid = crate::taskbar::window_pid(tray);
             // 常规周期轮询复用 4 秒内的新鲜注册快照，避免每轮重复遍历全桌面进程与 WIC 解码
             let registered = if !read_overflow {
-                cache.fresh_registrations(tray_pid)
+                seed_generation.and_then(|generation| cache.seed_registrations(tray_pid, generation))
+                    .or_else(|| cache.fresh_registrations(tray_pid))
             } else {
                 None
             }
@@ -2748,6 +2751,15 @@ impl TrayIconCache {
         Self { notify_window: target.0 as isize, ..Self::default() }
     }
 
+    /// 托盘提升会使注册布局失效，但同一轮启动扫描的回调身份仍可用于匹配主托盘实时槽位。
+    /// 不恢复缓存有效期，后续轮询仍会读取提升后的布局。
+    fn seed_registrations(&self, tray_pid: u32, generation: u64) -> Option<Arc<[Registration]>> {
+        let guard = self.registrations.lock().unwrap_or_else(|error| error.into_inner());
+        guard.as_ref().and_then(|(owner, current, _, entries)| {
+            (*owner == tray_pid && *current == generation).then(|| entries.clone())
+        })
+    }
+
     /// 获取 TTL 内仍然新鲜的注册表扫描结果，减少常规轮询的前置耗时。
     fn fresh_registrations(&self, tray_pid: u32) -> Option<Arc<[Registration]>> {
         self.fresh_registrations_at(tray_pid, Instant::now())
@@ -3968,6 +3980,10 @@ mod tests {
         assert!(cache.fresh_registrations_at(42, now + REGISTRATION_CACHE_TTL).is_none());
 
         cache.invalidate_registrations();
+        // 固定项提升后仅首轮同进程、同代次的采样能复用身份，不会让旧布局重新生效。
+        assert!(cache.seed_registrations(42, 1).is_some());
+        assert!(cache.seed_registrations(42, 2).is_none());
+        assert!(cache.seed_registrations(99, 1).is_none());
         assert!(cache.fresh_registrations_at(42, now).is_none());
         assert!(cache.registration_snapshot(42, None).is_some());
         assert!(cache.registration_snapshot(99, None).is_none());
